@@ -1,0 +1,52 @@
+name: Diagnose Android liquid glass (v0.1.1)
+
+on:
+  push:
+    branches: [diagnostics/android-rendering]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  reproduce-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download the exact published APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p diagnosis
+          gh release download v0.1.1 --repo "$GITHUB_REPOSITORY" --pattern app-release.apk --dir diagnosis
+          sha256sum diagnosis/app-release.apk | tee diagnosis/apk-sha256.txt
+          aapt=$(find "$ANDROID_HOME/build-tools" -type f -name aapt | sort -V | tail -n 1)
+          "$aapt" dump badging diagnosis/app-release.apk > diagnosis/apk-info.txt
+          head -n 5 diagnosis/apk-info.txt
+
+      - name: Enable emulator acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Reproduce on Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          target: google_apis
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
+          script: bash .github/scripts/diagnose-android.sh
+
+      - name: Upload screenshots and runtime logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-liquid-glass-diagnostics
+          path: diagnosis/
+          if-no-files-found: warn
+          retention-days: 7
