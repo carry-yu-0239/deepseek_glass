@@ -25,7 +25,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
       try { await client.verifyKey(key); } finally { client.close(); }
       await widget.onSave(key);
       if (mounted) Navigator.pop(context);
-    } catch (e) { setState(() => _message = e.toString()); }
+    } catch (e) { if (mounted) setState(() => _message = e.toString()); }
     finally { if (mounted) setState(() => _checking = false); }
   }
 

@@ -30,10 +30,14 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
   }
 
   Future<void> _restore() async {
-    final key = await _store.readApiKey();
-    final history = await _store.readMessages();
-    if (!mounted) return;
-    setState(() { _apiKey = key; _messages.addAll(history); });
+    try {
+      final key = await _store.readApiKey();
+      final history = await _store.readMessages();
+      if (!mounted) return;
+      setState(() { _apiKey = key; _messages.addAll(history); });
+    } catch (_) {
+      if (mounted) setState(() => _error = '无法读取本地数据，请重新配置 API Key。');
+    }
   }
 
   Future<void> _save() => _store.saveMessages(_messages);
@@ -116,9 +120,10 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
     final theme = prism.Theme.of(context);
     final scheme = theme.colorScheme;
     final glass = prism.LiquidGlassStyle.regular(scheme);
-    return Material(
-      color: scheme.surface,
-      child: Stack(children: [
+    return Scaffold(
+      backgroundColor: scheme.surface,
+      resizeToAvoidBottomInset: true,
+      body: Stack(children: [
         Positioned.fill(child: DecoratedBox(
           decoration: BoxDecoration(gradient: LinearGradient(
             begin: Alignment.topLeft, end: Alignment.bottomRight,
@@ -161,7 +166,7 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
   }
 
   Widget _welcome(prism.ColorScheme scheme, prism.LiquidGlassStyle glass) => Center(
-    child: Padding(padding: const EdgeInsets.symmetric(horizontal: 28), child: Column(
+    child: SingleChildScrollView(padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 12), child: Column(
       mainAxisSize: MainAxisSize.min, children: [
         Container(width: 76, height: 76, decoration: BoxDecoration(
           borderRadius: BorderRadius.circular(27), gradient: LinearGradient(
@@ -196,7 +201,7 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
           const SizedBox(width: 7),
           _MiniToggle(icon: Icons.travel_explore_rounded, label: '联网搜索', selected: _webSearch, onTap: () => setState(() => _webSearch = !_webSearch)),
           const Spacer(),
-          GestureDetector(onTap: _busy ? null : _send, child: AnimatedContainer(
+          GestureDetector(behavior: HitTestBehavior.opaque, onTap: _busy ? null : _send, child: AnimatedContainer(
             duration: const Duration(milliseconds: 180), width: 39, height: 39,
             decoration: BoxDecoration(color: _busy ? scheme.surfaceContainerHighest : scheme.primary, borderRadius: BorderRadius.circular(15)),
             child: Icon(_busy ? Icons.hourglass_top_rounded : Icons.arrow_upward_rounded,
@@ -241,14 +246,14 @@ class _MessageBubble extends StatelessWidget {
 class _GlassIconButton extends StatelessWidget {
   const _GlassIconButton({required this.icon, required this.onTap, required this.glass});
   final IconData icon; final VoidCallback onTap; final prism.LiquidGlassStyle glass;
-  @override Widget build(BuildContext context) => GestureDetector(onTap: onTap,
+  @override Widget build(BuildContext context) => GestureDetector(behavior: HitTestBehavior.opaque, onTap: onTap,
     child: prism.LiquidGlass(style: glass, borderRadius: BorderRadius.circular(15),
       child: SizedBox(width: 40, height: 40, child: Icon(icon, size: 19))));
 }
 class _PromptChip extends StatelessWidget {
   const _PromptChip({required this.label, required this.onTap, required this.glass});
   final String label; final VoidCallback onTap; final prism.LiquidGlassStyle glass;
-  @override Widget build(BuildContext context) => GestureDetector(onTap: onTap,
+  @override Widget build(BuildContext context) => GestureDetector(behavior: HitTestBehavior.opaque, onTap: onTap,
     child: prism.LiquidGlass(style: glass, borderRadius: BorderRadius.circular(18),
       child: Padding(padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 9), child: Text(label, style: const TextStyle(fontSize: 12)))));
 }
@@ -257,7 +262,7 @@ class _MiniToggle extends StatelessWidget {
   final IconData icon; final String label; final bool selected; final VoidCallback onTap;
   @override Widget build(BuildContext context) {
     final scheme = prism.Theme.of(context).colorScheme;
-    return GestureDetector(onTap: onTap, child: Container(
+    return GestureDetector(behavior: HitTestBehavior.opaque, onTap: onTap, child: Container(
       padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
       decoration: BoxDecoration(color: selected ? scheme.primary.withValues(alpha: .12) : Colors.transparent, borderRadius: BorderRadius.circular(12)),
       child: Row(mainAxisSize: MainAxisSize.min, children: [Icon(icon, size: 14, color: selected ? scheme.primary : scheme.onSurfaceVariant), const SizedBox(width: 5),

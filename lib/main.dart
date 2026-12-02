@@ -1,12 +1,21 @@
 import 'package:flutter/widgets.dart';
+import 'package:flutter/material.dart' as material;
+import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 import 'app.dart';
 import 'l10n.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(
-    prism.PrismApp(
+  runApp(buildGlassSeekApp());
+}
+
+// PrismApp uses WidgetsApp; the remaining Material controls need their own
+// localization delegates and theme, inside the existing Prism glass host.
+Widget buildGlassSeekApp({
+  prism.LiquidGlassQuality? liquidGlass = prism.LiquidGlassQuality.ultra,
+}) {
+  return prism.PrismApp(
       title: 'GlassSeek',
       themeMode: prism.ThemeMode.system,
       theme: prism.ThemeData(
@@ -22,18 +31,30 @@ void main() {
           style: prism.ColorStyle.soft,
         ),
       ),
-      liquidGlass: prism.LiquidGlassQuality.ultra,
-      localizationsDelegates: const [GlassLocalizationsDelegate()],
+      liquidGlass: liquidGlass,
+      localizationsDelegates: const [
+        GlassLocalizationsDelegate(),
+        ...GlobalMaterialLocalizations.delegates,
+      ],
       supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],
       builder: (context, child) {
         final size = MediaQuery.sizeOf(context);
+        final scheme = prism.Theme.of(context).colorScheme;
         return prism.ViewScope(
           size: size,
           isMobile: size.width < 600,
-          child: child!,
+          child: material.Theme(
+            data: material.ThemeData(
+              useMaterial3: true,
+              colorScheme: material.ColorScheme.fromSeed(
+                seedColor: scheme.primary,
+                brightness: scheme.brightness,
+              ),
+            ),
+            child: child ?? const SizedBox.shrink(),
+          ),
         );
       },
       home: const GlassSeekApp(),
-    ),
   );
 }

@@ -1,7 +1,7 @@
 name: deepseek_glass
 description: A native Flutter DeepSeek client with Prism liquid-glass UI and BYOK.
 publish_to: 'none'
-version: 0.1.0+1
+version: 0.1.1+2
 
 environment:
   sdk: '>=3.10.0 <4.0.0'
@@ -9,6 +9,8 @@ environment:
 
 dependencies:
   flutter:
+    sdk: flutter
+  flutter_localizations:
     sdk: flutter
   prism_ui: ^0.1.3
   http: ^1.2.2
