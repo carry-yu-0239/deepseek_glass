@@ -6,6 +6,7 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 import '../api/deepseek_client.dart';
 import '../models/generation_settings.dart';
 import '../ui/prism_motion.dart';
+import '../ui/glass_chip.dart';
 
 class SettingsSheet extends StatefulWidget {
   const SettingsSheet({
@@ -156,14 +157,16 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       runSpacing: 6,
                       children: [
                         if (widget.onAppearance != null)
-                          prism.TextButton(
-                            onPressed: widget.onAppearance,
-                            child: const Text('外观'),
+                          GlassChip(
+                            label: '外观',
+                            onTap: widget.onAppearance!,
+                            glass: prism.LiquidGlassStyle.pill(scheme),
                           ),
                         if (widget.onUsage != null)
-                          prism.TextButton(
-                            onPressed: widget.onUsage,
-                            child: const Text('余额与用量'),
+                          GlassChip(
+                            label: '余额与用量',
+                            onTap: widget.onUsage!,
+                            glass: prism.LiquidGlassStyle.pill(scheme),
                           ),
                       ],
                     ),

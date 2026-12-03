@@ -6,6 +6,7 @@ import 'package:share_plus/share_plus.dart';
 import '../models/chat_message.dart';
 import '../services/chat_export.dart';
 import '../ui/prism_motion.dart';
+import '../ui/glass_controls.dart';
 
 enum HistoryFilter { chats, favorites, archive }
 
@@ -65,7 +66,7 @@ class HistorySheet extends StatefulWidget {
 class HistorySheetState extends State<HistorySheet> {
   String _query = '';
   String? _notice;
-  String? _optionsId, _exportOptionsId, _sharingId, _changingId;
+  String? _sharingId, _changingId;
   HistoryFilter _filter = HistoryFilter.chats;
 
   Future<void> _toggle(ChatSession session, VoidCallback action) async {
@@ -197,7 +198,6 @@ class HistorySheetState extends State<HistorySheet> {
             value: _filter,
             onChanged: (filter) => setState(() {
               _filter = filter;
-              _optionsId = null;
             }),
           ),
         ),
@@ -277,19 +277,22 @@ class HistorySheetState extends State<HistorySheet> {
                           ),
                         ),
                       ),
-                      prism.IconButton(
-                        tooltip: '对话选项',
-                        icon: const GlyphIcon(ChatGlyphs.settings),
-                        onPressed: () => setState(() {
-                          _optionsId = _optionsId == session.id
-                              ? null
-                              : session.id;
-                          _exportOptionsId = null;
-                        }),
-                      ),
+                      if (_sharingId == session.id)
+                        const Padding(
+                          padding: EdgeInsets.all(12),
+                          child: prism.ActivityIndicator(
+                            size: 19,
+                            semanticLabel: '正在导出',
+                          ),
+                        )
+                      else
+                        GlassActionMenu(
+                          buttonKey: ValueKey('chat-options-${session.id}'),
+                          tooltip: '对话选项',
+                          items: _actions(session),
+                        ),
                     ],
                   ),
-                  if (_optionsId == session.id) _actions(context, session),
                 ],
               );
             },
@@ -299,116 +302,62 @@ class HistorySheetState extends State<HistorySheet> {
     );
   }
 
-  Widget _actions(BuildContext context, ChatSession session) {
+  List<prism.PopupMenuItem> _actions(ChatSession session) {
     final enabled = _changingId == null;
     final hasContent = session.messages.any(
       (m) => m.content.trim().isNotEmpty || m.attachments.isNotEmpty,
     );
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 4),
-      child: prism.LiquidGlass(
-        style: prism.LiquidGlassStyle.alert(
-          prism.Theme.of(context).colorScheme,
+    return [
+      if (widget.onChanged != null) ...[
+        prism.PopupMenuItem(
+          label: session.pinned ? '取消置顶' : '置顶',
+          glyph: _HistoryGlyphs.pin,
+          onPressed: enabled
+              ? () => _toggle(session, () => session.pinned = !session.pinned)
+              : null,
         ),
-        borderRadius: prism.AppRadius.lg,
-        child: Padding(
-          padding: const EdgeInsets.all(6),
-          child: Column(
-            children: [
-              Wrap(
-                alignment: WrapAlignment.center,
-                spacing: 2,
-                children: [
-                  if (widget.onChanged != null) ...[
-                    prism.TextButton(
-                      onPressed: enabled
-                          ? () => _toggle(
-                              session,
-                              () => session.pinned = !session.pinned,
-                            )
-                          : null,
-                      child: Text(session.pinned ? '取消置顶' : '置顶'),
-                    ),
-                    prism.TextButton(
-                      onPressed: enabled
-                          ? () => _toggle(
-                              session,
-                              () => session.favorite = !session.favorite,
-                            )
-                          : null,
-                      child: Text(session.favorite ? '取消收藏' : '收藏'),
-                    ),
-                    prism.TextButton(
-                      onPressed: enabled
-                          ? () => _toggle(
-                              session,
-                              () => session.archived = !session.archived,
-                            )
-                          : null,
-                      child: Text(session.archived ? '取消归档' : '归档'),
-                    ),
-                  ],
-                  prism.TextButton(
-                    child: const Text('重命名'),
-                    onPressed: enabled
-                        ? () async {
-                            await widget.rename(session);
-                            if (mounted) setState(() => _optionsId = null);
-                          }
-                        : null,
-                  ),
-                  prism.TextButton(
-                    child: const Text('导出'),
-                    onPressed: hasContent && _sharingId == null
-                        ? () => setState(
-                            () => _exportOptionsId =
-                                _exportOptionsId == session.id
-                                ? null
-                                : session.id,
-                          )
-                        : null,
-                  ),
-                  prism.TextButton(
-                    child: const Text('删除'),
-                    onPressed:
-                        enabled &&
-                            !widget.generatingSessionIds.contains(session.id)
-                        ? () async {
-                            await widget.remove(session);
-                            if (mounted) setState(() => _optionsId = null);
-                          }
-                        : null,
-                  ),
-                ],
-              ),
-              if (_exportOptionsId == session.id)
-                if (_sharingId == session.id)
-                  const Padding(
-                    padding: EdgeInsets.all(6),
-                    child: prism.ActivityIndicator(
-                      size: 19,
-                      semanticLabel: '正在导出',
-                    ),
-                  )
-                else
-                  Wrap(
-                    alignment: WrapAlignment.center,
-                    spacing: 3,
-                    children: [
-                      for (final format in ChatExportFormat.values)
-                        prism.TextButton(
-                          onPressed: _sharingId == null
-                              ? () => _export(session, format)
-                              : null,
-                          child: Text(format.title),
-                        ),
-                    ],
-                  ),
-            ],
-          ),
+        prism.PopupMenuItem(
+          label: session.favorite ? '取消收藏' : '收藏',
+          glyph: _HistoryGlyphs.star,
+          onPressed: enabled
+              ? () =>
+                    _toggle(session, () => session.favorite = !session.favorite)
+              : null,
         ),
+        prism.PopupMenuItem(
+          label: session.archived ? '取消归档' : '归档',
+          onPressed: enabled
+              ? () =>
+                    _toggle(session, () => session.archived = !session.archived)
+              : null,
+        ),
+      ],
+      prism.PopupMenuItem(
+        label: '重命名',
+        glyph: ChatGlyphs.edit,
+        onPressed: enabled ? () => widget.rename(session) : null,
       ),
-    );
+      prism.PopupMenuItem(
+        label: '导出',
+        subItems: hasContent && _sharingId == null
+            ? [
+                for (final format in ChatExportFormat.values)
+                  prism.PopupMenuItem(
+                    label: format.title,
+                    onPressed: () => _export(session, format),
+                  ),
+              ]
+            : const [],
+      ),
+      prism.PopupMenuItem(
+        label: '删除',
+        danger: true,
+        section: const prism.PopupMenuSection(),
+        onPressed: enabled && !widget.generatingSessionIds.contains(session.id)
+            ? () => widget.remove(session)
+            : null,
+      ),
+    ];
   }
 }
 
