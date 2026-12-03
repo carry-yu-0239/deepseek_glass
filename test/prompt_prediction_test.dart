@@ -39,21 +39,24 @@ class _QueuedPredictionClient extends PromptPredictionClient {
   }
 }
 
-http.Response _response(Object? body, {String reason = 'stop'}) =>
-    http.Response.bytes(
-      utf8.encode(
-        jsonEncode({
-          'choices': [
-            {
-              'finish_reason': reason,
-              'message': {'content': jsonEncode(body)},
-            },
-          ],
-        }),
-      ),
-      200,
-      headers: {'content-type': 'application/json'},
-    );
+http.Response _response(
+  Object? body, {
+  String reason = 'stop',
+  bool plain = false,
+}) => http.Response.bytes(
+  utf8.encode(
+    jsonEncode({
+      'choices': [
+        {
+          'finish_reason': reason,
+          'message': {'content': plain ? body : jsonEncode(body)},
+        },
+      ],
+    }),
+  ),
+  200,
+  headers: {'content-type': 'application/json'},
+);
 
 void main() {
   final history = [
@@ -70,7 +73,7 @@ void main() {
   ];
 
   test(
-    'uses official no-thinking Flash JSON API with bounded text only',
+    'uses no-thinking Flash with bounded text and accepts legacy provider JSON',
     () async {
       final large = List.filled(4000, '🌊').join();
       final client = PromptPredictionClient(
@@ -83,10 +86,10 @@ void main() {
           final body = jsonDecode(request.body) as Map<String, dynamic>;
           expect(body['model'], 'deepseek-flash');
           expect(body['thinking'], {'type': 'disabled'});
-          expect(body['max_tokens'], 72);
+          expect(body['max_tokens'], 48);
           expect(body['stream'], false);
           expect(body.containsKey('tools'), false);
-          expect(body['response_format'], {'type': 'json_object'});
+          expect(body, isNot(contains('response_format')));
           final messages = body['messages'] as List;
           expect(messages.length, 2);
           final context = jsonDecode(messages.last['content'] as String) as Map;
@@ -114,6 +117,76 @@ void main() {
       expect(suggestions, [' 的第二段？', ' 另一个案例。']);
     },
   );
+
+  test(
+    'a fresh typed draft sends no context and accepts plain suffix',
+    () async {
+      var calls = 0;
+      final client = PromptPredictionClient(
+        client: MockClient((request) async {
+          calls++;
+          final body = jsonDecode(request.body) as Map;
+          final messages = body['messages'] as List;
+          expect(jsonDecode(messages.last['content'] as String), {
+            'draft': 'How do I',
+          });
+          expect(body['thinking'], {'type': 'disabled'});
+          return _response(' connect this to Flutter?', plain: true);
+        }),
+      );
+      addTearDown(client.close);
+
+      expect(
+        await client.suggest(
+          apiKey: 'x',
+          lastUser: '',
+          lastAssistant: '',
+          draft: '   ',
+        ),
+        isEmpty,
+      );
+      expect(calls, 0);
+      expect(
+        await client.suggest(
+          apiKey: 'x',
+          lastUser: 'unpaired question',
+          lastAssistant: '',
+          draft: 'How do I',
+        ),
+        [' connect this to Flutter?'],
+      );
+      expect(calls, 1);
+    },
+  );
+
+  test('accepts a fenced JSON reply but does not expose broken JSON', () async {
+    var calls = 0;
+    final client = PromptPredictionClient(
+      client: MockClient((request) async {
+        final payload = jsonDecode(request.body) as Map;
+        final messages = payload['messages'] as List;
+        expect(jsonDecode(messages.last['content'] as String), {
+          'last_user': '问题',
+          'last_assistant': '回答',
+        });
+        return _response(
+          calls++ == 0
+              ? '```json\n{"suggestions":["能对比两种做法吗？"]}\n```'
+              : '{"suggestions":',
+          plain: true,
+        );
+      }),
+    );
+    addTearDown(client.close);
+    Future<List<String>> ask() => client.suggest(
+      apiKey: 'x',
+      lastUser: '问题',
+      lastAssistant: '回答',
+      draft: '',
+    );
+    expect(await ask(), ['能对比两种做法吗？']);
+    expect(await ask(), isEmpty);
+  });
 
   test('strips exact echoed prefixes and caps deduped suggestions', () {
     expect(
@@ -175,78 +248,142 @@ void main() {
     await observedAbort.future.timeout(const Duration(seconds: 1));
   });
 
+  testWidgets('requires opt-in, debounces and discards stale results', (
+    tester,
+  ) async {
+    final queued = _QueuedPredictionClient();
+    final controller = PromptPredictionController(
+      client: queued,
+      debounce: const Duration(milliseconds: 100),
+      minimumInterval: Duration.zero,
+    );
+    addTearDown(controller.dispose);
+
+    controller.update(apiKey: 'fixture', history: history, draft: '');
+    await tester.pump(const Duration(milliseconds: 180));
+    expect(queued.requests, isEmpty, reason: 'must opt in');
+    controller.update(
+      apiKey: 'fixture',
+      history: const [],
+      draft: '   ',
+      enabled: true,
+    );
+    await tester.pump(const Duration(milliseconds: 180));
+    expect(queued.requests, isEmpty, reason: 'no context and blank draft');
+
+    void update(String draft) => controller.update(
+      apiKey: 'fixture',
+      history: history,
+      draft: draft,
+      enabled: true,
+    );
+    update('提');
+    await tester.pump(const Duration(milliseconds: 60));
+    update('提问  ');
+    await tester.pump(const Duration(milliseconds: 60));
+    expect(queued.requests, isEmpty);
+    await tester.pump(const Duration(milliseconds: 41));
+    expect(queued.requests, hasLength(1));
+    final first = queued.requests.single;
+    expect(first.user, '现在问');
+    expect(first.assistant, '现在答');
+    expect(first.draft, '提问');
+
+    var aborted = false;
+    unawaited(first.abort!.then((_) => aborted = true));
+    update('再问 ');
+    await tester.pump(const Duration(milliseconds: 101));
+    expect(aborted, true);
+    expect(queued.requests, hasLength(2));
+    first.reply.complete(['已经过时']);
+    await tester.pump();
+    expect(controller.suggestions, isEmpty);
+
+    final second = queued.requests.last;
+    second.reply.complete(['具体例子？']);
+    await tester.pump();
+    expect(controller.suggestions, ['再问 具体例子？']);
+    update('再问  ');
+    expect(controller.suggestions, [
+      '再问  具体例子？',
+    ], reason: 'all exact draft characters remain as prefix');
+    await tester.pump(const Duration(milliseconds: 101));
+    expect(queued.requests, hasLength(2), reason: 'equivalent bounded input');
+
+    controller.clear();
+    expect(controller.suggestions, isEmpty);
+    update('再问');
+    expect(controller.suggestions, ['再问具体例子？']);
+    await tester.pump(const Duration(milliseconds: 101));
+    expect(
+      queued.requests,
+      hasLength(2),
+      reason: 'only short-lived bounded cache reused',
+    );
+  });
+
   testWidgets(
-    'requires opt-in and a complete turn; debounces and discards stale results',
+    'fresh drafts trigger and rich context still enables a blank follow-up',
     (tester) async {
       final queued = _QueuedPredictionClient();
       final controller = PromptPredictionController(
         client: queued,
-        debounce: const Duration(milliseconds: 100),
+        debounce: const Duration(milliseconds: 30),
         minimumInterval: Duration.zero,
       );
       addTearDown(controller.dispose);
-
-      controller.update(apiKey: 'fixture', history: history, draft: '');
-      await tester.pump(const Duration(milliseconds: 180));
-      expect(queued.requests, isEmpty, reason: 'must opt in');
-      controller.update(
+      void update(
+        List<ChatMessage> current,
+        String draft, {
+        bool enabled = true,
+      }) => controller.update(
         apiKey: 'fixture',
-        history: const [],
-        draft: 'typed',
-        enabled: true,
-      );
-      await tester.pump(const Duration(milliseconds: 180));
-      expect(queued.requests, isEmpty, reason: 'no complete conversation');
-
-      void update(String draft) => controller.update(
-        apiKey: 'fixture',
-        history: history,
+        history: current,
         draft: draft,
-        enabled: true,
+        enabled: enabled,
       );
-      update('提');
-      await tester.pump(const Duration(milliseconds: 60));
-      update('提问  ');
-      await tester.pump(const Duration(milliseconds: 60));
-      expect(queued.requests, isEmpty);
-      await tester.pump(const Duration(milliseconds: 41));
-      expect(queued.requests, hasLength(1));
-      final first = queued.requests.single;
-      expect(first.user, '现在问');
-      expect(first.assistant, '现在答');
-      expect(first.draft, '提问');
 
-      var aborted = false;
-      unawaited(first.abort!.then((_) => aborted = true));
-      update('再问 ');
-      await tester.pump(const Duration(milliseconds: 101));
-      expect(aborted, true);
-      expect(queued.requests, hasLength(2));
-      first.reply.complete(['已经过时']);
-      await tester.pump();
-      expect(controller.suggestions, isEmpty);
-
-      final second = queued.requests.last;
-      second.reply.complete(['具体例子？']);
-      await tester.pump();
-      expect(controller.suggestions, ['再问 具体例子？']);
-      update('再问  ');
-      expect(controller.suggestions, [
-        '再问  具体例子？',
-      ], reason: 'all exact draft characters remain as prefix');
-      await tester.pump(const Duration(milliseconds: 101));
-      expect(queued.requests, hasLength(2), reason: 'equivalent bounded input');
-
-      controller.clear();
-      expect(controller.suggestions, isEmpty);
-      update('再问');
-      expect(controller.suggestions, ['再问具体例子？']);
-      await tester.pump(const Duration(milliseconds: 101));
+      update(const [], 'How would I ');
+      await tester.pump(const Duration(milliseconds: 31));
+      final fresh = queued.requests.single;
       expect(
-        queued.requests,
-        hasLength(2),
-        reason: 'only short-lived bounded cache reused',
+        (fresh.user, fresh.assistant, fresh.draft),
+        ('', '', 'How would I'),
       );
+      fresh.reply.complete([' start?']);
+      await tester.pump();
+      expect(controller.suggestions, ['How would I start?']);
+
+      update(history, '');
+      await tester.pump(const Duration(milliseconds: 31));
+      final followUp = queued.requests.last;
+      expect(queued.requests.length, 2);
+      expect(
+        (followUp.user, followUp.assistant, followUp.draft),
+        ('现在问', '现在答', ''),
+      );
+      followUp.reply.complete(['能把第二点展开吗？']);
+      await tester.pump();
+      expect(controller.suggestions, ['能把第二点展开吗？']);
+
+      update([
+        ChatMessage(role: 'user', content: '不应上传'),
+        ChatMessage(
+          role: 'assistant',
+          content: '未完成',
+          status: MessageStatus.interrupted,
+        ),
+      ], '后续草稿');
+      await tester.pump(const Duration(milliseconds: 31));
+      final unfinished = queued.requests.last;
+      expect(
+        (unfinished.user, unfinished.assistant, unfinished.draft),
+        ('', '', '后续草稿'),
+      );
+      update(const [], '后续草稿', enabled: false);
+      unfinished.reply.complete(['不应展示']);
+      await tester.pump(const Duration(milliseconds: 31));
+      expect(controller.suggestions, isEmpty);
     },
   );
 }

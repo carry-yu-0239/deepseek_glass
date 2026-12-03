@@ -202,7 +202,7 @@ class _PromptTemplatesSheetState extends State<PromptTemplatesSheet> {
       mainAxisSize: MainAxisSize.min,
       children: [
         if (prism.ScaffoldSurface.of(context).hasDragHandle)
-          const prism.SheetDragHandle(),
+          const Center(child: prism.SheetDragHandle()),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
           child: Row(
@@ -374,7 +374,7 @@ class _TemplateEditorState extends State<_TemplateEditor> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (prism.ScaffoldSurface.of(context).hasDragHandle)
-          const prism.SheetDragHandle(),
+          const Center(child: prism.SheetDragHandle()),
         Text(
           widget.existing ? '编辑模板' : '新增模板',
           style: prism.AppTextStyle.title2.of(context),

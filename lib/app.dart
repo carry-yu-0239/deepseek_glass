@@ -5,7 +5,8 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/gestures.dart' show kPrimaryButton;
 import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/widgets.dart';
-import 'package:flutter/services.dart' show TextCapitalization;
+import 'package:flutter/services.dart'
+    show TextCapitalization, SystemUiOverlayStyle;
 import 'package:prism_ui/icons/icons.dart';
 import 'ui/prism_motion.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
@@ -40,10 +41,12 @@ class GlassSeekApp extends StatefulWidget {
   const GlassSeekApp({
     super.key,
     this.clientFactory,
+    this.predictionFactory,
     this.store,
     this.workspaceStore,
   });
   final DeepSeekClient Function()? clientFactory;
+  final PromptPredictionController Function()? predictionFactory;
   final LocalStore? store;
   final WorkspaceStore? workspaceStore;
   @override
@@ -58,7 +61,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   bool _workspaceFailed = false;
   final _references = <String, WorkspaceFile>{};
   final _referenceDrafts = <String, Map<String, WorkspaceFile>>{};
-  final _predictions = PromptPredictionController();
+  late final _predictions =
+      widget.predictionFactory?.call() ?? PromptPredictionController();
   ChatProject? get _project => _workspace.project(_activeSession.projectId);
   List<ChatSession> get _workspaceSessions =>
       _sessions.where((s) => s.projectId == _activeSession.projectId).toList();
@@ -185,6 +189,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refreshPredictions();
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
@@ -1591,10 +1596,19 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     final scheme = prism.Theme.of(context).colorScheme;
     final glass = prism.LiquidGlassStyle.regular(scheme);
     _measureComposer();
-    final phone =
-        MediaQuery.sizeOf(context).width -
-            MediaQuery.paddingOf(context).horizontal <
-        glassTabletBreakpoint;
+    final phone = !useGlassSplitWorkspace(context);
+    final compact = useCompactGlassHeight(context);
+    final toolbarHeight = compact ? 48.0 : 58.0;
+    final overlay =
+        (scheme.brightness == Brightness.dark
+                ? SystemUiOverlayStyle.light
+                : SystemUiOverlayStyle.dark)
+            .copyWith(
+              statusBarColor: const Color(0x00000000),
+              systemNavigationBarColor: const Color(0x00000000),
+              systemNavigationBarDividerColor: const Color(0x00000000),
+              systemNavigationBarContrastEnforced: false,
+            );
     final visible = !phone || _phoneTab == 1;
     if (visible != _chatVisible) {
       _chatVisible = visible;
@@ -1609,85 +1623,89 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop && phone && _phoneTab != 1) _selectPhoneTab(1);
       },
-      child: prism.PrismScaffold(
-        backgroundColor: scheme.surface,
-        resizeToAvoidBottomInset: true,
-        bar: PreferredSize(
-          preferredSize: const Size.fromHeight(68),
-          child: SafeArea(
-            bottom: false,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
-              child: prism.LiquidGlass(
-                style: glass,
-                borderRadius: prism.AppRadius.xl,
-                child: prism.AppBar(
-                  toolbarHeight: 58,
-                  titleSpacing: 12,
-                  title: _headerTitle(context, phone, scheme),
-                  actions: [
-                    Padding(
-                      padding: const EdgeInsets.only(right: 6),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          GlassToolGroup(children: _barActions(phone)),
-                          const SizedBox(width: 4),
-                          GlassActionMenu(
-                            buttonKey: const ValueKey('chat-more'),
-                            tooltip: '更多',
-                            enabled: _canNavigate,
-                            items: [
-                              prism.PopupMenuItem(
-                                label: '资料库',
-                                glyph: ChatGlyphs.attachment,
-                                onPressed: () => _openWorkspaces(library: true),
-                              ),
-                              if (_sessions.any(
-                                (s) => s.id == _activeSession.parentId,
-                              ))
+      child: AnnotatedRegion<SystemUiOverlayStyle>(
+        value: overlay,
+        child: prism.PrismScaffold(
+          backgroundColor: scheme.surface,
+          resizeToAvoidBottomInset: true,
+          bar: PreferredSize(
+            preferredSize: Size.fromHeight(toolbarHeight + 10),
+            child: SafeArea(
+              bottom: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+                child: prism.LiquidGlass(
+                  style: glass,
+                  borderRadius: prism.AppRadius.xl,
+                  child: prism.AppBar(
+                    toolbarHeight: toolbarHeight,
+                    systemOverlayStyle: overlay,
+                    titleSpacing: 12,
+                    title: _headerTitle(context, phone, scheme),
+                    actions: [
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            GlassToolGroup(children: _barActions(phone)),
+                            const SizedBox(width: 4),
+                            GlassActionMenu(
+                              buttonKey: const ValueKey('chat-more'),
+                              tooltip: '更多',
+                              enabled: _canNavigate,
+                              items: [
                                 prism.PopupMenuItem(
-                                  label: '返回原对话',
-                                  glyph: ChatGlyphs.chat,
-                                  onPressed: _showBranchOrigin,
+                                  label: '资料库',
+                                  glyph: ChatGlyphs.attachment,
+                                  onPressed: () =>
+                                      _openWorkspaces(library: true),
                                 ),
-                              prism.PopupMenuItem(
-                                label: '外观',
-                                glyph: ChatGlyphs.settings,
-                                onPressed: () => showGlassAppearance(context),
-                              ),
-                              prism.PopupMenuItem(
-                                label: '余额与用量',
-                                glyph: ChatGlyphs.history,
-                                onPressed: _showUsage,
-                              ),
-                            ],
-                          ),
-                        ],
+                                if (_sessions.any(
+                                  (s) => s.id == _activeSession.parentId,
+                                ))
+                                  prism.PopupMenuItem(
+                                    label: '返回原对话',
+                                    glyph: ChatGlyphs.chat,
+                                    onPressed: _showBranchOrigin,
+                                  ),
+                                prism.PopupMenuItem(
+                                  label: '外观',
+                                  glyph: ChatGlyphs.settings,
+                                  onPressed: () => showGlassAppearance(context),
+                                ),
+                                prism.PopupMenuItem(
+                                  label: '余额与用量',
+                                  glyph: ChatGlyphs.history,
+                                  onPressed: _showUsage,
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
           ),
-        ),
-        body: Stack(
-          children: [
-            const Positioned.fill(child: GlassAppearanceBackdrop()),
-            SafeArea(
-              child: Builder(
-                builder: (context) {
-                  final inset = showDock
-                      ? prism.NavigationDock.insetOf(context)
-                      : 0.0;
-                  return Stack(
-                    children: [
-                      Positioned.fill(
-                        bottom: inset,
-                        child: ClipRect(
-                          key: const ValueKey('dock-content-edge'),
+          body: Stack(
+            children: [
+              const Positioned.fill(child: GlassAppearanceBackdrop()),
+              SafeArea(
+                child: Builder(
+                  builder: (context) {
+                    final inset = showDock
+                        ? prism.NavigationDock.insetOf(context)
+                        : 0.0;
+                    return Stack(
+                      children: [
+                        Positioned.fill(
+                          bottom: inset,
                           child: IndexedStack(
+                            key: const ValueKey('dock-content-edge'),
+                            clipBehavior: Clip.none,
                             index: phone
                                 ? switch (_phoneTab) {
                                     0 => 1,
@@ -1725,10 +1743,12 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                                 child: _messages.isEmpty
                                                     ? Padding(
                                                         padding: EdgeInsets.only(
-                                                          top: 12,
+                                                          top: compact ? 2 : 12,
                                                           bottom:
                                                               _composerHeight +
-                                                              12,
+                                                              (compact
+                                                                  ? 6
+                                                                  : 12),
                                                         ),
                                                         child: _welcome(
                                                           context,
@@ -2011,24 +2031,24 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                             ],
                           ),
                         ),
-                      ),
-                      if (phone)
-                        Positioned(
-                          left: 0,
-                          right: 0,
-                          bottom: 0,
-                          child: GlassPhoneDock(
-                            visible: showDock,
-                            index: _phoneTab,
-                            onSelected: _selectPhoneTab,
+                        if (phone)
+                          Positioned(
+                            left: 0,
+                            right: 0,
+                            bottom: 0,
+                            child: GlassPhoneDock(
+                              visible: showDock,
+                              index: _phoneTab,
+                              onSelected: _selectPhoneTab,
+                            ),
                           ),
-                        ),
-                    ],
-                  );
-                },
+                      ],
+                    );
+                  },
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -2203,41 +2223,50 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     prism.LiquidGlassStyle glass,
   ) {
     final prompts = _homePrompts();
+    final compact = useCompactGlassHeight(context);
     return Center(
       child: SingleChildScrollView(
-        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 12),
+        padding: EdgeInsets.symmetric(
+          horizontal: 28,
+          vertical: compact ? 4 : 12,
+        ),
         child: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Container(
-              width: 76,
-              height: 76,
-              decoration: ShapeDecoration(
-                shape: prism.AppShape.xxl,
-                gradient: LinearGradient(
-                  colors: [
-                    scheme.primary.withValues(alpha: .22),
-                    scheme.secondary.withValues(alpha: .12),
-                  ],
+            if (!compact)
+              Container(
+                width: 76,
+                height: 76,
+                decoration: ShapeDecoration(
+                  shape: prism.AppShape.xxl,
+                  gradient: LinearGradient(
+                    colors: [
+                      scheme.primary.withValues(alpha: .22),
+                      scheme.secondary.withValues(alpha: .12),
+                    ],
+                  ),
+                ),
+                child: Center(
+                  child: GlyphIcon(
+                    ChatGlyphs.sparkle,
+                    size: 38,
+                    color: scheme.primary,
+                  ),
                 ),
               ),
-              child: Center(
-                child: GlyphIcon(
-                  ChatGlyphs.sparkle,
-                  size: 38,
-                  color: scheme.primary,
-                ),
-              ),
-            ),
-            const SizedBox(height: 22),
+            if (!compact) const SizedBox(height: 22),
             Text(
               _project?.name ?? '新对话',
               maxLines: 2,
               textAlign: TextAlign.center,
               overflow: TextOverflow.ellipsis,
-              style: prism.AppTextStyle.title1.of(context, emphasized: true),
+              style:
+                  (compact
+                          ? prism.AppTextStyle.title3
+                          : prism.AppTextStyle.title1)
+                      .of(context, emphasized: true),
             ),
-            const SizedBox(height: 20),
+            SizedBox(height: compact ? 8 : 20),
             if (prompts.isNotEmpty)
               PromptSuggestionStack(
                 suggestions: prompts.keys.toList(growable: false),
@@ -2360,6 +2389,93 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                             )
                             .take(4)
                             .toList();
+                  final compact =
+                      useCompactGlassHeight(context) &&
+                      MediaQuery.sizeOf(context).width -
+                              MediaQuery.viewPaddingOf(context).horizontal >=
+                          480;
+                  final field = Listener(
+                    behavior: HitTestBehavior.translucent,
+                    onPointerDown: _startFieldVoiceHold,
+                    onPointerMove: _moveFieldVoiceHold,
+                    onPointerUp: _resetFieldVoiceHold,
+                    onPointerCancel: _resetFieldVoiceHold,
+                    child: prism.TextField(
+                      key: const ValueKey('composer-input'),
+                      controller: _input,
+                      focusNode: _focus,
+                      enabled:
+                          !_restoring &&
+                          !_storageUnavailable &&
+                          !_uploading &&
+                          !_recording &&
+                          !_startingRecording &&
+                          !_transcribing,
+                      enableInteractiveSelection:
+                          hasInput || !_speech.available,
+                      minLines: 1,
+                      maxLines: compact ? 2 : 6,
+                      textCapitalization: TextCapitalization.sentences,
+                      onSubmitted: (_) {
+                        if (hasInput) unawaited(_send());
+                      },
+                      decoration: prism.InputDecoration(
+                        hintText: _recording
+                            ? '正在录音…'
+                            : (_transcribing ? '正在识别…' : '向 DeepSeek 发送消息…'),
+                        border: const prism.NoInputBorder(),
+                        isDense: true,
+                        filled: false,
+                        contentPadding: const EdgeInsets.symmetric(vertical: 7),
+                      ),
+                    ),
+                  );
+                  final tools = GlassToolGroup(
+                    fused: true,
+                    size: prism.TonalButtonSize.section,
+                    children: [
+                      prism.IconButton(
+                        tooltip: '添加附件',
+                        onPressed: _ready ? _pickFiles : null,
+                        icon: const GlyphIcon(ChatGlyphs.attachment),
+                      ),
+                      prism.IconButton(
+                        key: const ValueKey('workspace-reference'),
+                        tooltip: '引用资料',
+                        onPressed: _ready && _attachmentCount < 5
+                            ? _pickWorkspaceReference
+                            : null,
+                        icon: const GlyphIcon(ChatGlyphs.reference),
+                      ),
+                      prism.IconButton(
+                        tooltip: '提示词模板',
+                        onPressed: _canNavigate ? _showTemplates : null,
+                        icon: const GlyphIcon(ChatGlyphs.sparkle),
+                      ),
+                    ],
+                  );
+                  final send = ComposerSendControl(
+                    key: const ValueKey('send-stop'),
+                    hasContent: hasInput,
+                    enabled:
+                        _busy ||
+                        _uploading ||
+                        (_recording && !_cancellingRecording) ||
+                        (!_transcribing &&
+                            _ready &&
+                            (hasInput || _speech.available)),
+                    recording: _recording,
+                    onStop: _busy || _uploading ? _stop : null,
+                    stopLabel: _uploading ? '取消上传' : '停止生成',
+                    onSend: (mode) => unawaited(_send(mode)),
+                    onVoice: () {
+                      if (!_recording && _hasComposerInput) {
+                        unawaited(_send());
+                      } else {
+                        unawaited(_toggleRecording());
+                      }
+                    },
+                  );
                   return Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
@@ -2404,6 +2520,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                             return Align(
                               alignment: Alignment.centerLeft,
                               child: GlassChip(
+                                key: const ValueKey('prompt-prediction'),
                                 label: _shortLine(visible, 46),
                                 glass: glass,
                                 onTap: () {
@@ -2420,98 +2537,22 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                             );
                           },
                         ),
-                      Listener(
-                        behavior: HitTestBehavior.translucent,
-                        onPointerDown: _startFieldVoiceHold,
-                        onPointerMove: _moveFieldVoiceHold,
-                        onPointerUp: _resetFieldVoiceHold,
-                        onPointerCancel: _resetFieldVoiceHold,
-                        child: prism.TextField(
-                          key: const ValueKey('composer-input'),
-                          controller: _input,
-                          focusNode: _focus,
-                          enabled:
-                              !_restoring &&
-                              !_storageUnavailable &&
-                              !_uploading &&
-                              !_recording &&
-                              !_startingRecording &&
-                              !_transcribing,
-                          enableInteractiveSelection:
-                              hasInput || !_speech.available,
-                          minLines: 1,
-                          maxLines: 6,
-                          textCapitalization: TextCapitalization.sentences,
-                          onSubmitted: (_) {
-                            if (hasInput) unawaited(_send());
-                          },
-                          decoration: prism.InputDecoration(
-                            hintText: _recording
-                                ? '正在录音…'
-                                : (_transcribing
-                                      ? '正在识别…'
-                                      : '向 DeepSeek 发送消息…'),
-                            border: const prism.NoInputBorder(),
-                            isDense: true,
-                            filled: false,
-                            contentPadding: const EdgeInsets.symmetric(
-                              vertical: 7,
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 2),
-                      Row(
-                        children: [
-                          GlassToolGroup(
-                            fused: true,
-                            size: prism.TonalButtonSize.section,
-                            children: [
-                              prism.IconButton(
-                                tooltip: '添加附件',
-                                onPressed: _ready ? _pickFiles : null,
-                                icon: const GlyphIcon(ChatGlyphs.attachment),
-                              ),
-                              prism.IconButton(
-                                key: const ValueKey('workspace-reference'),
-                                tooltip: '引用资料',
-                                onPressed: _ready && _attachmentCount < 5
-                                    ? _pickWorkspaceReference
-                                    : null,
-                                icon: const GlyphIcon(ChatGlyphs.reference),
-                              ),
-                              prism.IconButton(
-                                tooltip: '提示词模板',
-                                onPressed: _canNavigate ? _showTemplates : null,
-                                icon: const GlyphIcon(ChatGlyphs.sparkle),
-                              ),
-                            ],
-                          ),
-                          const Spacer(),
-                          ComposerSendControl(
-                            key: const ValueKey('send-stop'),
-                            hasContent: hasInput,
-                            enabled:
-                                _busy ||
-                                _uploading ||
-                                (_recording && !_cancellingRecording) ||
-                                (!_transcribing &&
-                                    _ready &&
-                                    (hasInput || _speech.available)),
-                            recording: _recording,
-                            onStop: _busy || _uploading ? _stop : null,
-                            stopLabel: _uploading ? '取消上传' : '停止生成',
-                            onSend: (mode) => unawaited(_send(mode)),
-                            onVoice: () {
-                              if (!_recording && _hasComposerInput) {
-                                unawaited(_send());
-                              } else {
-                                unawaited(_toggleRecording());
-                              }
-                            },
-                          ),
-                        ],
-                      ),
+                      if (compact)
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.center,
+                          children: [
+                            tools,
+                            const SizedBox(width: 8),
+                            Expanded(child: field),
+                            const SizedBox(width: 6),
+                            send,
+                          ],
+                        )
+                      else ...[
+                        field,
+                        const SizedBox(height: 2),
+                        Row(children: [tools, const Spacer(), send]),
+                      ],
                     ],
                   );
                 },

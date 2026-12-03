@@ -8,6 +8,7 @@ import '../models/generation_settings.dart';
 import '../ui/glass_controls.dart';
 import '../ui/glass_segments.dart';
 import '../ui/glass_chip.dart';
+import '../ui/prism_motion.dart';
 
 class SettingsSheet extends StatefulWidget {
   const SettingsSheet({
@@ -135,14 +136,12 @@ class _SettingsSheetState extends State<SettingsSheet> {
       mainAxisSize: widget.inline ? MainAxisSize.max : MainAxisSize.min,
       children: [
         if (!widget.inline && prism.ScaffoldSurface.of(context).hasDragHandle)
-          const prism.SheetDragHandle(),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(22, 6, 12, 8),
-          child: Row(
-            children: [
-              if (widget.inline)
-                const Spacer()
-              else
+          const Center(child: prism.SheetDragHandle()),
+        if (!widget.inline)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(18, 4, 12, 2),
+            child: Row(
+              children: [
                 Expanded(
                   child: Text(
                     '设置',
@@ -152,13 +151,6 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     ),
                   ),
                 ),
-              GlassChip(
-                label: _busy ? '保存中…' : '保存',
-                onTap: _busy ? null : _save,
-                glass: prism.LiquidGlassStyle.pill(scheme),
-              ),
-              if (!widget.inline) ...[
-                const SizedBox(width: 6),
                 GlassIconAction(
                   tooltip: '关闭',
                   icon: const GlyphIcon(Glyphs.close),
@@ -166,177 +158,190 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   size: prism.TonalButtonSize.section,
                 ),
               ],
-            ],
+            ),
           ),
-        ),
         Flexible(
-          child: SingleChildScrollView(
+          child: CustomScrollView(
             key: const ValueKey('settings-scroll'),
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
-            child: AbsorbPointer(
-              absorbing: _busy,
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  if (widget.onAppearance != null ||
-                      widget.onUsage != null) ...[
-                    Wrap(
-                      spacing: 7,
-                      runSpacing: 6,
+            shrinkWrap: !widget.inline,
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            slivers: [
+              PinnedHeaderSliver(child: _actionBar(context)),
+              SliverPadding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+                sliver: SliverToBoxAdapter(
+                  child: AbsorbPointer(
+                    absorbing: _busy,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        if (widget.onAppearance != null)
-                          GlassChip(
-                            label: '外观',
-                            onTap: widget.onAppearance!,
+                        _group(context, style, '连接', [
+                          _label(context, 'DeepSeek API Key'),
+                          prism.TextField(
+                            key: const ValueKey('api-key'),
+                            controller: _key,
+                            obscureText: _obscure,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            enableIMEPersonalizedLearning: false,
+                            decoration: prism.InputDecoration(
+                              hintText: 'sk-…',
+                              border: prism.AppShape.input,
+                              suffixIcon: GlassIconAction(
+                                buttonKey: const ValueKey('reveal-key'),
+                                size: prism.TonalButtonSize.section,
+                                tooltip: _obscure ? '显示密码' : '隐藏密码',
+                                onPressed: () =>
+                                    setState(() => _obscure = !_obscure),
+                                icon: GlyphIcon(
+                                  _obscure ? Glyphs.eye : Glyphs.eyeOff,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ]),
+                        const SizedBox(height: 12),
+                        _group(context, style, '生成', [
+                          _label(context, '模型'),
+                          GlassChoices<String>(
+                            choices: const [
+                              ('deepseek-flash', 'Flash'),
+                              ('deepseek-v4-pro', 'V4 Pro'),
+                            ],
+                            value: _draft.model,
+                            onChanged: (value) => _change('model', value),
+                          ),
+                          const SizedBox(height: 8),
+                          _label(context, '推理强度'),
+                          GlassChoices<String>(
+                            choices: const [
+                              ('low', '低'),
+                              ('high', '高'),
+                              ('max', '最高'),
+                            ],
+                            value: _draft.effort,
+                            onChanged: (value) => _change('effort', value),
+                          ),
+                          const SizedBox(height: 12),
+                          _label(context, '输出上限（Token）'),
+                          prism.TextField(
+                            key: const ValueKey('max-tokens'),
+                            controller: _tokens,
+                            keyboardType: TextInputType.number,
+                            inputFormatters: [
+                              FilteringTextInputFormatter.digitsOnly,
+                              LengthLimitingTextInputFormatter(6),
+                            ],
+                            decoration: const prism.InputDecoration(
+                              hintText: '自动',
+                              border: prism.AppShape.input,
+                            ),
+                          ),
+                          if (!canTemperature && !canTopP)
+                            Padding(
+                              padding: const EdgeInsets.only(top: 10),
+                              child: Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      '采样',
+                                      style: prism.AppTextStyle.footnote.of(
+                                        context,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 6),
+                                  Flexible(
+                                    child: Text(
+                                      '自动',
+                                      style: prism.AppTextStyle.footnote
+                                          .of(context)
+                                          .copyWith(
+                                            color: scheme.onSurfaceVariant,
+                                          ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          if (canTemperature || canTopP) ...[
+                            const SizedBox(height: 12),
+                            _label(context, '采样'),
+                            GlassChoices<SamplingMode>(
+                              choices: [
+                                (SamplingMode.automatic, '自动'),
+                                if (canTemperature)
+                                  (SamplingMode.temperature, '温度'),
+                                if (canTopP) (SamplingMode.topP, 'Top P'),
+                              ],
+                              value: sampling,
+                              onChanged: (value) =>
+                                  _change('sampling', value.name),
+                            ),
+                            if (sampling == SamplingMode.temperature)
+                              prism.Slider(
+                                value: _draft.temperature,
+                                min: 0,
+                                max: 2,
+                                divisions: 20,
+                                label: _draft.temperature.toStringAsFixed(1),
+                                onChanged: (value) =>
+                                    _change('temperature', value),
+                              ),
+                            if (sampling == SamplingMode.topP)
+                              prism.Slider(
+                                value: _draft.topP.clamp(.95, 1).toDouble(),
+                                min: .95,
+                                divisions: 5,
+                                label: _draft.topP
+                                    .clamp(.95, 1)
+                                    .toStringAsFixed(2),
+                                onChanged: (value) => _change('topP', value),
+                              ),
+                          ],
+                          const SizedBox(height: 12),
+                          _label(context, '系统指令'),
+                          prism.TextField(
+                            key: const ValueKey('system-instruction'),
+                            controller: _system,
+                            minLines: 2,
+                            maxLines: 5,
+                            decoration: const prism.InputDecoration(
+                              hintText: '未设置',
+                              border: prism.AppShape.input,
+                            ),
+                          ),
+                        ]),
+                        const SizedBox(height: 12),
+                        _group(context, style, '工具', [
+                          _toggle(
+                            context,
+                            '阅读链接',
+                            _draft.readLinks,
+                            (value) => _change('readLinks', value),
+                          ),
+                          _toggle(
+                            context,
+                            '提示词预测',
+                            _draft.predictions,
+                            (value) => _change('predictions', value),
+                          ),
+                        ]),
+                        const SizedBox(height: 10),
+                        Align(
+                          alignment: Alignment.centerLeft,
+                          child: GlassChip(
+                            label: '恢复默认参数',
+                            onTap: _reset,
                             glass: prism.LiquidGlassStyle.pill(scheme),
                           ),
-                        if (widget.onUsage != null)
-                          GlassChip(
-                            label: '余额与用量',
-                            onTap: widget.onUsage!,
-                            glass: prism.LiquidGlassStyle.pill(scheme),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 8),
-                  ],
-                  _group(context, style, '连接', [
-                    _label(context, 'DeepSeek API Key'),
-                    prism.TextField(
-                      key: const ValueKey('api-key'),
-                      controller: _key,
-                      obscureText: _obscure,
-                      autocorrect: false,
-                      enableSuggestions: false,
-                      enableIMEPersonalizedLearning: false,
-                      decoration: prism.InputDecoration(
-                        hintText: 'sk-…',
-                        border: prism.AppShape.input,
-                        suffixIcon: GlassIconAction(
-                          buttonKey: const ValueKey('reveal-key'),
-                          size: prism.TonalButtonSize.section,
-                          tooltip: _obscure ? '显示密码' : '隐藏密码',
-                          onPressed: () => setState(() => _obscure = !_obscure),
-                          icon: GlyphIcon(
-                            _obscure ? Glyphs.eye : Glyphs.eyeOff,
-                          ),
                         ),
-                      ),
-                    ),
-                  ]),
-                  const SizedBox(height: 12),
-                  _group(context, style, '生成', [
-                    _label(context, '模型'),
-                    GlassChoices<String>(
-                      choices: const [
-                        ('deepseek-flash', 'Flash'),
-                        ('deepseek-v4-pro', 'V4 Pro'),
                       ],
-                      value: _draft.model,
-                      onChanged: (value) => _change('model', value),
-                    ),
-                    const SizedBox(height: 8),
-                    _label(context, '推理强度'),
-                    GlassChoices<String>(
-                      choices: const [
-                        ('low', '低'),
-                        ('high', '高'),
-                        ('max', '最高'),
-                      ],
-                      value: _draft.effort,
-                      onChanged: (value) => _change('effort', value),
-                    ),
-                    const SizedBox(height: 12),
-                    _label(context, '输出上限（Token）'),
-                    prism.TextField(
-                      key: const ValueKey('max-tokens'),
-                      controller: _tokens,
-                      keyboardType: TextInputType.number,
-                      inputFormatters: [
-                        FilteringTextInputFormatter.digitsOnly,
-                        LengthLimitingTextInputFormatter(6),
-                      ],
-                      decoration: const prism.InputDecoration(
-                        hintText: '自动',
-                        border: prism.AppShape.input,
-                      ),
-                    ),
-                    if (!canTemperature && !canTopP)
-                      const Padding(
-                        padding: EdgeInsets.only(top: 10),
-                        child: Row(
-                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                          children: [Text('采样'), Text('自动')],
-                        ),
-                      ),
-                    if (canTemperature || canTopP) ...[
-                      const SizedBox(height: 12),
-                      _label(context, '采样'),
-                      GlassChoices<SamplingMode>(
-                        choices: [
-                          (SamplingMode.automatic, '自动'),
-                          if (canTemperature) (SamplingMode.temperature, '温度'),
-                          if (canTopP) (SamplingMode.topP, 'Top P'),
-                        ],
-                        value: sampling,
-                        onChanged: (value) => _change('sampling', value.name),
-                      ),
-                      if (sampling == SamplingMode.temperature)
-                        prism.Slider(
-                          value: _draft.temperature,
-                          min: 0,
-                          max: 2,
-                          divisions: 20,
-                          label: _draft.temperature.toStringAsFixed(1),
-                          onChanged: (value) => _change('temperature', value),
-                        ),
-                      if (sampling == SamplingMode.topP)
-                        prism.Slider(
-                          value: _draft.topP.clamp(.95, 1).toDouble(),
-                          min: .95,
-                          divisions: 5,
-                          label: _draft.topP.clamp(.95, 1).toStringAsFixed(2),
-                          onChanged: (value) => _change('topP', value),
-                        ),
-                    ],
-                    const SizedBox(height: 12),
-                    _label(context, '系统指令'),
-                    prism.TextField(
-                      key: const ValueKey('system-instruction'),
-                      controller: _system,
-                      minLines: 2,
-                      maxLines: 5,
-                      decoration: const prism.InputDecoration(
-                        hintText: '未设置',
-                        border: prism.AppShape.input,
-                      ),
-                    ),
-                  ]),
-                  const SizedBox(height: 12),
-                  _group(context, style, '工具', [
-                    _toggle(
-                      '阅读链接',
-                      _draft.readLinks,
-                      (value) => _change('readLinks', value),
-                    ),
-                    _toggle(
-                      '提示词预测',
-                      _draft.predictions,
-                      (value) => _change('predictions', value),
-                    ),
-                  ]),
-                  const SizedBox(height: 10),
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: GlassChip(
-                      label: '恢复默认参数',
-                      onTap: _reset,
-                      glass: prism.LiquidGlassStyle.pill(scheme),
                     ),
                   ),
-                ],
+                ),
               ),
-            ),
+            ],
           ),
         ),
         if (_message case final message?)
@@ -352,6 +357,57 @@ class _SettingsSheetState extends State<SettingsSheet> {
             ),
           ),
       ],
+    );
+  }
+
+  void _openShortcut(VoidCallback open) {
+    if (_busy) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    open();
+  }
+
+  Widget _actionBar(BuildContext context) {
+    final scheme = prism.Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: Align(
+        alignment: AlignmentDirectional.centerStart,
+        child: prism.LiquidGlass(
+          key: const ValueKey('settings-actions'),
+          style: prism.LiquidGlassStyle.menu(scheme),
+          borderRadius: prism.AppRadius.lg,
+          child: Padding(
+            padding: const EdgeInsets.all(4),
+            child: Wrap(
+              spacing: 3,
+              runSpacing: 3,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (widget.onAppearance case final open?)
+                  prism.TextButton(
+                    key: const ValueKey('settings-appearance'),
+                    onPressed: _busy ? null : () => _openShortcut(open),
+                    child: const Text('外观'),
+                  ),
+                if (widget.onUsage case final open?)
+                  prism.TextButton(
+                    key: const ValueKey('settings-usage'),
+                    onPressed: _busy ? null : () => _openShortcut(open),
+                    child: const Text('余额与用量'),
+                  ),
+                ElasticControl(
+                  enabled: !_busy,
+                  child: prism.FilledButton(
+                    key: const ValueKey('settings-save'),
+                    onPressed: _busy ? null : _save,
+                    child: Text(_busy ? '保存中…' : '保存'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -384,18 +440,21 @@ class _SettingsSheetState extends State<SettingsSheet> {
     ),
   );
 
-  Widget _toggle(String title, bool value, ValueChanged<bool> onChanged) =>
-      Padding(
-        padding: const EdgeInsets.symmetric(vertical: 4),
-        child: Row(
-          children: [
-            Expanded(child: Text(title)),
-            prism.Switch(
-              semanticLabel: title,
-              value: value,
-              onChanged: onChanged,
-            ),
-          ],
+  Widget _toggle(
+    BuildContext context,
+    String title,
+    bool value,
+    ValueChanged<bool> onChanged,
+  ) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 4),
+    child: Row(
+      children: [
+        Expanded(
+          child: Text(title, style: prism.AppTextStyle.body.of(context)),
         ),
-      );
+        const SizedBox(width: 6),
+        prism.Switch(semanticLabel: title, value: value, onChanged: onChanged),
+      ],
+    ),
+  );
 }

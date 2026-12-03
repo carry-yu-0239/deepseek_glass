@@ -534,7 +534,7 @@ class _WorkspaceChrome extends StatelessWidget {
     mainAxisSize: MainAxisSize.min,
     children: [
       if (prism.ScaffoldSurface.of(context).hasDragHandle)
-        const prism.SheetDragHandle(),
+        const Center(child: prism.SheetDragHandle()),
       Padding(
         padding: const EdgeInsets.fromLTRB(16, 5, 9, 8),
         child: Row(
@@ -728,7 +728,11 @@ class _ProjectEditorState extends State<_ProjectEditor> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         if (prism.ScaffoldSurface.of(context).hasDragHandle)
-          const prism.SheetDragHandle(),
+          const Center(
+            child: prism.SheetDragHandle(
+              key: ValueKey('project-editor-handle'),
+            ),
+          ),
         Text(
           widget.project == null ? '新建项目' : '编辑项目',
           style: prism.AppTextStyle.title2.of(context),
