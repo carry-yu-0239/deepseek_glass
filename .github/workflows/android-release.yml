@@ -29,8 +29,6 @@ jobs:
       - name: Determine release version
         id: release
         shell: bash
-        env:
-          PREVIOUS_SHA: ${{ github.event.before }}
         run: |
           set -euo pipefail
           version=$(sed -nE 's/^version:[[:space:]]*([^+[:space:]]+).*/\1/p' pubspec.yaml)
@@ -39,8 +37,6 @@ jobs:
             tag="$GITHUB_REF_NAME"
             test "$tag" = "v$version"
           elif [[ "$GITHUB_REF" == refs/heads/main && ( "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]]; then
-            old_version=$(git show "$PREVIOUS_SHA:pubspec.yaml" 2>/dev/null | sed -nE 's/^version:[[:space:]]*([^+[:space:]]+).*/\1/p' || true)
-            if [[ "$GITHUB_EVENT_NAME" == push && "$version" == "$old_version" ]]; then exit 0; fi
             tag="v$version"
             if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
               echo "Tag already exists; not replacing it."
@@ -68,7 +64,13 @@ jobs:
           cache: true
 
       - name: Generate Android project
-        run: flutter create --no-pub --platforms=android --org=com.carryyu.glassseek --project-name=deepseek_glass .
+        run: |
+          flutter create --no-pub --platforms=android --org=com.carryyu.glassseek --project-name=deepseek_glass .
+          # The generated counter demo references MyApp, which GlassSeek replaces.
+          # Keep any deliberately tracked test; remove only the generated sample.
+          if ! git ls-files --error-unmatch test/widget_test.dart >/dev/null 2>&1; then
+            rm -f test/widget_test.dart
+          fi
 
       - name: Enable network access in release APK
         run: |
