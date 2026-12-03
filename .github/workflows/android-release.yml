@@ -66,6 +66,9 @@ jobs:
           channel: stable
           cache: true
 
+      - name: Prepare official Alibaba PuHuiTi fonts
+        run: python3 scripts/prepare_fonts.py
+
       - name: Generate Android project
         run: |
           flutter create --no-pub --platforms=android --org=com.carryyu.glassseek --project-name=deepseek_glass .
@@ -106,6 +109,9 @@ jobs:
 
       - name: Build release APK
         run: flutter build apk --release
+
+      - name: Verify bundled font assets
+        run: python3 scripts/prepare_fonts.py --verify-apk build/app/outputs/flutter-apk/app-release.apk
 
       - name: Generate SHA256 checksum
         run: |

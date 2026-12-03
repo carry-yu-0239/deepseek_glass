@@ -1,6 +1,7 @@
 import 'package:deepseek_glass/main.dart';
 import 'package:deepseek_glass/ui/prism_motion.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter/material.dart' as material;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -24,6 +25,18 @@ void main() {
     expect(find.byType(prism.ElasticPress), findsWidgets);
     expect(find.byType(prism.PressSurface), findsWidgets);
     expect(find.text('GlassSeek'), findsOneWidget);
+    final app = tester.widget<prism.PrismApp>(find.byType(prism.PrismApp));
+    for (final theme in [app.theme!, app.darkTheme!]) {
+      expect(theme.fontFamily, glassSeekFontFamily);
+      expect(theme.bodyTextStyle.fontFamily, glassSeekFontFamily);
+      expect(theme.displayTextStyle.fontFamily, glassSeekFontFamily);
+    }
+    final title = tester.widget<Text>(find.text('GlassSeek'));
+    expect(title.style?.fontFamily, glassSeekFontFamily);
+    final context = tester.element(find.byKey(const ValueKey('composer-input')));
+    expect(prism.Theme.of(context).fontFamily, glassSeekFontFamily);
+    expect(material.Theme.of(context).textTheme.bodyMedium?.fontFamily,
+        glassSeekFontFamily);
 
     final input = find.byKey(const ValueKey('composer-input'));
     expect(input, findsOneWidget);
@@ -55,6 +68,8 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
     expect(find.text('连接 DeepSeek'), findsOneWidget);
+    expect(tester.widget<Text>(find.text('连接 DeepSeek')).style?.fontFamily,
+        glassSeekFontFamily);
     final keyField = find.byKey(const ValueKey('api-key'));
     expect(tester.widget<prism.TextField>(keyField).obscureText, isTrue);
     await tester.enterText(keyField, 'sk-test-only');

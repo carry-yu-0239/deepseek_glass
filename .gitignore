@@ -22,3 +22,6 @@ key.properties
 !.env.example
 *.pem
 *.p12
+
+# Official proprietary font assets are fetched locally/at build time.
+/assets/fonts/alibaba/

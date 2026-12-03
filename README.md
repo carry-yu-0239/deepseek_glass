@@ -13,10 +13,13 @@ Native Flutter DeepSeek client with Prism UI liquid-glass styling and BYOK.
 This source bundle contains the Flutter application layer. Generate the native Android/iOS runner once, then run it:
 
 ```bash
-flutter create --platforms android,ios .
+python3 scripts/prepare_fonts.py
+flutter create --no-pub --platforms android,ios .
 flutter pub get
 flutter run
 ```
+
+The font preparation script downloads the unmodified Alibaba PuHuiTi 3.0 archive from the official distribution channel. If you already downloaded that official ZIP, use `python3 scripts/prepare_fonts.py --archive /path/to/AlibabaPuHuiTi-3.zip` instead. The generated font directory is ignored by Git; builds bundle the Regular, Medium, SemiBold and Bold faces so all app text works offline, preserving the existing Prism typography scale. Code remains monospace and system glyph fallback remains available. Android CI checks that all four font assets and weight declarations are present in the APK.
 
 For Android release builds, confirm the generated `android/app/src/main/AndroidManifest.xml` includes the `INTERNET` permission.
 

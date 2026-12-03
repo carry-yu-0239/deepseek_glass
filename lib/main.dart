@@ -6,6 +6,8 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 import 'app.dart';
 import 'l10n.dart';
 
+const glassSeekFontFamily = 'AlibabaPuHuiTi3';
+
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   debugPrint('GlassSeek shader filters supported: ${ui.ImageFilter.isShaderFilterSupported}');
@@ -21,12 +23,14 @@ Widget buildGlassSeekApp({
       title: 'GlassSeek',
       themeMode: prism.ThemeMode.system,
       theme: prism.ThemeData(
+        fontFamily: glassSeekFontFamily,
         colorScheme: prism.ColorScheme.fromSeed(
           seedColor: const Color(0xFF477DFF),
           style: prism.ColorStyle.vivid,
         ),
       ),
       darkTheme: prism.ThemeData(
+        fontFamily: glassSeekFontFamily,
         colorScheme: prism.ColorScheme.fromSeed(
           seedColor: const Color(0xFF8AA8FF),
           brightness: Brightness.dark,
@@ -48,6 +52,7 @@ Widget buildGlassSeekApp({
           child: material.Theme(
             data: material.ThemeData(
               useMaterial3: true,
+              fontFamily: glassSeekFontFamily,
               colorScheme: material.ColorScheme.fromSeed(
                 seedColor: scheme.primary,
                 brightness: scheme.brightness,
