@@ -1,14 +1,20 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:prism_ui/icons/icons.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 import 'package:uuid/uuid.dart';
+import 'package:share_plus/share_plus.dart';
+
+import 'prism_motion.dart';
 
 class AttachmentImages {
   static const extensions = {'jpg', 'jpeg', 'png', 'gif', 'webp'};
@@ -84,11 +90,12 @@ class AttachmentStrip extends StatelessWidget {
     this.onRemove,
     this.progress,
     this.processing = false,
+    this.alignEnd = false,
   });
   final List<({String name, PlatformFile? draft, String? saved})> items;
   final ValueChanged<int>? onRemove;
   final double? progress;
-  final bool processing;
+  final bool processing, alignEnd;
 
   @override
   Widget build(BuildContext context) {
@@ -97,25 +104,39 @@ class AttachmentStrip extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        SingleChildScrollView(
-          scrollDirection: Axis.horizontal,
-          padding: const EdgeInsets.symmetric(vertical: 4),
-          child: Row(
-            children: [
-              for (var i = 0; i < items.length; i++)
-                Padding(
-                  padding: const EdgeInsets.only(right: 6),
-                  child: _AttachmentTile(
-                    key: ValueKey((
-                      items[i].name,
-                      items[i].draft?.path,
-                      items[i].saved,
-                    )),
-                    item: items[i],
-                    remove: onRemove == null ? null : () => onRemove!(i),
-                  ),
-                ),
-            ],
+        LayoutBuilder(
+          builder: (context, bounds) => SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                minWidth: bounds.hasBoundedWidth ? bounds.maxWidth : 0,
+              ),
+              child: Row(
+                mainAxisAlignment: alignEnd
+                    ? MainAxisAlignment.end
+                    : MainAxisAlignment.start,
+                children: [
+                  for (var i = 0; i < items.length; i++)
+                    Padding(
+                      padding: EdgeInsetsDirectional.only(
+                        start: alignEnd && i > 0 ? 6 : 0,
+                        end: !alignEnd && i < items.length - 1 ? 6 : 0,
+                      ),
+                      child: _AttachmentTile(
+                        key: ValueKey((
+                          i,
+                          items[i].name,
+                          items[i].draft?.path,
+                          items[i].saved,
+                        )),
+                        item: items[i],
+                        remove: onRemove == null ? null : () => onRemove!(i),
+                      ),
+                    ),
+                ],
+              ),
+            ),
           ),
         ),
         if (progress case final value?)
@@ -161,75 +182,155 @@ class _AttachmentTile extends StatefulWidget {
   const _AttachmentTile({super.key, required this.item, this.remove});
   final ({String name, PlatformFile? draft, String? saved}) item;
   final VoidCallback? remove;
+
   @override
   State<_AttachmentTile> createState() => _AttachmentTileState();
 }
 
 class _AttachmentTileState extends State<_AttachmentTile> {
-  late final Future<ImageProvider?> _provider = _image();
+  late Future<_LocalAttachment> _resolved = _resolve();
 
-  Future<ImageProvider?> _image() async {
-    if (widget.item.saved case final saved?)
-      return AttachmentImages.load(saved);
-    if (widget.item.draft case final draft?
-        when AttachmentImages.isImage(draft)) {
-      if (draft.bytes != null) return MemoryImage(draft.bytes!);
-      if (!kIsWeb && draft.path != null) return FileImage(File(draft.path!));
+  @override
+  void didUpdateWidget(_AttachmentTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.item != widget.item) _resolved = _resolve();
+  }
+
+  Future<_LocalAttachment> _resolve() async {
+    final item = widget.item;
+    final draft = item.draft;
+    final saved = item.saved;
+    final image = saved == null ? null : await AttachmentImages.load(saved);
+    if (draft == null) return _LocalAttachment(image: image);
+    final isImage = AttachmentImages.isImage(draft);
+    final mime = _AttachmentDetails.from(draft.name, draft.size).mime;
+    if (draft.bytes case final bytes? when bytes.isNotEmpty) {
+      return _LocalAttachment(
+        image: image ?? (isImage ? MemoryImage(bytes) : null),
+        file: XFile.fromData(bytes, name: draft.name, mimeType: mime),
+        bytes: bytes,
+      );
     }
-    return null;
+    if (draft.path case final path? when !kIsWeb) {
+      final local = File(path);
+      try {
+        if (await local.exists()) {
+          return _LocalAttachment(
+            image: image ?? (isImage ? FileImage(local) : null),
+            file: XFile(path, name: draft.name, mimeType: mime),
+          );
+        }
+      } catch (_) {
+        // A deleted picker cache leaves metadata, not a broken tap target.
+      }
+    }
+    return _LocalAttachment(image: image);
   }
 
   @override
   Widget build(BuildContext context) {
     final scheme = prism.Theme.of(context).colorScheme;
-    return FutureBuilder<ImageProvider?>(
-      future: _provider,
+    final details = _AttachmentDetails.from(
+      widget.item.name,
+      widget.item.draft?.size,
+    );
+    return FutureBuilder<_LocalAttachment>(
+      future: _resolved,
       builder: (context, snap) {
-        final image = snap.data;
+        final local = snap.connectionState == ConnectionState.done
+            ? snap.data
+            : null;
+        final image = local?.image;
+        final tap = image != null
+            ? () => unawaited(_openImage(context, image, details.name))
+            : local?.file == null
+            ? null
+            : () => unawaited(_openFile(context, local!, details));
+        final detailsRow = Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(9),
+              child: SizedBox.square(
+                dimension: 41,
+                child: image == null
+                    ? _FileIcon(details: details, scheme: scheme)
+                    : Image(
+                        image: ResizeImage(
+                          image,
+                          width: 112,
+                          height: 112,
+                          policy: ResizeImagePolicy.fit,
+                        ),
+                        fit: BoxFit.cover,
+                        excludeFromSemantics: true,
+                        errorBuilder: (_, _, _) =>
+                            _FileIcon(details: details, scheme: scheme),
+                      ),
+              ),
+            ),
+            const SizedBox(width: 9),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 145),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Text(
+                    details.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: prism.AppTextStyle.footnote
+                        .of(context, emphasized: true)
+                        .copyWith(color: scheme.onSurface),
+                  ),
+                  const SizedBox(height: 2),
+                  Text(
+                    details.subtitle,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: prism.AppTextStyle.caption2
+                        .of(context)
+                        .copyWith(color: scheme.onSurfaceVariant),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        );
         return prism.LiquidGlass(
           style: prism.LiquidGlassStyle.pill(scheme),
           borderRadius: prism.AppRadius.md,
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              prism.TextButton(
-                onPressed: image == null
-                    ? null
-                    : () => prism.showFloatingDialog<void>(
-                        context: context,
-                        child: _FullImage(image: image, name: widget.item.name),
-                      ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (image != null) ...[
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(6),
-                        child: Image(
-                          image: ResizeImage(
-                            image,
-                            width: 100,
-                            height: 100,
-                            policy: ResizeImagePolicy.fit,
+              Semantics(
+                label: details.name,
+                value: details.subtitle,
+                button: tap == null ? null : true,
+                onTap: tap,
+                child: ExcludeSemantics(
+                  child: tap == null
+                      ? Padding(
+                          key: ValueKey(('attachment-static', details.name)),
+                          padding: const EdgeInsetsDirectional.fromSTEB(
+                            6,
+                            6,
+                            10,
+                            6,
                           ),
-                          width: 35,
-                          height: 35,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, _, _) =>
-                              const SizedBox(width: 35, height: 35),
+                          child: detailsRow,
+                        )
+                      : ElasticControl(
+                          child: prism.PressSurface(
+                            key: ValueKey(('attachment-open', details.name)),
+                            fill: const Color(0x00000000),
+                            shape: prism.AppShape.md,
+                            padding: const EdgeInsets.fromLTRB(6, 6, 10, 6),
+                            onPressed: tap,
+                            child: detailsRow,
+                          ),
                         ),
-                      ),
-                      const SizedBox(width: 7),
-                    ],
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 130),
-                      child: Text(
-                        widget.item.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                  ],
                 ),
               ),
               if (widget.remove != null)
@@ -246,65 +347,508 @@ class _AttachmentTileState extends State<_AttachmentTile> {
   }
 }
 
-class _FullImage extends StatelessWidget {
-  const _FullImage({required this.image, required this.name});
+class _LocalAttachment {
+  const _LocalAttachment({this.image, this.file, this.bytes});
+  final ImageProvider? image;
+  final XFile? file;
+  final Uint8List? bytes;
+}
+
+class _AttachmentDetails {
+  const _AttachmentDetails(this.name, this.extension, this.bytes);
+
+  factory _AttachmentDetails.from(String source, int? bytes) {
+    final basename = source.split(RegExp(r'[/\\]')).last;
+    final name = basename.replaceAll(RegExp(r'[\x00-\x1f\x7f]'), ' ').trim();
+    final suffix = name.lastIndexOf('.');
+    return _AttachmentDetails(
+      name.isNotEmpty ? name : '附件',
+      suffix > 0 && suffix < name.length - 1
+          ? name.substring(suffix + 1).toLowerCase()
+          : '',
+      bytes,
+    );
+  }
+
+  final String name, extension;
+  final int? bytes;
+  bool get isPicture => AttachmentImages.extensions.contains(extension);
+  bool get isText => const {
+    'txt',
+    'text',
+    'md',
+    'mdx',
+    'csv',
+    'tsv',
+    'json',
+    'jsonl',
+    'xml',
+    'yaml',
+    'yml',
+    'toml',
+    'ini',
+    'log',
+    'js',
+    'ts',
+    'tsx',
+    'jsx',
+    'dart',
+    'py',
+    'c',
+    'cpp',
+    'h',
+    'rs',
+    'go',
+    'java',
+    'kt',
+    'sql',
+    'sh',
+    'html',
+    'css',
+  }.contains(extension);
+
+  String get type => switch (extension) {
+    'jpg' || 'jpeg' => 'JPEG',
+    'png' => 'PNG',
+    'gif' => 'GIF',
+    'webp' => 'WebP',
+    'pdf' => 'PDF',
+    'doc' || 'docx' => 'Word',
+    'ppt' || 'pptx' => 'PowerPoint',
+    'xls' || 'xlsx' => 'Excel',
+    'md' || 'mdx' => 'Markdown',
+    'txt' || 'text' => '纯文本',
+    'zip' || 'rar' || '7z' || 'gz' => '压缩包',
+    'mp3' || 'wav' || 'm4a' || 'aac' || 'flac' => '音频',
+    'mp4' || 'mov' || 'mkv' || 'webm' => '视频',
+    _ =>
+      RegExp(r'^[a-z0-9]{1,8}$').hasMatch(extension)
+          ? extension.toUpperCase()
+          : '文件',
+  };
+
+  String get mime => switch (extension) {
+    'pdf' => 'application/pdf',
+    'zip' => 'application/zip',
+    'doc' => 'application/msword',
+    'docx' =>
+      'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    'xls' => 'application/vnd.ms-excel',
+    'xlsx' =>
+      'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    'ppt' => 'application/vnd.ms-powerpoint',
+    'pptx' =>
+      'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+    'jpg' || 'jpeg' => 'image/jpeg',
+    'png' => 'image/png',
+    'gif' => 'image/gif',
+    'webp' => 'image/webp',
+    'json' => 'application/json',
+    'csv' => 'text/csv',
+    _ => isText ? 'text/plain' : 'application/octet-stream',
+  };
+
+  String get subtitle {
+    final value = bytes;
+    if (value == null || value < 0) return type;
+    if (value < 1024) return '$type · $value B';
+    for (final (unit, divisor) in [
+      ('GB', 1024 * 1024 * 1024),
+      ('MB', 1024 * 1024),
+      ('KB', 1024),
+    ]) {
+      if (value >= divisor) {
+        final n = value / divisor;
+        final rendered = n.toStringAsFixed(n < 10 && n != n.round() ? 1 : 0);
+        return '$type · $rendered $unit';
+      }
+    }
+    return type;
+  }
+}
+
+const _imageGlyph = Glyph([
+  GlyphPath(
+    'M4 6 H20 V18 H4 Z M4 16 L9 11 L12 14 L15 10 L20 16',
+    role: GlyphRole.line,
+  ),
+  GlyphCircle(8, 9, 1, solid: true),
+]);
+const _fileGlyph = Glyph([
+  GlyphPath(
+    'M6 3 H14 L18 7 V21 H6 Z M14 3 V7 H18 M9 12 H15 M9 16 H15',
+    role: GlyphRole.line,
+  ),
+]);
+
+class _FileIcon extends StatelessWidget {
+  const _FileIcon({required this.details, required this.scheme});
+  final _AttachmentDetails details;
+  final prism.ColorScheme scheme;
+
+  @override
+  Widget build(BuildContext context) => ColoredBox(
+    color: scheme.primary.withValues(alpha: .09),
+    child: Center(
+      child: GlyphIcon(
+        details.isPicture ? _imageGlyph : _fileGlyph,
+        color: scheme.primary,
+        size: 21,
+      ),
+    ),
+  );
+}
+
+Future<void> _openImage(
+  BuildContext context,
+  ImageProvider image,
+  String name,
+) async {
+  final reduced = MediaQuery.disableAnimationsOf(context);
+  final seed = prism.Theme.of(context).colorScheme.primary;
+  await Navigator.of(context).push<void>(
+    PageRouteBuilder(
+      settings: const RouteSettings(name: 'attachment-image-preview'),
+      transitionDuration: reduced
+          ? Duration.zero
+          : const Duration(milliseconds: 180),
+      reverseTransitionDuration: reduced
+          ? Duration.zero
+          : const Duration(milliseconds: 150),
+      pageBuilder: (_, _, _) => prism.Theme(
+        data: prism.ThemeData(
+          colorScheme: prism.ColorScheme.fromSeed(
+            seedColor: seed,
+            brightness: Brightness.dark,
+          ),
+        ),
+        child: _CinemaImage(image: image, name: name),
+      ),
+      transitionsBuilder: (_, animation, _, child) =>
+          FadeTransition(opacity: animation, child: child),
+    ),
+  );
+}
+
+class _CinemaImage extends StatefulWidget {
+  const _CinemaImage({required this.image, required this.name});
   final ImageProvider image;
   final String name;
 
   @override
+  State<_CinemaImage> createState() => _CinemaImageState();
+}
+
+class _CinemaImageState extends State<_CinemaImage> {
+  final _transform = TransformationController();
+  Offset _doubleTap = Offset.zero;
+
+  @override
+  void dispose() {
+    _transform.dispose();
+    super.dispose();
+  }
+
+  void _zoom() {
+    if (_transform.value.getMaxScaleOnAxis() > 1.01) {
+      _transform.value = Matrix4.identity();
+      return;
+    }
+    const zoom = 2.35;
+    _transform.value = Matrix4.diagonal3Values(zoom, zoom, 1)
+      ..setTranslationRaw(
+        _doubleTap.dx * (1 - zoom),
+        _doubleTap.dy * (1 - zoom),
+        0,
+      );
+  }
+
+  @override
   Widget build(BuildContext context) {
     final scheme = prism.Theme.of(context).colorScheme;
-    // Keep roughly 2x screen detail for zoom, without decoding a full original.
-    final screen = MediaQuery.sizeOf(context);
-    final scale = MediaQuery.devicePixelRatioOf(context) * 2;
-    final preview = ResizeImage(
-      image,
-      width: (screen.width * scale).round().clamp(1, 2400),
-      height: (screen.height * scale).round().clamp(1, 2400),
-      policy: ResizeImagePolicy.fit,
-    );
-    return SafeArea(
-      child: Padding(
-        padding: const EdgeInsets.all(8),
-        child: prism.LiquidGlass(
-          style: prism.LiquidGlassStyle.alert(scheme),
-          borderRadius: prism.AppRadius.xl,
+    return AnnotatedRegion<SystemUiOverlayStyle>(
+      value: SystemUiOverlayStyle.light,
+      child: ColoredBox(
+        key: const ValueKey('attachment-image-preview'),
+        color: const Color(0xff0b0d10),
+        child: SafeArea(
           child: Column(
             children: [
-              Padding(
-                padding: const EdgeInsets.fromLTRB(12, 0, 5, 0),
-                child: Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+              Align(
+                alignment: AlignmentDirectional.centerEnd,
+                child: Padding(
+                  padding: const EdgeInsetsDirectional.fromSTEB(12, 6, 12, 4),
+                  child: prism.LiquidGlass(
+                    style: prism.LiquidGlassStyle.pill(scheme),
+                    borderRadius: prism.AppRadius.full,
+                    child: prism.IconButton(
+                      key: const ValueKey('attachment-preview-close'),
+                      tooltip: '关闭图片',
+                      onPressed: () => Navigator.of(context).maybePop(),
+                      icon: const GlyphIcon(
+                        Glyphs.close,
+                        color: Color(0xfff2f4f8),
                       ),
                     ),
-                    prism.IconButton(
-                      tooltip: '关闭',
-                      onPressed: () => Navigator.pop(context),
-                      icon: const GlyphIcon(Glyphs.close),
-                    ),
-                  ],
+                  ),
                 ),
               ),
               Expanded(
-                child: InteractiveViewer(
-                  minScale: 1,
-                  maxScale: 6,
-                  child: Center(
-                    child: Image(
-                      image: preview,
-                      fit: BoxFit.contain,
-                      errorBuilder: (_, _, _) => const Text('无法打开图片'),
+                child: LayoutBuilder(
+                  builder: (context, bounds) {
+                    final scale = MediaQuery.devicePixelRatioOf(context) * 2;
+                    final view = ResizeImage(
+                      widget.image,
+                      width: (bounds.maxWidth * scale).round().clamp(1, 2400),
+                      height: (bounds.maxHeight * scale).round().clamp(1, 2400),
+                      policy: ResizeImagePolicy.fit,
+                    );
+                    return GestureDetector(
+                      onDoubleTapDown: (details) =>
+                          _doubleTap = details.localPosition,
+                      onDoubleTap: _zoom,
+                      child: InteractiveViewer(
+                        key: const ValueKey('attachment-image-zoom'),
+                        transformationController: _transform,
+                        minScale: 1,
+                        maxScale: 6,
+                        child: SizedBox.expand(
+                          child: Image(
+                            image: view,
+                            fit: BoxFit.contain,
+                            semanticLabel: widget.name,
+                            errorBuilder: (_, _, _) => Center(
+                              child: Text(
+                                '无法预览图片',
+                                style: prism.AppTextStyle.body
+                                    .of(context)
+                                    .copyWith(color: const Color(0xffe2e5eb)),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(20, 9, 20, 10),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 520),
+                  child: prism.LiquidGlass(
+                    style: prism.LiquidGlassStyle.pill(scheme),
+                    borderRadius: prism.AppRadius.lg,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 12,
+                        vertical: 7,
+                      ),
+                      child: Text(
+                        widget.name,
+                        key: const ValueKey('attachment-image-caption'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        textAlign: TextAlign.center,
+                        style: prism.AppTextStyle.caption1
+                            .of(context)
+                            .copyWith(color: const Color(0xffe2e5eb)),
+                      ),
                     ),
                   ),
                 ),
               ),
             ],
           ),
+        ),
+      ),
+    );
+  }
+}
+
+Future<void> _openFile(
+  BuildContext context,
+  _LocalAttachment local,
+  _AttachmentDetails details,
+) async {
+  await prism.showFormSheet<void>(
+    context: context,
+    builder: (_) => _FileSheet(local: local, details: details),
+  );
+}
+
+class _FileSheet extends StatefulWidget {
+  const _FileSheet({required this.local, required this.details});
+  final _LocalAttachment local;
+  final _AttachmentDetails details;
+
+  @override
+  State<_FileSheet> createState() => _FileSheetState();
+}
+
+class _FileSheetState extends State<_FileSheet> {
+  static const _maxPreview = 64 * 1024;
+  bool _sharing = false, _shareError = false;
+  late final _text = widget.details.isText ? _read() : null;
+
+  Future<(String, bool)?> _read() async {
+    try {
+      final bytes = widget.local.bytes;
+      final (data, cut) = bytes != null
+          ? (bytes.take(_maxPreview).toList(), bytes.length > _maxPreview)
+          : await _readFile(widget.local.file!.path);
+      return (utf8.decode(data, allowMalformed: true), cut);
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Future<(List<int>, bool)> _readFile(String path) async {
+    final handle = await File(path).open();
+    try {
+      final bytes = await handle.read(_maxPreview + 1);
+      return (bytes.take(_maxPreview).toList(), bytes.length > _maxPreview);
+    } finally {
+      await handle.close();
+    }
+  }
+
+  Future<void> _share(BuildContext button) async {
+    if (_sharing) return;
+    final box = button.findRenderObject();
+    final anchor = box is RenderBox && box.hasSize
+        ? box.localToGlobal(Offset.zero) & box.size
+        : null;
+    setState(() {
+      _sharing = true;
+      _shareError = false;
+    });
+    try {
+      await SharePlus.instance.share(
+        ShareParams(
+          files: [widget.local.file!],
+          fileNameOverrides: [widget.details.name],
+          sharePositionOrigin: anchor,
+        ),
+      );
+    } catch (_) {
+      if (mounted) setState(() => _shareError = true);
+    } finally {
+      if (mounted) setState(() => _sharing = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = prism.Theme.of(context).colorScheme;
+    final details = widget.details;
+    final text = _text;
+    return SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 17),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                ClipRRect(
+                  borderRadius: BorderRadius.circular(10),
+                  child: SizedBox.square(
+                    dimension: 45,
+                    child: _FileIcon(details: details, scheme: scheme),
+                  ),
+                ),
+                const SizedBox(width: 11),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        details.name,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: prism.AppTextStyle.headline.of(context),
+                      ),
+                      Text(
+                        details.subtitle,
+                        style: prism.AppTextStyle.caption1
+                            .of(context)
+                            .copyWith(color: scheme.onSurfaceVariant),
+                      ),
+                    ],
+                  ),
+                ),
+                prism.IconButton(
+                  tooltip: '关闭附件',
+                  icon: const GlyphIcon(Glyphs.close),
+                  onPressed: () => Navigator.of(context).maybePop(),
+                ),
+              ],
+            ),
+            if (text != null) ...[
+              const SizedBox(height: 12),
+              FutureBuilder<(String, bool)?>(
+                future: text,
+                builder: (context, snap) {
+                  if (snap.connectionState != ConnectionState.done) {
+                    return const Center(
+                      child: prism.ActivityIndicator(size: 20),
+                    );
+                  }
+                  final data = snap.data;
+                  if (data == null) return const Text('无法预览文件');
+                  final preview = data.$1;
+                  return DecoratedBox(
+                    decoration: ShapeDecoration(
+                      color: scheme.onSurface.withValues(alpha: .04),
+                      shape: prism.AppShape.lg,
+                    ),
+                    child: ConstrainedBox(
+                      constraints: BoxConstraints(
+                        maxHeight: math.min(
+                          MediaQuery.sizeOf(context).height * .35,
+                          360,
+                        ),
+                      ),
+                      child: SingleChildScrollView(
+                        padding: const EdgeInsets.all(11),
+                        child: prism.SelectionArea(
+                          child: Text(
+                            preview.isEmpty
+                                ? '空文件'
+                                : data.$2
+                                ? '$preview\n…'
+                                : preview,
+                            style: TextStyle(
+                              fontFamily: 'monospace',
+                              fontSize: 13,
+                              color: scheme.onSurface,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ],
+            const SizedBox(height: 8),
+            if (_shareError)
+              Text(
+                '无法分享文件',
+                style: prism.AppTextStyle.footnote
+                    .of(context)
+                    .copyWith(color: scheme.error),
+              ),
+            Builder(
+              builder: (button) => prism.TextButton(
+                onPressed: _sharing ? null : () => unawaited(_share(button)),
+                child: const Text('分享文件'),
+              ),
+            ),
+          ],
         ),
       ),
     );

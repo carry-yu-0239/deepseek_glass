@@ -12,6 +12,7 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 import 'api/deepseek_client.dart';
 import 'api/request_history.dart';
 import 'models/chat_message.dart';
+import 'models/workspace.dart';
 import 'models/generation_settings.dart';
 import 'models/usage.dart';
 import 'screens/settings_sheet.dart';
@@ -21,20 +22,30 @@ import 'ui/glass_controls.dart';
 import 'ui/composer_send_control.dart';
 import 'ui/message_bubble.dart';
 import 'storage/local_store.dart';
+import 'storage/workspace_store.dart';
 import 'services/android_bridge.dart';
 import 'services/android_speech.dart';
 import 'ui/attachment_preview.dart';
 import 'screens/usage_sheet.dart';
 import 'screens/prompt_templates.dart';
 import 'screens/appearance_sheet.dart';
+import 'screens/workspace_sheet.dart';
+import 'services/prompt_prediction.dart';
+import 'ui/prompt_suggestion_stack.dart';
 import 'ui/appearance_backdrop.dart';
 import 'ui/appearance_scope.dart';
 import 'ui/appearance_workspace.dart';
 
 class GlassSeekApp extends StatefulWidget {
-  const GlassSeekApp({super.key, this.clientFactory, this.store});
+  const GlassSeekApp({
+    super.key,
+    this.clientFactory,
+    this.store,
+    this.workspaceStore,
+  });
   final DeepSeekClient Function()? clientFactory;
   final LocalStore? store;
+  final WorkspaceStore? workspaceStore;
   @override
   State<GlassSeekApp> createState() => _GlassSeekAppState();
 }
@@ -42,6 +53,16 @@ class GlassSeekApp extends StatefulWidget {
 class _GlassSeekAppState extends State<GlassSeekApp>
     with WidgetsBindingObserver {
   late final _store = widget.store ?? LocalStore();
+  late final _workspaceStore = widget.workspaceStore ?? WorkspaceStore();
+  WorkspaceSnapshot _workspace = const WorkspaceSnapshot();
+  bool _workspaceFailed = false;
+  final _references = <String, WorkspaceFile>{};
+  final _referenceDrafts = <String, Map<String, WorkspaceFile>>{};
+  final _predictions = PromptPredictionController();
+  ChatProject? get _project => _workspace.project(_activeSession.projectId);
+  List<ChatSession> get _workspaceSessions =>
+      _sessions.where((s) => s.projectId == _activeSession.projectId).toList();
+  int get _attachmentCount => _files.length + _references.length;
   final _input = TextEditingController();
   final _scroll = ScrollController(keepScrollOffset: false);
   final _showLatest = ValueNotifier<bool>(false);
@@ -118,7 +139,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   int? _voicePointer;
   Offset? _voiceOrigin;
   bool get _hasComposerInput =>
-      _input.text.trim().isNotEmpty || _files.isNotEmpty;
+      _input.text.trim().isNotEmpty || _attachmentCount != 0;
   double _composerHeight = 140;
 
   @override
@@ -126,8 +147,15 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _input.addListener(_draftEdited);
+    _focus.addListener(_refreshPredictions);
     _activeSession = ChatSession();
     _sessions.add(_activeSession);
+    unawaited(
+      _workspaceStore
+          .purgeStagedFiles(maxAge: Duration.zero)
+          .catchError((Object _) {}),
+    );
+    unawaited(_restoreWorkspace());
     _shares = AndroidBridge.incoming.listen(_receiveShare);
     _openSession = AndroidBridge.openSession.listen(_openFromNotification);
     unawaited(
@@ -160,12 +188,153 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
+      _predictions.clear();
       _draftSaveTimer?.cancel();
       _readingSaveTimer?.cancel();
       if (!_restoring && !_storageUnavailable) {
         unawaited(_saveSafely());
       }
     }
+  }
+
+  Future<void> _restoreWorkspace() async {
+    try {
+      final snapshot = await _workspaceStore.read();
+      if (!mounted) return;
+      setState(() => _workspace = snapshot);
+    } catch (_) {
+      if (mounted) setState(() => _workspaceFailed = true);
+    }
+  }
+
+  void _refreshPredictions() {
+    if (!mounted) return;
+    _predictions.update(
+      apiKey: _apiKey,
+      history: _messages,
+      draft: _input.text,
+      enabled:
+          _settings.predictions &&
+          _focus.hasFocus &&
+          _chatVisible &&
+          !_busy &&
+          !_uploading &&
+          _canNavigate &&
+          _activeMention(_input.value) == null &&
+          _attachmentCount == 0,
+    );
+  }
+
+  Future<void> _openWorkspaces({bool library = false}) async {
+    if (!_canNavigate) return;
+    // Reload on open so an earlier storage failure can be retried.
+    if (_workspaceFailed) await _restoreWorkspace();
+    if (!mounted || !_canNavigate) return;
+    if (_workspaceFailed) {
+      setState(() => _error = '无法读取资料库');
+      return;
+    }
+    _focus.unfocus();
+    final result = await showGlassWorkspaces(
+      context,
+      store: _workspaceStore,
+      initial: _workspace,
+      activeProjectId: _activeSession.projectId,
+      showLibrary: library,
+      onChanged: _workspaceChanged,
+    );
+    if (mounted && _canNavigate && result != null)
+      _selectWorkspace(result.projectId);
+  }
+
+  void _workspaceChanged(WorkspaceSnapshot next) {
+    if (!mounted) return;
+    final old = _workspace;
+    setState(() {
+      _workspace = next;
+      final ids = next.files.map((file) => file.id).toSet();
+      _references.removeWhere((id, _) => !ids.contains(id));
+      for (final drafts in _referenceDrafts.values) {
+        drafts.removeWhere((id, _) => !ids.contains(id));
+      }
+      for (final project in old.projects) {
+        if (next.project(project.id) != null) continue;
+        for (final session in _sessions.where(
+          (s) => s.projectId == project.id,
+        )) {
+          session.projectId = null;
+          _dirtySessions.add(session.id);
+        }
+      }
+    });
+    if (_dirtySessions.isNotEmpty) unawaited(_saveSafely());
+  }
+
+  void _selectWorkspace(String? id) {
+    if (!_canNavigate || (id != null && _workspace.project(id) == null)) return;
+    if (_activeSession.projectId != id) {
+      final previous = _sessions
+          .where((s) => s.projectId == id && !s.archived)
+          .firstOrNull;
+      final session = previous ?? ChatSession(projectId: id);
+      if (previous == null) _sessions.insert(0, session);
+      _activate(session);
+    }
+    _showConversation();
+  }
+
+  ({int start, int end, String query})? _activeMention(TextEditingValue value) {
+    final selection = value.selection;
+    if (!selection.isCollapsed ||
+        !selection.isValid ||
+        value.composing.isValid && !value.composing.isCollapsed)
+      return null;
+    final end = selection.extentOffset.clamp(0, value.text.length);
+    final before = value.text.substring(0, end);
+    final match = RegExp(
+      r'(?:^|[\s（(【])[@＠]([^@＠\n]{0,40})$',
+    ).firstMatch(before);
+    if (match == null) return null;
+    final query = match[1]!;
+    return (start: end - query.length - 1, end: end, query: query);
+  }
+
+  void _addReference(WorkspaceFile file, {TextEditingValue? mentioning}) {
+    if (!_ready ||
+        _attachmentCount >= 5 ||
+        _references.containsKey(file.id) ||
+        !_workspace
+            .filesFor(_activeSession.projectId)
+            .any((item) => item.id == file.id))
+      return;
+    setState(() => _references[file.id] = file);
+    if (mentioning != null && mentioning == _input.value) {
+      final range = _activeMention(mentioning);
+      if (range != null) {
+        _input.value = TextEditingValue(
+          text: mentioning.text.replaceRange(range.start, range.end, ''),
+          selection: TextSelection.collapsed(offset: range.start),
+        );
+      }
+    }
+    _refreshPredictions();
+    _focus.requestFocus();
+  }
+
+  Future<void> _pickWorkspaceReference() async {
+    if (!_ready || _attachmentCount >= 5) return;
+    final opening = _activeSession;
+    final before = _input.value;
+    final selected = await showWorkspaceFilePicker(
+      context,
+      snapshot: _workspace,
+      projectId: opening.projectId,
+      query: _activeMention(before)?.query ?? '',
+      excludedIds: _references.keys.toSet(),
+    );
+    if (!mounted || selected == null || !identical(opening, _activeSession))
+      return;
+    _addReference(selected, mentioning: before);
   }
 
   Future<void> _restore() async {
@@ -279,11 +448,15 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           _settings = settings;
           if (!inline) _settingsRevision++;
         });
+      _refreshPredictions();
     },
   );
 
   bool get _hasDocumentContext =>
       _files.any((file) => !AttachmentImages.isImage(file)) ||
+      _references.values.any(
+        (file) => !_images.contains(_fileExtension(file.name)),
+      ) ||
       requestHistory([
         ..._messages,
         ChatMessage(role: 'user', content: ''),
@@ -296,7 +469,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   DeepSeekClient _client() => widget.clientFactory?.call() ?? DeepSeekClient();
 
   Future<void> _pickFiles() async {
-    if (!_ready || _picking || _files.length >= 5) return;
+    if (!_ready || _picking || _attachmentCount >= 5) return;
     final openingSession = _activeSession;
     _picking = true;
     try {
@@ -341,7 +514,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                 ),
           )
           .toList();
-      final accepted = chosen.take(5 - _files.length).toList();
+      final accepted = chosen.take(5 - _attachmentCount).toList();
       setState(() {
         _files.addAll(accepted);
         _error = accepted.length < result.files.length
@@ -378,49 +551,84 @@ class _GlassSeekAppState extends State<GlassSeekApp>
               1024 *
               1024;
 
+  static String _fileExtension(String name) =>
+      name.split('.').last.toLowerCase();
+
   GenerationSettings _resolveMode(ComposerSendMode mode) {
     final thinking =
         mode == ComposerSendMode.standard ||
         mode == ComposerSendMode.reasoningOnly;
     final online =
         mode == ComposerSendMode.standard || mode == ComposerSendMode.webOnly;
-    return _settings.withTools(
-      thinking: thinking,
-      search: online,
-      readLinks: online && _settings.readLinks,
-    );
+    final projectPrompt = _project?.systemPrompt.trim() ?? '';
+    return GenerationSettings.fromJson({
+      ..._settings
+          .withTools(
+            thinking: thinking,
+            search: online,
+            readLinks: online && _settings.readLinks,
+          )
+          .toJson(),
+      if (projectPrompt.isNotEmpty) 'system': projectPrompt,
+    });
   }
 
   Future<void> _send([
     ComposerSendMode mode = ComposerSendMode.standard,
   ]) async {
     final text = _input.text.trim();
-    if ((text.isEmpty && _files.isEmpty) || !_ready || _transcribing) return;
+    if ((text.isEmpty && _attachmentCount == 0) || !_ready || _transcribing)
+      return;
     if (!_hasKey) {
       await _configure();
       return;
     }
     final selectedSettings = _resolveMode(mode);
     final files = List<PlatformFile>.of(_files);
+    final references = _references.values.toList();
+    final projectId = _activeSession.projectId;
     final blocks = <Map<String, dynamic>>[];
     final pictures = <String, String>{};
-    if (files.isNotEmpty) {
+    final names = <String>[];
+    final usedNames = <String>{};
+    String uniqueName(String name) {
+      var label = name;
+      var index = 2;
+      while (!usedNames.add(label)) {
+        final dot = name.lastIndexOf('.');
+        label = dot > 0
+            ? '${name.substring(0, dot)} ($index)${name.substring(dot)}'
+            : '$name ($index)';
+        index++;
+      }
+      return label;
+    }
+
+    _predictions.clear();
+    if (files.isNotEmpty || references.isNotEmpty) {
       if (selectedSettings.isPro &&
-          files.any(
-            (file) => _images.contains(file.extension?.toLowerCase()),
-          )) {
+          (files.any(AttachmentImages.isImage) ||
+              references.any(
+                (file) => _images.contains(_fileExtension(file.name)),
+              ))) {
         setState(() => _error = '图片需要使用 DeepSeek Flash');
         return;
       }
+      StagedWorkspaceFiles? staged;
       final client = _client();
       final abort = Completer<void>();
       _activeClient = client;
       _abort = abort;
       var sent = 0;
-      final total = files.fold<int>(0, (amount, file) => amount + file.size);
+      final total =
+          files.fold<int>(0, (amount, file) => amount + file.size) +
+          references.fold<int>(0, (amount, file) => amount + file.size);
       final updates = Stopwatch()..start();
       Stream<List<int>> progress(PlatformFile file) async* {
-        await for (final bytes in file.xFile.openRead()) {
+        final source = file.bytes != null
+            ? Stream<List<int>>.value(file.bytes!)
+            : file.readStream ?? file.xFile.openRead();
+        await for (final bytes in source) {
           sent += bytes.length;
           if (mounted && (updates.elapsedMilliseconds >= 85 || sent >= total)) {
             setState(
@@ -438,8 +646,16 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         _error = null;
       });
       try {
+        if (references.isNotEmpty) {
+          staged = await _workspaceStore.stageFiles(
+            references.map((file) => file.id),
+            projectId: projectId,
+          );
+          files.addAll(staged.files);
+        }
+        names.addAll(files.map((file) => uniqueName(file.name)));
         for (final file in files) {
-          if (abort.isCompleted || !mounted) return;
+          if (abort.isCompleted || !mounted) break;
           blocks.add(
             await client.uploadFile(
               key: _apiKey!,
@@ -455,18 +671,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             !abort.isCompleted &&
             files.any(AttachmentImages.isImage)) {
           setState(() => _processingAttachments = true);
-          for (final file in files.where(AttachmentImages.isImage)) {
+          for (final (i, file) in files.indexed) {
             if (!mounted || abort.isCompleted) break;
+            if (!AttachmentImages.isImage(file)) continue;
             final local = await AttachmentImages.save(file);
-            if (local != null) {
-              var label = file.name;
-              var sequence = 2;
-              while (pictures.containsKey(label)) {
-                label = '${file.name} ($sequence)';
-                sequence++;
-              }
-              pictures[label] = local;
-            }
+            if (local != null) pictures[names[i]] = local;
           }
         }
       } catch (_) {
@@ -474,6 +683,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           setState(() => _error = '附件上传失败，请重试');
         return;
       } finally {
+        if (staged != null) {
+          try {
+            await staged.dispose();
+          } catch (_) {}
+        }
         client.close();
         _activeClient = null;
         _abort = null;
@@ -500,12 +714,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     _lastDraftText = '';
     _restoringDraft = false;
     _files.clear();
+    _references.clear();
+    _referenceDrafts.remove(_activeSession.id);
     _drafts.remove(_activeSession.id);
     final message = ChatMessage(
       role: 'user',
       content: text,
       blocks: blocks,
-      attachments: files.map((file) => file.name).toList(),
+      attachments: names,
       attachmentImages: pictures,
     );
     _entering
@@ -750,6 +966,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         if (isCurrent()) _scheduleFollow();
       }
       await save;
+      if (mounted && isCurrent()) _refreshPredictions();
     }
   }
 
@@ -757,6 +974,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     final origin = _activeSession;
     final branch = ChatSession(
       parentId: origin.id,
+      projectId: origin.projectId,
       messages: _messages
           .take(index)
           .map((message) => ChatMessage.fromJson(message.toJson()))
@@ -900,7 +1118,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   }
 
   void _draftEdited() {
-    if (_restoringDraft || _lastDraftText == _input.text) return;
+    if (_restoringDraft) return;
+    _refreshPredictions();
+    if (_lastDraftText == _input.text) return;
     _lastDraftText = _input.text;
     _rememberDraft();
     _draftSaveTimer?.cancel();
@@ -949,6 +1169,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     if (identical(session, _activeSession) || !_canNavigate) return;
     if (remember) {
       _rememberDraft();
+      if (_references.isEmpty) {
+        _referenceDrafts.remove(_activeSession.id);
+      } else {
+        _referenceDrafts[_activeSession.id] = Map.of(_references);
+      }
       if (!_following && _scroll.hasClients) {
         _readingOffsets[_activeSession.id] = _scroll.offset;
       } else {
@@ -959,6 +1184,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     _following = _pendingOffset == null;
     _showLatest.value = !_following;
     final draft = _drafts[session.id];
+    final references = _referenceDrafts[session.id];
+    _predictions.clear();
     _runs[session.id]?.syncDisplay();
     setState(() {
       _activeSession = session;
@@ -970,7 +1197,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       _files
         ..clear()
         ..addAll(draft?.files ?? []);
+      _references
+        ..clear()
+        ..addAll(references ?? const {});
     });
+    _refreshPredictions();
     _scheduleFollow();
     if (save) unawaited(_saveSafely());
   }
@@ -999,12 +1230,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   }
 
   void _newChat() {
-    if (!_canNavigate ||
-        (_messages.isEmpty && _input.text.isEmpty && _files.isEmpty))
-      return;
+    if (!_canNavigate || (_messages.isEmpty && !_hasComposerInput)) return;
     _showConversation();
     playGlassFeedback(context);
-    final session = ChatSession();
+    final session = ChatSession(projectId: _activeSession.projectId);
     _sessions.insert(0, session);
     _activate(session);
   }
@@ -1034,18 +1263,17 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       return;
     _sessions.remove(session);
     _drafts.remove(session.id);
+    _referenceDrafts.remove(session.id);
     _readingOffsets.remove(session.id);
     _dirtySessions.remove(session.id);
-    if (_sessions.isEmpty) _sessions.add(ChatSession());
     if (identical(_activeSession, session)) {
-      _activate(
-        _sessions.firstWhere(
-          (item) => !item.archived,
-          orElse: () => _sessions.first,
-        ),
-        save: false,
-        remember: false,
-      );
+      final remaining = _workspaceSessions;
+      final next =
+          remaining.where((item) => !item.archived).firstOrNull ??
+          remaining.firstOrNull ??
+          ChatSession(projectId: session.projectId);
+      if (remaining.isEmpty) _sessions.insert(0, next);
+      _activate(next, save: false, remember: false);
     } else {
       setState(() {});
     }
@@ -1066,32 +1294,36 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     if (!mounted || !_canNavigate) return;
     _dirtySessions.add(session.id);
     if (session.archived && identical(session, _activeSession)) {
-      final candidates = _sessions.where((item) => !item.archived);
-      if (candidates.isEmpty) _sessions.insert(0, ChatSession());
-      _activate(_sessions.firstWhere((item) => !item.archived), save: false);
+      final candidates = _workspaceSessions.where((item) => !item.archived);
+      final next =
+          candidates.firstOrNull ?? ChatSession(projectId: session.projectId);
+      if (candidates.isEmpty) _sessions.insert(0, next);
+      _activate(next, save: false);
     } else {
       setState(() {});
     }
     await _saveSafely();
   }
 
-  HistorySheet _history({bool inline = false}) => HistorySheet(
-    sessions: _sessions,
-    active: _activeSession,
-    rename: _renameSession,
-    remove: _removeSession,
-    onChanged: _historyChanged,
-    inline: inline,
-    onSelect: inline
-        ? (session) {
-            if (_canNavigate) {
-              _activate(session);
-              _showConversation();
-            }
-          }
-        : null,
-    generatingSessionIds: _runs.keys.toSet(),
-  );
+  HistorySheet _history({bool inline = false, bool showHeading = true}) =>
+      HistorySheet(
+        sessions: _workspaceSessions,
+        showHeading: showHeading,
+        active: _activeSession,
+        rename: _renameSession,
+        remove: _removeSession,
+        onChanged: _historyChanged,
+        inline: inline,
+        onSelect: inline
+            ? (session) {
+                if (_canNavigate) {
+                  _activate(session);
+                  _showConversation();
+                }
+              }
+            : null,
+        generatingSessionIds: _runs.keys.toSet(),
+      );
 
   Future<void> _showTemplates() async {
     if (!_canNavigate) return;
@@ -1140,8 +1372,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       _queuedShares.add(share);
       return;
     }
-    if (_messages.isNotEmpty || _input.text.isNotEmpty || _files.isNotEmpty) {
-      final fresh = ChatSession();
+    if (_messages.isNotEmpty || _hasComposerInput) {
+      final fresh = ChatSession(projectId: _activeSession.projectId);
       _sessions.insert(0, fresh);
       _activate(fresh);
     }
@@ -1346,7 +1578,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     unawaited(_speech.dispose().catchError((Object _) {}));
     _showLatest.dispose();
     _revision.dispose();
+    _predictions.dispose();
     _input.dispose();
+    _focus.removeListener(_refreshPredictions);
     _focus.dispose();
     _scroll.dispose();
     super.dispose();
@@ -1370,7 +1604,6 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       }
     }
     final showDock = phone && MediaQuery.viewInsetsOf(context).bottom == 0;
-    final inset = showDock ? prism.NavigationDock.heightOf(context) + 14 : 0.0;
     return PopScope<void>(
       canPop: !phone || _phoneTab == 1,
       onPopInvokedWithResult: (didPop, _) {
@@ -1398,15 +1631,18 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          if (!phone || _phoneTab != 2) ...[
-                            GlassToolGroup(children: _barActions(phone)),
-                            const SizedBox(width: 4),
-                          ],
+                          GlassToolGroup(children: _barActions(phone)),
+                          const SizedBox(width: 4),
                           GlassActionMenu(
                             buttonKey: const ValueKey('chat-more'),
                             tooltip: '更多',
                             enabled: _canNavigate,
                             items: [
+                              prism.PopupMenuItem(
+                                label: '资料库',
+                                glyph: ChatGlyphs.attachment,
+                                onPressed: () => _openWorkspaces(library: true),
+                              ),
                               if (_sessions.any(
                                 (s) => s.id == _activeSession.parentId,
                               ))
@@ -1440,307 +1676,356 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           children: [
             const Positioned.fill(child: GlassAppearanceBackdrop()),
             SafeArea(
-              child: Stack(
-                children: [
-                  Positioned.fill(
-                    bottom: inset,
-                    child: IndexedStack(
-                      index: phone
-                          ? switch (_phoneTab) {
-                              0 => 1,
-                              1 => 0,
-                              _ => 2,
-                            }
-                          : 0,
-                      sizing: StackFit.expand,
-                      children: [
-                        TickerMode(
-                          enabled: !phone || _phoneTab == 1,
-                          child: GlassWorkspaceLayout(
-                            history: _history(inline: true),
-                            conversation: Stack(
-                              children: [
-                                Positioned.fill(
-                                  child: NotificationListener<ScrollMetricsNotification>(
-                                    onNotification: (event) {
-                                      if (event.depth == 0) _scheduleFollow();
-                                      return false;
-                                    },
-                                    child: NotificationListener<ScrollNotification>(
-                                      onNotification: _observeScroll,
-                                      child: NotificationListener<SizeChangedLayoutNotification>(
-                                        onNotification: (_) {
-                                          _scheduleFollow();
-                                          return false;
-                                        },
-                                        child: PrismPresence(
-                                          token: (
-                                            _activeSession.id,
-                                            _messages.isEmpty,
-                                          ),
-                                          child: _messages.isEmpty
-                                              ? Padding(
-                                                  padding: EdgeInsets.only(
-                                                    top: 12,
-                                                    bottom:
-                                                        _composerHeight + 12,
-                                                  ),
-                                                  child: _welcome(
-                                                    context,
-                                                    scheme,
-                                                    glass,
-                                                  ),
-                                                )
-                                              : ListView.builder(
-                                                  key: ValueKey((
-                                                    'chat-scroll',
-                                                    _activeSession.id,
-                                                  )),
-                                                  controller: _scroll,
-                                                  keyboardDismissBehavior:
-                                                      ScrollViewKeyboardDismissBehavior
-                                                          .onDrag,
-                                                  padding: EdgeInsets.fromLTRB(
-                                                    18,
-                                                    12,
-                                                    18,
-                                                    _composerHeight + 24,
-                                                  ),
-                                                  itemCount: _messages.length,
-                                                  itemBuilder: (_, i) {
-                                                    final message =
-                                                        _messages[i];
-                                                    final run = _activeRun;
-                                                    final lastReply =
-                                                        i ==
-                                                            _messages.length -
-                                                                1 &&
-                                                        !message.isUser &&
-                                                        _ready;
-                                                    Widget bubble() {
-                                                      final active =
-                                                          run != null &&
-                                                          identical(
-                                                            run.reply,
-                                                            message,
-                                                          );
-                                                      return Column(
-                                                        crossAxisAlignment:
-                                                            CrossAxisAlignment
-                                                                .stretch,
-                                                        children: [
-                                                          if (active)
-                                                            ValueListenableBuilder<
-                                                              int
-                                                            >(
-                                                              valueListenable: run
-                                                                  .statusRevision,
-                                                              builder:
-                                                                  (
-                                                                    context,
-                                                                    _,
-                                                                    _,
-                                                                  ) =>
-                                                                      _liveStatus(
-                                                                        context,
-                                                                        run,
-                                                                      ),
+              child: Builder(
+                builder: (context) {
+                  final inset = showDock
+                      ? prism.NavigationDock.insetOf(context)
+                      : 0.0;
+                  return Stack(
+                    children: [
+                      Positioned.fill(
+                        bottom: inset,
+                        child: ClipRect(
+                          key: const ValueKey('dock-content-edge'),
+                          child: IndexedStack(
+                            index: phone
+                                ? switch (_phoneTab) {
+                                    0 => 1,
+                                    1 => 0,
+                                    _ => 2,
+                                  }
+                                : 0,
+                            sizing: StackFit.expand,
+                            children: [
+                              TickerMode(
+                                enabled: !phone || _phoneTab == 1,
+                                child: GlassWorkspaceLayout(
+                                  history: _history(inline: true),
+                                  conversation: Stack(
+                                    children: [
+                                      Positioned.fill(
+                                        child: NotificationListener<ScrollMetricsNotification>(
+                                          onNotification: (event) {
+                                            if (event.depth == 0)
+                                              _scheduleFollow();
+                                            return false;
+                                          },
+                                          child: NotificationListener<ScrollNotification>(
+                                            onNotification: _observeScroll,
+                                            child: NotificationListener<SizeChangedLayoutNotification>(
+                                              onNotification: (_) {
+                                                _scheduleFollow();
+                                                return false;
+                                              },
+                                              child: PrismPresence(
+                                                token: (
+                                                  _activeSession.id,
+                                                  _messages.isEmpty,
+                                                ),
+                                                child: _messages.isEmpty
+                                                    ? Padding(
+                                                        padding: EdgeInsets.only(
+                                                          top: 12,
+                                                          bottom:
+                                                              _composerHeight +
+                                                              12,
+                                                        ),
+                                                        child: _welcome(
+                                                          context,
+                                                          scheme,
+                                                          glass,
+                                                        ),
+                                                      )
+                                                    : ListView.builder(
+                                                        key: ValueKey((
+                                                          'chat-scroll',
+                                                          _activeSession.id,
+                                                        )),
+                                                        controller: _scroll,
+                                                        keyboardDismissBehavior:
+                                                            ScrollViewKeyboardDismissBehavior
+                                                                .onDrag,
+                                                        padding:
+                                                            EdgeInsets.fromLTRB(
+                                                              18,
+                                                              12,
+                                                              18,
+                                                              _composerHeight +
+                                                                  24,
                                                             ),
-                                                          MessageBubble(
-                                                            message: message,
-                                                            scheme: scheme,
-                                                            onRetry: lastReply
-                                                                ? _retry
-                                                                : null,
-                                                            onContinue:
-                                                                lastReply &&
-                                                                    message
-                                                                        .canContinue
-                                                                ? _continue
-                                                                : null,
-                                                            onEdit:
-                                                                message.isUser &&
-                                                                    _ready
-                                                                ? () => _edit(i)
-                                                                : null,
-                                                            onSpeak:
-                                                                _speech.available &&
-                                                                    !message
-                                                                        .isUser &&
-                                                                    message
-                                                                        .content
-                                                                        .isNotEmpty &&
-                                                                    !active
-                                                                ? () =>
-                                                                      _readAloud(
-                                                                        message,
-                                                                      )
-                                                                : null,
-                                                            speaking: identical(
-                                                              _speaking,
-                                                              message,
-                                                            ),
-                                                          ),
-                                                          if (message
-                                                              .attachmentImages
-                                                              .isNotEmpty)
-                                                            Padding(
-                                                              padding:
-                                                                  const EdgeInsets.only(
-                                                                    left: 38,
-                                                                    bottom: 10,
+                                                        itemCount:
+                                                            _messages.length,
+                                                        itemBuilder: (_, i) {
+                                                          final message =
+                                                              _messages[i];
+                                                          final run =
+                                                              _activeRun;
+                                                          final lastReply =
+                                                              i ==
+                                                                  _messages
+                                                                          .length -
+                                                                      1 &&
+                                                              !message.isUser &&
+                                                              _ready;
+                                                          Widget bubble() {
+                                                            final active =
+                                                                run != null &&
+                                                                identical(
+                                                                  run.reply,
+                                                                  message,
+                                                                );
+                                                            return Column(
+                                                              crossAxisAlignment:
+                                                                  CrossAxisAlignment
+                                                                      .stretch,
+                                                              children: [
+                                                                if (active)
+                                                                  ValueListenableBuilder<
+                                                                    int
+                                                                  >(
+                                                                    valueListenable:
+                                                                        run.statusRevision,
+                                                                    builder:
+                                                                        (
+                                                                          context,
+                                                                          _,
+                                                                          _,
+                                                                        ) => _liveStatus(
+                                                                          context,
+                                                                          run,
+                                                                        ),
                                                                   ),
-                                                              child: AttachmentStrip(
-                                                                items: [
-                                                                  for (final entry
-                                                                      in message
-                                                                          .attachmentImages
-                                                                          .entries)
-                                                                    (
-                                                                      name: entry
-                                                                          .key,
-                                                                      draft:
-                                                                          null,
-                                                                      saved: entry
-                                                                          .value,
+                                                                MessageBubble(
+                                                                  message:
+                                                                      message,
+                                                                  scheme:
+                                                                      scheme,
+                                                                  onRetry:
+                                                                      lastReply
+                                                                      ? _retry
+                                                                      : null,
+                                                                  onContinue:
+                                                                      lastReply &&
+                                                                          message
+                                                                              .canContinue
+                                                                      ? _continue
+                                                                      : null,
+                                                                  onEdit:
+                                                                      message.isUser &&
+                                                                          _ready
+                                                                      ? () =>
+                                                                            _edit(
+                                                                              i,
+                                                                            )
+                                                                      : null,
+                                                                  onSpeak:
+                                                                      _speech.available &&
+                                                                          !message
+                                                                              .isUser &&
+                                                                          message
+                                                                              .content
+                                                                              .isNotEmpty &&
+                                                                          !active
+                                                                      ? () => _readAloud(
+                                                                          message,
+                                                                        )
+                                                                      : null,
+                                                                  speaking:
+                                                                      identical(
+                                                                        _speaking,
+                                                                        message,
+                                                                      ),
+                                                                ),
+                                                                if (message
+                                                                        .attachments
+                                                                        .isNotEmpty ||
+                                                                    message
+                                                                        .attachmentImages
+                                                                        .isNotEmpty)
+                                                                  Padding(
+                                                                    padding:
+                                                                        const EdgeInsets.only(
+                                                                          left:
+                                                                              36,
+                                                                          bottom:
+                                                                              10,
+                                                                        ),
+                                                                    child: AttachmentStrip(
+                                                                      alignEnd:
+                                                                          true,
+                                                                      items: [
+                                                                        for (final name in {
+                                                                          ...message
+                                                                              .attachments,
+                                                                          ...message
+                                                                              .attachmentImages
+                                                                              .keys,
+                                                                        })
+                                                                          (
+                                                                            name:
+                                                                                name,
+                                                                            draft:
+                                                                                null,
+                                                                            saved:
+                                                                                message.attachmentImages[name],
+                                                                          ),
+                                                                      ],
                                                                     ),
-                                                                ],
-                                                              ),
-                                                            ),
-                                                        ],
-                                                      );
-                                                    }
+                                                                  ),
+                                                              ],
+                                                            );
+                                                          }
 
-                                                    return PrismPresence(
-                                                      key: ObjectKey(message),
-                                                      token: message,
-                                                      animateOnMount: _entering
-                                                          .remove(message),
-                                                      child: SizeChangedLayoutNotifier(
-                                                        child:
-                                                            identical(
+                                                          return PrismPresence(
+                                                            key: ObjectKey(
                                                               message,
-                                                              run?.reply,
-                                                            )
-                                                            ? ValueListenableBuilder<
-                                                                int
-                                                              >(
-                                                                valueListenable:
-                                                                    _revision,
-                                                                builder:
-                                                                    (_, _, _) =>
-                                                                        bubble(),
-                                                              )
-                                                            : bubble(),
+                                                            ),
+                                                            token: message,
+                                                            animateOnMount:
+                                                                _entering
+                                                                    .remove(
+                                                                      message,
+                                                                    ),
+                                                            child: SizeChangedLayoutNotifier(
+                                                              child:
+                                                                  identical(
+                                                                    message,
+                                                                    run?.reply,
+                                                                  )
+                                                                  ? ValueListenableBuilder<
+                                                                      int
+                                                                    >(
+                                                                      valueListenable:
+                                                                          _revision,
+                                                                      builder:
+                                                                          (
+                                                                            _,
+                                                                            _,
+                                                                            _,
+                                                                          ) =>
+                                                                              bubble(),
+                                                                    )
+                                                                  : bubble(),
+                                                            ),
+                                                          );
+                                                        },
                                                       ),
-                                                    );
-                                                  },
+                                              ),
+                                            ),
+                                          ),
+                                        ),
+                                      ),
+                                      Positioned(
+                                        bottom: _composerHeight + 16,
+                                        right: 18,
+                                        child: ValueListenableBuilder<bool>(
+                                          valueListenable: _showLatest,
+                                          builder: (context, show, _) =>
+                                              !show || _messages.isEmpty
+                                              ? const SizedBox.shrink()
+                                              : _FrostedLatestButton(
+                                                  onPressed: _followLatest,
+                                                  scheme: scheme,
                                                 ),
                                         ),
                                       ),
-                                    ),
-                                  ),
-                                ),
-                                Positioned(
-                                  bottom: _composerHeight + 16,
-                                  right: 18,
-                                  child: ValueListenableBuilder<bool>(
-                                    valueListenable: _showLatest,
-                                    builder: (context, show, _) =>
-                                        !show || _messages.isEmpty
-                                        ? const SizedBox.shrink()
-                                        : _FrostedLatestButton(
-                                            onPressed: _followLatest,
-                                            scheme: scheme,
-                                          ),
-                                  ),
-                                ),
-                                Positioned(
-                                  bottom: 8,
-                                  left: 0,
-                                  right: 0,
-                                  child:
-                                      NotificationListener<
-                                        SizeChangedLayoutNotification
-                                      >(
-                                        onNotification: (_) {
-                                          _measureComposer();
-                                          return false;
-                                        },
-                                        child: SizeChangedLayoutNotifier(
-                                          child: Column(
-                                            key: _composerKey,
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              prism.AnimatedEntries(
-                                                children: [
-                                                  if (_error != null)
-                                                    Padding(
-                                                      key: const ValueKey(
-                                                        'chat-error',
-                                                      ),
-                                                      padding:
-                                                          const EdgeInsets.fromLTRB(
-                                                            18,
-                                                            0,
-                                                            18,
-                                                            8,
-                                                          ),
-                                                      child: Text(
-                                                        _error!,
-                                                        style: prism
-                                                            .AppTextStyle
-                                                            .footnote
-                                                            .of(context)
-                                                            .copyWith(
-                                                              color:
-                                                                  scheme.error,
+                                      Positioned(
+                                        bottom: 8,
+                                        left: 0,
+                                        right: 0,
+                                        child:
+                                            NotificationListener<
+                                              SizeChangedLayoutNotification
+                                            >(
+                                              onNotification: (_) {
+                                                _measureComposer();
+                                                return false;
+                                              },
+                                              child: SizeChangedLayoutNotifier(
+                                                child: Column(
+                                                  key: _composerKey,
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    prism.AnimatedEntries(
+                                                      children: [
+                                                        if (_error != null)
+                                                          Padding(
+                                                            key: const ValueKey(
+                                                              'chat-error',
                                                             ),
-                                                      ),
+                                                            padding:
+                                                                const EdgeInsets.fromLTRB(
+                                                                  18,
+                                                                  0,
+                                                                  18,
+                                                                  8,
+                                                                ),
+                                                            child: Text(
+                                                              _error!,
+                                                              style: prism
+                                                                  .AppTextStyle
+                                                                  .footnote
+                                                                  .of(context)
+                                                                  .copyWith(
+                                                                    color: scheme
+                                                                        .error,
+                                                                  ),
+                                                            ),
+                                                          ),
+                                                      ],
                                                     ),
-                                                ],
+                                                    _composer(
+                                                      context,
+                                                      glass,
+                                                      scheme,
+                                                    ),
+                                                  ],
+                                                ),
                                               ),
-                                              _composer(context, glass, scheme),
-                                            ],
-                                          ),
-                                        ),
+                                            ),
                                       ),
+                                    ],
+                                  ),
                                 ),
-                              ],
-                            ),
+                              ),
+                              if (phone)
+                                TickerMode(
+                                  enabled: _phoneTab == 0,
+                                  child: _history(
+                                    inline: true,
+                                    showHeading: false,
+                                  ),
+                                ),
+                              if (phone)
+                                TickerMode(
+                                  enabled: _phoneTab == 2,
+                                  child: _restoring
+                                      ? const Center(
+                                          child: prism.ActivityIndicator(
+                                            semanticLabel: '正在读取设置',
+                                          ),
+                                        )
+                                      : _settingsPanel(inline: true),
+                                ),
+                            ],
                           ),
                         ),
-                        if (phone)
-                          TickerMode(
-                            enabled: _phoneTab == 0,
-                            child: _history(inline: true),
-                          ),
-                        if (phone)
-                          TickerMode(
-                            enabled: _phoneTab == 2,
-                            child: _restoring
-                                ? const Center(
-                                    child: prism.ActivityIndicator(
-                                      semanticLabel: '正在读取设置',
-                                    ),
-                                  )
-                                : _settingsPanel(inline: true),
-                          ),
-                      ],
-                    ),
-                  ),
-                  if (phone)
-                    Positioned(
-                      left: 0,
-                      right: 0,
-                      bottom: 0,
-                      child: GlassPhoneDock(
-                        visible: showDock,
-                        index: _phoneTab,
-                        onSelected: _selectPhoneTab,
                       ),
-                    ),
-                ],
+                      if (phone)
+                        Positioned(
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          child: GlassPhoneDock(
+                            visible: showDock,
+                            index: _phoneTab,
+                            onSelected: _selectPhoneTab,
+                          ),
+                        ),
+                    ],
+                  );
+                },
               ),
             ),
           ],
@@ -1794,7 +2079,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     final title = switch ((phone, _phoneTab)) {
       (true, 0) => '对话历史',
       (true, 2) => '设置',
-      _ => _messages.isEmpty ? 'GlassSeek' : _activeSession.title,
+      _ =>
+        _messages.isEmpty ? 'GlassSeek' : _shortLine(_activeSession.title, 52),
     };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1808,7 +2094,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         ),
         if (isChat)
           Text(
-            branch ? '$label · 分支' : label,
+            [
+              if (_project case final p?) p.name,
+              label,
+              if (branch) '分支',
+            ].join(' · '),
             maxLines: 1,
             overflow: TextOverflow.ellipsis,
             style: prism.AppTextStyle.caption1
@@ -1820,6 +2110,12 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   }
 
   List<Widget> _barActions(bool phone) => [
+    prism.IconButton(
+      key: const ValueKey('workspace-menu'),
+      tooltip: '项目',
+      icon: const GlyphIcon(ChatGlyphs.folder),
+      onPressed: _canNavigate ? () => _openWorkspaces() : null,
+    ),
     if (!phone || _phoneTab != 2)
       prism.IconButton(
         key: const ValueKey('new-chat'),
@@ -1836,68 +2132,159 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       ),
   ];
 
+  Map<PromptSuggestion, ({String? chat, String? project})> _homePrompts() {
+    final relevant = _workspaceSessions
+        .where(
+          (s) =>
+              !s.archived &&
+              !identical(s, _activeSession) &&
+              s.messages.isNotEmpty,
+        )
+        .toList();
+    relevant.sort(
+      (a, b) => b.messages.last.createdAt.compareTo(a.messages.last.createdAt),
+    );
+    final seen = <String>{};
+    final result = <PromptSuggestion, ({String? chat, String? project})>{};
+    final relevantProjects = _project == null
+        ? _workspace.projects.reversed.take(2)
+        : [_project!];
+    for (final session in [
+      ...relevant.where((s) => _runs.containsKey(s.id)),
+      ...relevant,
+    ]) {
+      if (!seen.add(session.id) ||
+          result.length >= (relevantProjects.isEmpty ? 4 : 3))
+        continue;
+      final title = _shortLine(session.title, 25);
+      final instruction = _shortLine(
+        session.messages
+            .lastWhere((m) => m.isUser, orElse: () => session.messages.first)
+            .content,
+        100,
+      );
+      final running = _runs.containsKey(session.id);
+      result[PromptSuggestion(
+        title: running ? '跟进「$title」' : '接着聊「$title」',
+        subtitle: instruction.isEmpty ? '梳理已有内容和下一步' : instruction,
+        actionLabel: running ? '查看进度' : '继续这段对话',
+        prompt: running ? '' : '结合刚才的对话，帮我梳理下一步。',
+      )] = (
+        chat: session.id,
+        project: session.projectId,
+      );
+    }
+    for (final project in relevantProjects) {
+      if (result.length >= 4) break;
+      result[PromptSuggestion(
+        title: '推进「${_shortLine(project.name, 25)}」',
+        subtitle: '列出优先处理的三件事',
+        actionLabel: '打开项目',
+        prompt: '请帮我梳理这个项目的下一步，列出三件最值得优先做的事。',
+      )] = (
+        chat: null,
+        project: project.id,
+      );
+    }
+    return result;
+  }
+
+  static String _shortLine(String value, int limit) {
+    final input = value.trimLeft();
+    final window = String.fromCharCodes(input.runes.take(limit * 3));
+    final clean = window.trimRight().replaceAll(RegExp(r'\s+'), ' ');
+    final capped = String.fromCharCodes(clean.runes.take(limit));
+    return clean == capped && window == input ? capped : '$capped…';
+  }
+
   Widget _welcome(
     BuildContext context,
     prism.ColorScheme scheme,
     prism.LiquidGlassStyle glass,
-  ) => Center(
-    child: SingleChildScrollView(
-      padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 12),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 76,
-            height: 76,
-            decoration: ShapeDecoration(
-              shape: prism.AppShape.xxl,
-              gradient: LinearGradient(
-                colors: [
-                  scheme.primary.withValues(alpha: .22),
-                  scheme.secondary.withValues(alpha: .12),
+  ) {
+    final prompts = _homePrompts();
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 28, vertical: 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Container(
+              width: 76,
+              height: 76,
+              decoration: ShapeDecoration(
+                shape: prism.AppShape.xxl,
+                gradient: LinearGradient(
+                  colors: [
+                    scheme.primary.withValues(alpha: .22),
+                    scheme.secondary.withValues(alpha: .12),
+                  ],
+                ),
+              ),
+              child: Center(
+                child: GlyphIcon(
+                  ChatGlyphs.sparkle,
+                  size: 38,
+                  color: scheme.primary,
+                ),
+              ),
+            ),
+            const SizedBox(height: 22),
+            Text(
+              _project?.name ?? '新对话',
+              maxLines: 2,
+              textAlign: TextAlign.center,
+              overflow: TextOverflow.ellipsis,
+              style: prism.AppTextStyle.title1.of(context, emphasized: true),
+            ),
+            const SizedBox(height: 20),
+            if (prompts.isNotEmpty)
+              PromptSuggestionStack(
+                suggestions: prompts.keys.toList(growable: false),
+                onSelected: (item) {
+                  if (!_canNavigate) return;
+                  final route = prompts[item];
+                  if (route == null) return;
+                  if (route.chat case final id?) {
+                    final target = _sessions
+                        .where((s) => s.id == id && !s.archived)
+                        .firstOrNull;
+                    if (target == null) return;
+                    _activate(target);
+                  } else {
+                    _selectWorkspace(route.project);
+                  }
+                  _insertDraftText(item.prompt);
+                },
+              )
+            else
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                alignment: WrapAlignment.center,
+                children: [
+                  GlassChip(
+                    label: '解释一个复杂概念',
+                    onTap: () => _insertDraftText('请用通俗易懂的方式解释一个复杂概念。'),
+                    glass: glass,
+                  ),
+                  GlassChip(
+                    label: '帮我分析代码',
+                    onTap: () => _insertDraftText('帮我分析下面的代码：'),
+                    glass: glass,
+                  ),
+                  GlassChip(
+                    label: '制定学习计划',
+                    onTap: () => _insertDraftText('帮我制定一个可执行的学习计划。'),
+                    glass: glass,
+                  ),
                 ],
               ),
-            ),
-            child: Center(
-              child: GlyphIcon(
-                ChatGlyphs.sparkle,
-                size: 38,
-                color: scheme.primary,
-              ),
-            ),
-          ),
-          const SizedBox(height: 22),
-          Text(
-            '新对话',
-            style: prism.AppTextStyle.title1.of(context, emphasized: true),
-          ),
-          const SizedBox(height: 20),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            alignment: WrapAlignment.center,
-            children: [
-              GlassChip(
-                label: '解释一个复杂概念',
-                onTap: () => _insertDraftText('请用通俗易懂的方式解释一个复杂概念。'),
-                glass: glass,
-              ),
-              GlassChip(
-                label: '帮我分析代码',
-                onTap: () => _insertDraftText('帮我分析下面的代码：'),
-                glass: glass,
-              ),
-              GlassChip(
-                label: '制定学习计划',
-                onTap: () => _insertDraftText('帮我制定一个可执行的学习计划。'),
-                glass: glass,
-              ),
-            ],
-          ),
-        ],
+          ],
+        ),
       ),
-    ),
-  );
+    );
+  }
 
   Widget _composer(
     BuildContext context,
@@ -1922,15 +2309,28 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              if (_files.isNotEmpty)
+              if (_attachmentCount != 0)
                 AttachmentStrip(
                   items: [
                     for (final file in _files)
                       (name: file.name, draft: file, saved: null),
+                    for (final file in _references.values)
+                      (name: file.name, draft: null, saved: null),
                   ],
                   onRemove: _uploading
                       ? null
-                      : (i) => setState(() => _files.removeAt(i)),
+                      : (i) {
+                          setState(() {
+                            if (i < _files.length) {
+                              _files.removeAt(i);
+                            } else {
+                              _references.remove(
+                                _references.keys.elementAt(i - _files.length),
+                              );
+                            }
+                          });
+                          _refreshPredictions();
+                        },
                   progress: _uploadProgress,
                   processing: _processingAttachments,
                 ),
@@ -1944,10 +2344,82 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                 valueListenable: _input,
                 builder: (context, value, _) {
                   final hasInput =
-                      value.text.trim().isNotEmpty || _files.isNotEmpty;
+                      value.text.trim().isNotEmpty || _attachmentCount != 0;
+                  final mention = _activeMention(value);
+                  final matches =
+                      mention == null || !_ready || _attachmentCount >= 5
+                      ? const <WorkspaceFile>[]
+                      : _workspace
+                            .filesFor(_activeSession.projectId)
+                            .where(
+                              (file) =>
+                                  !_references.containsKey(file.id) &&
+                                  file.name.toLowerCase().contains(
+                                    mention.query.trim().toLowerCase(),
+                                  ),
+                            )
+                            .take(4)
+                            .toList();
                   return Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
+                      if (matches.isNotEmpty)
+                        SizedBox(
+                          height: 46,
+                          child: ListView.separated(
+                            primary: false,
+                            scrollDirection: Axis.horizontal,
+                            itemCount: matches.length,
+                            separatorBuilder: (_, _) =>
+                                const SizedBox(width: 6),
+                            itemBuilder: (context, i) {
+                              final file = matches[i];
+                              return GlassChip(
+                                label: _shortLine(file.name, 32),
+                                glass: glass,
+                                onTap: () =>
+                                    _addReference(file, mentioning: value),
+                              );
+                            },
+                          ),
+                        )
+                      else if (mention == null &&
+                          _settings.predictions &&
+                          !_busy &&
+                          !_recording &&
+                          _attachmentCount == 0)
+                        ListenableBuilder(
+                          listenable: _predictions,
+                          builder: (context, _) {
+                            final proposed =
+                                _predictions.suggestions.firstOrNull;
+                            if (proposed == null ||
+                                !proposed.startsWith(value.text) ||
+                                proposed == value.text ||
+                                !_focus.hasFocus)
+                              return const SizedBox.shrink();
+                            final visible = proposed
+                                .substring(value.text.length)
+                                .trim();
+                            return Align(
+                              alignment: Alignment.centerLeft,
+                              child: GlassChip(
+                                label: _shortLine(visible, 46),
+                                glass: glass,
+                                onTap: () {
+                                  if (_input.text != value.text) return;
+                                  _input.value = TextEditingValue(
+                                    text: proposed,
+                                    selection: TextSelection.collapsed(
+                                      offset: proposed.length,
+                                    ),
+                                  );
+                                  _predictions.clear();
+                                },
+                              ),
+                            );
+                          },
+                        ),
                       Listener(
                         behavior: HitTestBehavior.translucent,
                         onPointerDown: _startFieldVoiceHold,
@@ -1999,6 +2471,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                 tooltip: '添加附件',
                                 onPressed: _ready ? _pickFiles : null,
                                 icon: const GlyphIcon(ChatGlyphs.attachment),
+                              ),
+                              prism.IconButton(
+                                key: const ValueKey('workspace-reference'),
+                                tooltip: '引用资料',
+                                onPressed: _ready && _attachmentCount < 5
+                                    ? _pickWorkspaceReference
+                                    : null,
+                                icon: const GlyphIcon(ChatGlyphs.reference),
                               ),
                               prism.IconButton(
                                 tooltip: '提示词模板',
