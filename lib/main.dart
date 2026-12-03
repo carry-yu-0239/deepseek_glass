@@ -1,12 +1,18 @@
+import 'dart:async';
 import 'dart:ui' as ui;
-import 'package:flutter/widgets.dart';
+
 import 'package:flutter/material.dart' as material;
+import 'package:flutter/widgets.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
-import 'app.dart';
+
 import 'api/deepseek_client.dart';
-import 'storage/local_store.dart';
+import 'app.dart';
 import 'l10n.dart';
+import 'models/appearance_settings.dart';
+import 'storage/local_store.dart';
+import 'ui/appearance_scope.dart';
+import 'ui/appearance_workspace.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -16,53 +22,124 @@ void main() {
   runApp(buildGlassSeekApp());
 }
 
-// PrismApp uses WidgetsApp; the Markdown renderer still needs Material localization and theme.
-// All application controls and routes are supplied by Prism.
+// PrismApp supplies the controls and routes. Markdown needs Material
+// localizations and a Material theme in addition to Prism's.
 Widget buildGlassSeekApp({
   prism.LiquidGlassQuality? liquidGlass = prism.LiquidGlassQuality.ultra,
   DeepSeekClient Function()? clientFactory,
   LocalStore? store,
-}) {
-  return prism.PrismApp(
-    title: 'GlassSeek',
-    themeMode: prism.ThemeMode.system,
-    theme: prism.ThemeData(
-      colorScheme: prism.ColorScheme.fromSeed(
-        seedColor: const Color(0xFF477DFF),
-        style: prism.ColorStyle.vivid,
-      ),
-    ),
-    darkTheme: prism.ThemeData(
-      colorScheme: prism.ColorScheme.fromSeed(
-        seedColor: const Color(0xFF8AA8FF),
-        brightness: Brightness.dark,
-        style: prism.ColorStyle.soft,
-      ),
-    ),
-    liquidGlass: liquidGlass,
-    localizationsDelegates: const [
-      GlassLocalizationsDelegate(),
-      ...GlobalMaterialLocalizations.delegates,
-    ],
-    supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],
-    builder: (context, child) {
-      final size = MediaQuery.sizeOf(context);
-      final scheme = prism.Theme.of(context).colorScheme;
-      return prism.ViewScope(
-        size: size,
-        isMobile: size.width < 600,
-        child: material.Theme(
-          data: material.ThemeData(
-            useMaterial3: true,
-            colorScheme: material.ColorScheme.fromSeed(
-              seedColor: scheme.primary,
-              brightness: scheme.brightness,
+  AppearanceStore? appearanceStore,
+}) => _GlassSeekRoot(
+  liquidGlass: liquidGlass,
+  appearanceStore: appearanceStore,
+  home: GlassSeekApp(clientFactory: clientFactory, store: store),
+);
+
+class _GlassSeekRoot extends StatefulWidget {
+  const _GlassSeekRoot({
+    required this.liquidGlass,
+    required this.appearanceStore,
+    required this.home,
+  });
+
+  final prism.LiquidGlassQuality? liquidGlass;
+  final AppearanceStore? appearanceStore;
+  final Widget home;
+
+  @override
+  State<_GlassSeekRoot> createState() => _GlassSeekRootState();
+}
+
+class _GlassSeekRootState extends State<_GlassSeekRoot>
+    with WidgetsBindingObserver {
+  late final GlassAppearanceController _appearance;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _appearance = GlassAppearanceController(
+      widget.appearanceStore ?? AppearanceStore(),
+    );
+    unawaited(_appearance.restore());
+  }
+
+  @override
+  void didChangeTextScaleFactor() => setState(() {});
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _appearance.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => GlassAppearanceScope(
+    controller: _appearance,
+    child: ListenableBuilder(
+      listenable: _appearance,
+      builder: (context, _) {
+        final settings = _appearance.value;
+        final (light, dark) = settings.accent.seeds;
+        final quality = widget.liquidGlass == null
+            ? null
+            : switch (settings.glass) {
+                AppearanceGlass.ultra => widget.liquidGlass,
+                AppearanceGlass.standard => prism.LiquidGlassQuality.standard,
+                AppearanceGlass.off => null,
+              };
+        final multiplier = settings.font.multiplier;
+        final platformScale =
+            WidgetsBinding.instance.platformDispatcher.textScaleFactor;
+        return prism.PrismApp(
+          title: 'GlassSeek',
+          themeMode: switch (settings.theme) {
+            AppearanceTheme.system => prism.ThemeMode.system,
+            AppearanceTheme.light => prism.ThemeMode.light,
+            AppearanceTheme.dark => prism.ThemeMode.dark,
+          },
+          theme: prism.ThemeData(
+            colorScheme: prism.ColorScheme.fromSeed(
+              seedColor: light,
+              style: prism.ColorStyle.vivid,
             ),
           ),
-          child: child ?? const SizedBox.shrink(),
-        ),
-      );
-    },
-    home: GlassSeekApp(clientFactory: clientFactory, store: store),
+          darkTheme: prism.ThemeData(
+            colorScheme: prism.ColorScheme.fromSeed(
+              seedColor: dark,
+              brightness: Brightness.dark,
+              style: prism.ColorStyle.soft,
+            ),
+          ),
+          textScale: multiplier == 1 ? null : platformScale * multiplier,
+          liquidGlass: quality,
+          localizationsDelegates: const [
+            GlassLocalizationsDelegate(),
+            ...GlobalMaterialLocalizations.delegates,
+          ],
+          supportedLocales: const [Locale('zh', 'CN'), Locale('en', 'US')],
+          builder: (context, child) {
+            final size = MediaQuery.sizeOf(context);
+            final scheme = prism.Theme.of(context).colorScheme;
+            return prism.ViewScope(
+              size: size,
+              isMobile: size.width < glassTabletBreakpoint,
+              child: material.Theme(
+                data: material.ThemeData(
+                  useMaterial3: true,
+                  colorScheme: material.ColorScheme.fromSeed(
+                    seedColor: scheme.primary,
+                    brightness: scheme.brightness,
+                  ),
+                ),
+                child: child ?? const SizedBox.shrink(),
+              ),
+            );
+          },
+          home: widget.home,
+        );
+      },
+    ),
   );
 }

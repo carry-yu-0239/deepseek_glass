@@ -213,7 +213,7 @@ void main() {
             expect(body['tools'], [
               {'type': 'deepseek_read_url', 'name': 'deepseek_read_url'},
             ]);
-            expect(body['temperature'], .6);
+            expect(body, isNot(contains('temperature')));
             expect(body, isNot(contains('top_p')));
           } else {
             expect(request.headers['anthropic-beta'], 'files-api-2025-04-14');

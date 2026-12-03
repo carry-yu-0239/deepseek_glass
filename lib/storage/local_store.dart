@@ -4,6 +4,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/chat_message.dart';
 import '../models/generation_settings.dart';
+import '../models/usage.dart';
 
 class LocalStore {
   static const _secure = FlutterSecureStorage();
@@ -13,6 +14,7 @@ class LocalStore {
   static const _encryptionKeyName = 'glassseek_history_aes_key_v2';
   final _cipher = AesGcm.with256bits();
   Future<void> _writeTail = Future.value();
+  DeepSeekUsage usageLedger = DeepSeekUsage();
 
   static const _settingsName = 'glassseek_generation_settings_v1';
 
@@ -67,6 +69,8 @@ class LocalStore {
       final json =
           jsonDecode(utf8.decode(await _cipher.decrypt(box, secretKey: key)))
               as Map;
+      final ledger = json['usage'];
+      if (ledger is Map) usageLedger = DeepSeekUsage.fromJson(ledger);
       final sessions = (json['sessions'] as List)
           .map((e) => ChatSession.fromJson(Map<String, dynamic>.from(e as Map)))
           .toList();
@@ -88,6 +92,7 @@ class LocalStore {
     final snapshot = jsonEncode({
       'activeId': activeId,
       'sessions': sessions.map((s) => s.toJson()).toList(),
+      if (usageLedger.requests > 0) 'usage': usageLedger.toJson(),
     });
     final write = _writeTail.then((_) async {
       final prefs = await SharedPreferences.getInstance();

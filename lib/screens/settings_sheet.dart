@@ -13,8 +13,13 @@ class SettingsSheet extends StatefulWidget {
     required this.initialKey,
     required this.initial,
     required this.onSave,
+    this.hasDocument = false,
+    this.onAppearance,
+    this.onUsage,
   });
   final String initialKey;
+  final bool hasDocument;
+  final VoidCallback? onAppearance, onUsage;
   final GenerationSettings initial;
   final Future<void> Function(String key, GenerationSettings settings) onSave;
   @override
@@ -93,10 +98,13 @@ class _SettingsSheetState extends State<SettingsSheet> {
   Widget build(BuildContext context) {
     final scheme = prism.Theme.of(context).colorScheme;
     final style = prism.LiquidGlassStyle.menu(scheme);
-    final canTemperature = !_draft.thinking;
-    final canTopP =
-        (_draft.thinking && !_draft.isPro) ||
-        (!_draft.thinking && _draft.isPro);
+    final available = DeepSeekClient.supportedSampling(
+      settings: _draft,
+      thinking: _draft.thinking,
+      hasDocument: widget.hasDocument,
+    );
+    final canTemperature = available.contains(SamplingMode.temperature);
+    final canTopP = available.contains(SamplingMode.topP);
     final sampling =
         (canTemperature && _draft.sampling == SamplingMode.temperature) ||
             (canTopP && _draft.sampling == SamplingMode.topP)
@@ -141,6 +149,26 @@ class _SettingsSheetState extends State<SettingsSheet> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  if (widget.onAppearance != null ||
+                      widget.onUsage != null) ...[
+                    Wrap(
+                      spacing: 7,
+                      runSpacing: 6,
+                      children: [
+                        if (widget.onAppearance != null)
+                          prism.TextButton(
+                            onPressed: widget.onAppearance,
+                            child: const Text('外观'),
+                          ),
+                        if (widget.onUsage != null)
+                          prism.TextButton(
+                            onPressed: widget.onUsage,
+                            child: const Text('余额与用量'),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 8),
+                  ],
                   _group(context, style, '连接', [
                     _label(context, 'DeepSeek API Key'),
                     prism.TextField(
@@ -207,6 +235,14 @@ class _SettingsSheetState extends State<SettingsSheet> {
                         border: prism.AppShape.input,
                       ),
                     ),
+                    if (!canTemperature && !canTopP)
+                      const Padding(
+                        padding: EdgeInsets.only(top: 10),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [Text('采样'), Text('自动')],
+                        ),
+                      ),
                     if (canTemperature || canTopP) ...[
                       const SizedBox(height: 12),
                       _label(context, '采样'),
