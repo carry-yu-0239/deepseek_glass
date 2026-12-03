@@ -4,6 +4,7 @@ import 'prism_motion.dart';
 
 class GlassChip extends StatelessWidget {
   const GlassChip({
+    super.key,
     required this.label,
     required this.onTap,
     required this.glass,

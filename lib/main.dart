@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart' as material;
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
@@ -10,6 +11,7 @@ import 'api/deepseek_client.dart';
 import 'app.dart';
 import 'l10n.dart';
 import 'models/appearance_settings.dart';
+import 'services/prompt_prediction.dart';
 import 'storage/local_store.dart';
 import 'storage/workspace_store.dart';
 import 'ui/appearance_scope.dart';
@@ -20,6 +22,7 @@ void main() {
   debugPrint(
     'GlassSeek shader filters supported: ${ui.ImageFilter.isShaderFilterSupported}',
   );
+  unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
   runApp(buildGlassSeekApp());
 }
 
@@ -28,6 +31,7 @@ void main() {
 Widget buildGlassSeekApp({
   prism.LiquidGlassQuality? liquidGlass = prism.LiquidGlassQuality.ultra,
   DeepSeekClient Function()? clientFactory,
+  PromptPredictionController Function()? predictionFactory,
   LocalStore? store,
   WorkspaceStore? workspaceStore,
   AppearanceStore? appearanceStore,
@@ -36,6 +40,7 @@ Widget buildGlassSeekApp({
   appearanceStore: appearanceStore,
   home: GlassSeekApp(
     clientFactory: clientFactory,
+    predictionFactory: predictionFactory,
     store: store,
     workspaceStore: workspaceStore,
   ),
@@ -122,7 +127,7 @@ class _GlassSeekRootState extends State<_GlassSeekRoot>
             final scheme = prism.Theme.of(context).colorScheme;
             return prism.ViewScope(
               size: size,
-              isMobile: size.width < glassTabletBreakpoint,
+              isMobile: !useGlassSplitWorkspace(context),
               child: material.Theme(
                 data: material.ThemeData(
                   useMaterial3: true,

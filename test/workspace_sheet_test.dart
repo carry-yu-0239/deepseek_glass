@@ -138,6 +138,10 @@ void main() {
     );
     await tester.tap(find.byKey(const ValueKey('workspace-add')));
     await tester.pumpAndSettle();
+    final dragHandle = find.byKey(const ValueKey('project-editor-handle'));
+    expect(dragHandle, findsOneWidget);
+    expect(tester.getSize(dragHandle).width, 28);
+    expect(tester.getCenter(dragHandle).dx, closeTo(195, 1));
     await tester.enterText(
       find.byKey(const ValueKey('workspace-project-name')),
       '信号处理',
