@@ -1,4 +1,3 @@
-import 'dart:convert';
 import 'package:deepseek_glass/api/deepseek_client.dart';
 import 'package:deepseek_glass/main.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
@@ -6,8 +5,6 @@ import 'package:deepseek_glass/models/generation_settings.dart';
 import 'package:deepseek_glass/storage/local_store.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:http/http.dart' as http;
-import 'package:http/testing.dart';
 
 class _MemoryStore extends LocalStore {
   List<ChatSession> saved = [];
@@ -32,6 +29,38 @@ class _MemoryStore extends LocalStore {
   }
 }
 
+// Pin protocol behavior in deepseek_client_test.dart, and exercise the real
+// conversation widgets with completed stream events, independent of HTTP's
+// fake-clock cancellation behavior.
+class _FixtureClient extends DeepSeekClient {
+  _FixtureClient(this.text, this.reason, this.expectedPrefix);
+  final String text, reason;
+  final String? expectedPrefix;
+
+  @override
+  Stream<String> streamReply({
+    required String apiKey,
+    required List<ChatMessage> history,
+    required bool thinking,
+    required bool webSearch,
+    GenerationSettings settings = const GenerationSettings(),
+    ChatMessage? prefix,
+    Future<void>? abortTrigger,
+    void Function(List<Map<String, dynamic>> blocks)? onComplete,
+    void Function(List<Map<String, dynamic>> blocks)? onProgress,
+    void Function(String? reason)? onStop,
+  }) {
+    expect(prefix?.content, expectedPrefix);
+    final blocks = <Map<String, dynamic>>[
+      {'type': 'text', 'text': text},
+    ];
+    onProgress?.call(blocks);
+    onStop?.call(reason);
+    onComplete?.call(blocks);
+    return Stream.value(text);
+  }
+}
+
 void main() {
   testWidgets('a capped code reply keeps its text and resumes in place', (
     tester,
@@ -44,37 +73,15 @@ void main() {
     var calls = 0;
     const firstPart = '第一段。\n\n```html\n<div>';
     const after = '长回复</div>\n```';
-    DeepSeekClient makeClient() => DeepSeekClient(
-      client: MockClient((request) async {
-        final body = jsonDecode(request.body) as Map;
-        expect(body, isNot(contains('max_tokens')));
-        final first = calls++ == 0;
-        final messages = body['messages'] as List;
-        if (!first) expect(messages.last['content'].last['text'], firstPart);
-        final frames = [
-          {
-            'type': 'content_block_start',
-            'index': 0,
-            'content_block': {
-              'type': 'text',
-              'text': first ? firstPart : after,
-            },
-          },
-          {
-            'type': 'message_delta',
-            'delta': {'stop_reason': first ? 'max_tokens' : 'end_turn'},
-          },
-          {'type': 'message_stop'},
-        ];
-        return http.Response.bytes(
-          utf8.encode(
-            frames.map((frame) => 'data: ${jsonEncode(frame)}\n\n').join(),
-          ),
-          200,
-          headers: {'content-type': 'text/event-stream'},
-        );
-      }),
-    );
+    DeepSeekClient makeClient() {
+      final first = calls++ == 0;
+      return _FixtureClient(
+        first ? firstPart : after,
+        first ? 'max_tokens' : 'end_turn',
+        first ? null : firstPart,
+      );
+    }
+
     await tester.pumpWidget(
       buildGlassSeekApp(
         liquidGlass: null,
