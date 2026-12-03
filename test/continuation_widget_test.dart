@@ -91,7 +91,7 @@ void main() {
     expect(find.text('继续生成'), findsNothing);
     expect(storage.saved.single.messages, hasLength(2));
     expect(storage.saved.single.messages.last.content, firstPart + after);
-    expect(find.byTooltip('复制代码'), findsOneWidget);
+    expect(find.text('复制代码'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
 }

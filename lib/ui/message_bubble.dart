@@ -32,6 +32,29 @@ class MessageBubbleState extends State<MessageBubble> {
   bool _showSources = false;
   bool _copied = false;
   Timer? _copyTimer;
+  String? _parsedSource;
+  List<String> _code = const [];
+
+  List<String> _codeBlocks(String source) {
+    if (source == _parsedSource) return _code;
+    _parsedSource = source;
+    if (!source.contains('```') && !source.contains('~~~'))
+      return _code = const [];
+    final document = md.Document(extensionSet: md.ExtensionSet.gitHubFlavored);
+    final blocks = <String>[];
+    void scan(md.Node node) {
+      if (node is! md.Element) return;
+      if (node.tag == 'pre' && node.textContent.isNotEmpty) {
+        blocks.add(node.textContent);
+        return;
+      }
+      node.children?.forEach(scan);
+    }
+
+    document.parse(source).forEach(scan);
+    return _code = blocks;
+  }
+
   static const _urlSchemes = {'http', 'https'};
 
   void _open(String? url) {
@@ -118,6 +141,7 @@ class MessageBubbleState extends State<MessageBubble> {
     final generating =
         message.status == MessageStatus.pending ||
         message.status == MessageStatus.streaming;
+    final code = generating ? const <String>[] : _codeBlocks(message.content);
     final thought = message.blocks
         .where((b) => b['type'] == 'thinking')
         .map((b) => b['thinking']?.toString() ?? '')
@@ -220,12 +244,6 @@ class MessageBubbleState extends State<MessageBubble> {
                       data: message.content,
                       selectable: true,
                       onTapLink: (_, href, title) => _open(href),
-                      builders: {
-                        'pre': _CodeBlockBuilder(
-                          glass: prism.LiquidGlassStyle.menu(scheme),
-                          color: scheme.onSurface,
-                        ),
-                      },
                       sizedImageBuilder: (image) => prism.TextButton(
                         onPressed: () => _open(image.uri.toString()),
                         child: Text(
@@ -303,6 +321,12 @@ class MessageBubbleState extends State<MessageBubble> {
                           icon: GlyphIcon(_copied ? Glyphs.check : Glyphs.copy),
                           onPressed: () => _copy(message.content),
                         ),
+                      for (var i = 0; i < code.length; i++)
+                        GlassChip(
+                          label: code.length == 1 ? '复制代码' : '复制代码 ${i + 1}',
+                          onTap: () => _copy(code[i]),
+                          glass: glass,
+                        ),
                       if (widget.onRetry != null)
                         prism.TextButton(
                           onPressed: widget.onRetry,
@@ -312,72 +336,6 @@ class MessageBubbleState extends State<MessageBubble> {
                   ),
                 ],
               ],
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _CodeBlockBuilder extends MarkdownElementBuilder {
-  _CodeBlockBuilder({required this.glass, required this.color});
-  final prism.LiquidGlassStyle glass;
-  final Color color;
-
-  @override
-  bool isBlockElement() => true;
-
-  @override
-  Widget visitElementAfterWithContext(
-    BuildContext context,
-    md.Element element,
-    TextStyle? preferredStyle,
-    TextStyle? parentStyle,
-  ) {
-    final code = element.textContent;
-    final child = element.children?.firstOrNull;
-    final language =
-        (child is md.Element ? child.attributes['class'] : null)?.replaceFirst(
-          'language-',
-          '',
-        ) ??
-        '代码';
-    return prism.LiquidGlass(
-      style: glass,
-      borderRadius: prism.AppRadius.md,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(left: 12, right: 2),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    language,
-                    overflow: TextOverflow.ellipsis,
-                    style: prism.AppTextStyle.caption1.of(context),
-                  ),
-                ),
-                prism.IconButton(
-                  tooltip: '复制代码',
-                  icon: const GlyphIcon(Glyphs.copy),
-                  onPressed: () => Clipboard.setData(ClipboardData(text: code)),
-                ),
-              ],
-            ),
-          ),
-          SingleChildScrollView(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-            child: prism.SelectableText(
-              code,
-              style: TextStyle(
-                fontFamily: 'monospace',
-                fontSize: 13,
-                color: color,
-              ),
             ),
           ),
         ],
