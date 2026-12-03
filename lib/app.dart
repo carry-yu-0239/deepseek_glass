@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter/services.dart' show TextCapitalization;
 import 'package:flutter/material.dart' as material;
 import 'package:prism_ui/icons/icons.dart';
 import 'ui/prism_motion.dart';
