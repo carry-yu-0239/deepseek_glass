@@ -1,3 +1,4 @@
+import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 import '../api/deepseek_client.dart';
@@ -34,7 +35,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
     return Padding(padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
       child: Container(padding: const EdgeInsets.fromLTRB(22, 12, 22, 28),
         decoration: BoxDecoration(color: scheme.surface.withValues(alpha: .96), borderRadius: const BorderRadius.vertical(top: Radius.circular(30))),
-        child: SafeArea(top: false, child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
+        child: SafeArea(top: false, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
           Center(child: Container(width: 38, height: 4, decoration: BoxDecoration(color: scheme.outlineVariant, borderRadius: BorderRadius.circular(9)))),
           const SizedBox(height: 22),
           Text('连接 DeepSeek', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700, color: scheme.onSurface)),
@@ -49,10 +50,12 @@ class _SettingsSheetState extends State<SettingsSheet> {
           const SizedBox(height: 18),
           SizedBox(width: double.infinity, height: 49, child: FilledButton(onPressed: _checking ? null : _save,
             child: Text(_checking ? '保存中…' : '保存并开始使用'))),
-          if (widget.initialKey.isNotEmpty) Center(child: TextButton(onPressed: () async { await widget.onClear(); if (context.mounted) Navigator.pop(context); }, child: const Text('清除本机密钥'))),
+          if (widget.initialKey.isNotEmpty) Center(child: TextButton(onPressed: _checking ? null : () async { await widget.onClear(); if (context.mounted) Navigator.pop(context); }, child: const Text('清除本机密钥'))),
           const SizedBox(height: 8),
           Center(child: Text('API Key 在设备本地保存，直接发送至 api.deepseek.com。', textAlign: TextAlign.center, style: TextStyle(fontSize: 10, color: scheme.onSurfaceVariant))),
-        ])),
+          const SizedBox(height: 8),
+          Text('玻璃渲染：Ultra · ${ui.ImageFilter.isShaderFilterSupported ? '支持着色器滤镜' : '设备未报告着色器滤镜支持'}', style: TextStyle(fontSize: 10, color: scheme.onSurfaceVariant)),
+        ]))),
       ),
     );
   }

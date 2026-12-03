@@ -38,9 +38,9 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
             tag="$GITHUB_REF_NAME"
             test "$tag" = "v$version"
-          elif [[ "$GITHUB_REF" == refs/heads/main && "$GITHUB_EVENT_NAME" == push ]]; then
+          elif [[ "$GITHUB_REF" == refs/heads/main && ( "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == workflow_dispatch ) ]]; then
             old_version=$(git show "$PREVIOUS_SHA:pubspec.yaml" 2>/dev/null | sed -nE 's/^version:[[:space:]]*([^+[:space:]]+).*/\1/p' || true)
-            if [[ "$version" == "$old_version" ]]; then exit 0; fi
+            if [[ "$GITHUB_EVENT_NAME" == push && "$version" == "$old_version" ]]; then exit 0; fi
             tag="v$version"
             if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
               echo "Tag already exists; not replacing it."
@@ -83,14 +83,21 @@ jobs:
           name = f'{{{ns}}}name'
           if not any(p.get(name) == 'android.permission.INTERNET' for p in root.findall('uses-permission')):
               root.insert(0, ET.Element('uses-permission', {name: 'android.permission.INTERNET'}))
+          application = root.find('application')
+          if application is not None:
+              application.set(f'{{{ns}}}allowBackup', 'false')
+              application.set(f'{{{ns}}}fullBackupContent', 'false')
           tree.write(path, encoding='utf-8', xml_declaration=True)
           PY
 
       - name: Install Flutter dependencies
         run: flutter pub get
 
-      - name: Test chat and settings interaction
-        run: flutter test test/app_smoke_test.dart
+      - name: Analyze application
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+
+      - name: Run all application tests
+        run: flutter test
 
       - name: Build release APK
         run: flutter build apk --release
@@ -107,6 +114,7 @@ jobs:
           path: |
             build/app/outputs/flutter-apk/app-release.apk
             build/app/outputs/flutter-apk/SHA256SUMS.txt
+            pubspec.lock
           if-no-files-found: error
           retention-days: 30
 

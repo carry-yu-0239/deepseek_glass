@@ -1,3 +1,4 @@
+import 'dart:ui' as ui;
 import 'package:flutter/widgets.dart';
 import 'package:flutter/material.dart' as material;
 import 'package:flutter_localizations/flutter_localizations.dart';
@@ -7,6 +8,7 @@ import 'l10n.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
+  debugPrint('GlassSeek shader filters supported: ${ui.ImageFilter.isShaderFilterSupported}');
   runApp(buildGlassSeekApp());
 }
 
