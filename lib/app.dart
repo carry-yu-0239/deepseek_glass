@@ -14,6 +14,7 @@ import 'models/usage.dart';
 import 'screens/settings_sheet.dart';
 import 'screens/history_sheet.dart';
 import 'ui/glass_chip.dart';
+import 'ui/glass_controls.dart';
 import 'ui/message_bubble.dart';
 import 'storage/local_store.dart';
 import 'services/android_bridge.dart';
@@ -91,6 +92,7 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
   DeepSeekClient? _activeClient;
 
   bool _scrollQueued = false;
+  int _phoneTab = 0;
   double _composerHeight = 140;
 
   @override
@@ -718,7 +720,18 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
     if (save) unawaited(_saveSafely());
   }
 
+  void _showConversation() {
+    if (_phoneTab != 0) setState(() => _phoneTab = 0);
+  }
+
+  void _selectPhoneTab(int index) {
+    if (_phoneTab == index || !_canNavigate) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() => _phoneTab = index);
+  }
+
   void _newChat() {
+    _showConversation();
     if (!_canNavigate ||
         (_messages.isEmpty && _input.text.isEmpty && _files.isEmpty))
       return;
@@ -794,7 +807,10 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
     inline: inline,
     onSelect: inline
         ? (session) {
-            if (_canNavigate) _activate(session);
+            if (_canNavigate) {
+              _activate(session);
+              _showConversation();
+            }
           }
         : null,
     generatingSessionIds: _runs.keys.toSet(),
@@ -808,6 +824,7 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
     );
     if (!mounted || selected == null || !_canNavigate) return;
     _activate(selected);
+    _showConversation();
   }
 
   Future<void> _showTemplates() async {
@@ -849,7 +866,10 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
     final session = _sessions
         .where((candidate) => candidate.id == id)
         .firstOrNull;
-    if (session != null) _activate(session);
+    if (session != null) {
+      _activate(session);
+      _showConversation();
+    }
   }
 
   void _receiveShare(AndroidIncomingShare share) {
@@ -874,6 +894,7 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
       if (valid.length < share.files.length || share.rejectedFiles > 0)
         _error = '部分附件未添加';
     });
+    _showConversation();
     if (share.fromSelection && _input.text.isNotEmpty) {
       final session = _activeSession;
       final initial = _input.text;
@@ -996,195 +1017,312 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
     final scheme = prism.Theme.of(context).colorScheme;
     final glass = prism.LiquidGlassStyle.regular(scheme);
     _measureComposer();
-    return prism.PrismScaffold(
-      backgroundColor: scheme.surface,
-      resizeToAvoidBottomInset: true,
-      bar: PreferredSize(
-        preferredSize: const Size.fromHeight(68),
-        child: SafeArea(
-          bottom: false,
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
-            child: prism.LiquidGlass(
-              style: glass,
-              borderRadius: prism.AppRadius.xl,
-              child: prism.AppBar(
-                toolbarHeight: 58,
-                titleSpacing: 12,
-                title: Text(
-                  'GlassSeek',
-                  style: prism.AppTextStyle.headline.of(
-                    context,
-                    emphasized: true,
+    final phone =
+        MediaQuery.sizeOf(context).width -
+            MediaQuery.paddingOf(context).horizontal <
+        glassTabletBreakpoint;
+    final showDock = phone && MediaQuery.viewInsetsOf(context).bottom == 0;
+    final inset = showDock ? prism.NavigationDock.heightOf(context) + 14 : 0.0;
+    return PopScope<void>(
+      canPop: !phone || _phoneTab == 0,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop && phone && _phoneTab == 1) _selectPhoneTab(0);
+      },
+      child: prism.PrismScaffold(
+        backgroundColor: scheme.surface,
+        resizeToAvoidBottomInset: true,
+        bar: PreferredSize(
+          preferredSize: const Size.fromHeight(68),
+          child: SafeArea(
+            bottom: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(12, 6, 12, 4),
+              child: prism.LiquidGlass(
+                style: glass,
+                borderRadius: prism.AppRadius.xl,
+                child: prism.AppBar(
+                  toolbarHeight: 58,
+                  titleSpacing: 12,
+                  title: Text(
+                    'GlassSeek',
+                    style: prism.AppTextStyle.headline.of(
+                      context,
+                      emphasized: true,
+                    ),
                   ),
+                  actions: [
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          GlassToolGroup(children: _barActions()),
+                          const SizedBox(width: 4),
+                          GlassActionMenu(
+                            buttonKey: const ValueKey('chat-more'),
+                            tooltip: '更多',
+                            enabled: _canNavigate,
+                            items: [
+                              prism.PopupMenuItem(
+                                label: '提示词模板',
+                                glyph: ChatGlyphs.sparkle,
+                                onPressed: _showTemplates,
+                              ),
+                              prism.PopupMenuItem(
+                                label: '外观',
+                                glyph: ChatGlyphs.settings,
+                                onPressed: () => showGlassAppearance(context),
+                              ),
+                              prism.PopupMenuItem(
+                                label: '余额与用量',
+                                glyph: ChatGlyphs.history,
+                                onPressed: _showUsage,
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
                 ),
-                actions: [
-                  Padding(
-                    padding: const EdgeInsets.only(right: 6),
-                    child: MediaQuery.disableAnimationsOf(context)
-                        ? Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: _barActions(),
-                          )
-                        : prism.TonalButtonGroup(children: _barActions()),
-                  ),
-                ],
               ),
             ),
           ),
         ),
-      ),
-      body: Stack(
-        children: [
-          const Positioned.fill(child: GlassAppearanceBackdrop()),
-          SafeArea(
-            child: GlassWorkspaceLayout(
-              history: _history(inline: true),
-              conversation: Stack(
+        body: Stack(
+          children: [
+            const Positioned.fill(child: GlassAppearanceBackdrop()),
+            SafeArea(
+              child: Stack(
                 children: [
                   Positioned.fill(
-                    child: PrismPresence(
-                      token: (_activeSession.id, _messages.isEmpty),
-                      child: _messages.isEmpty
-                          ? Padding(
-                              padding: EdgeInsets.only(
-                                top: 12,
-                                bottom: _composerHeight + 12,
-                              ),
-                              child: _welcome(context, scheme, glass),
-                            )
-                          : ListView.builder(
-                              key: ValueKey(_activeSession.id),
-                              controller: _scroll,
-                              keyboardDismissBehavior:
-                                  ScrollViewKeyboardDismissBehavior.onDrag,
-                              padding: EdgeInsets.fromLTRB(
-                                18,
-                                12,
-                                18,
-                                _composerHeight + 24,
-                              ),
-                              itemCount: _messages.length,
-                              itemBuilder: (_, i) {
-                                final message = _messages[i];
-                                final run = _activeRun;
-                                final lastReply =
-                                    i == _messages.length - 1 &&
-                                    !message.isUser &&
-                                    _ready;
-                                Widget bubble() {
-                                  final active =
-                                      run != null &&
-                                      identical(run.reply, message);
-                                  return Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.stretch,
-                                    children: [
-                                      if (active) _liveStatus(context, run),
-                                      MessageBubble(
-                                        message: message,
-                                        scheme: scheme,
-                                        onRetry: lastReply ? _retry : null,
-                                        onContinue:
-                                            lastReply && message.canContinue
-                                            ? _continue
-                                            : null,
-                                        onEdit: message.isUser && _ready
-                                            ? () => _edit(i)
-                                            : null,
-                                        onSpeak:
-                                            _speech.available &&
-                                                !message.isUser &&
-                                                message.content.isNotEmpty &&
-                                                !active
-                                            ? () => _readAloud(message)
-                                            : null,
-                                        speaking: identical(_speaking, message),
-                                      ),
-                                      if (message.attachmentImages.isNotEmpty)
-                                        Padding(
-                                          padding: const EdgeInsets.only(
-                                            left: 38,
-                                            bottom: 10,
+                    bottom: inset,
+                    child: IndexedStack(
+                      index: phone ? _phoneTab : 0,
+                      sizing: StackFit.expand,
+                      children: [
+                        TickerMode(
+                          enabled: !phone || _phoneTab == 0,
+                          child: GlassWorkspaceLayout(
+                            history: _history(inline: true),
+                            conversation: Stack(
+                              children: [
+                                Positioned.fill(
+                                  child: PrismPresence(
+                                    token: (
+                                      _activeSession.id,
+                                      _messages.isEmpty,
+                                    ),
+                                    child: _messages.isEmpty
+                                        ? Padding(
+                                            padding: EdgeInsets.only(
+                                              top: 12,
+                                              bottom: _composerHeight + 12,
+                                            ),
+                                            child: _welcome(
+                                              context,
+                                              scheme,
+                                              glass,
+                                            ),
+                                          )
+                                        : ListView.builder(
+                                            key: ValueKey(_activeSession.id),
+                                            controller: _scroll,
+                                            keyboardDismissBehavior:
+                                                ScrollViewKeyboardDismissBehavior
+                                                    .onDrag,
+                                            padding: EdgeInsets.fromLTRB(
+                                              18,
+                                              12,
+                                              18,
+                                              _composerHeight + 24,
+                                            ),
+                                            itemCount: _messages.length,
+                                            itemBuilder: (_, i) {
+                                              final message = _messages[i];
+                                              final run = _activeRun;
+                                              final lastReply =
+                                                  i == _messages.length - 1 &&
+                                                  !message.isUser &&
+                                                  _ready;
+                                              Widget bubble() {
+                                                final active =
+                                                    run != null &&
+                                                    identical(
+                                                      run.reply,
+                                                      message,
+                                                    );
+                                                return Column(
+                                                  crossAxisAlignment:
+                                                      CrossAxisAlignment
+                                                          .stretch,
+                                                  children: [
+                                                    if (active)
+                                                      _liveStatus(context, run),
+                                                    MessageBubble(
+                                                      message: message,
+                                                      scheme: scheme,
+                                                      onRetry: lastReply
+                                                          ? _retry
+                                                          : null,
+                                                      onContinue:
+                                                          lastReply &&
+                                                              message
+                                                                  .canContinue
+                                                          ? _continue
+                                                          : null,
+                                                      onEdit:
+                                                          message.isUser &&
+                                                              _ready
+                                                          ? () => _edit(i)
+                                                          : null,
+                                                      onSpeak:
+                                                          _speech.available &&
+                                                              !message.isUser &&
+                                                              message
+                                                                  .content
+                                                                  .isNotEmpty &&
+                                                              !active
+                                                          ? () => _readAloud(
+                                                              message,
+                                                            )
+                                                          : null,
+                                                      speaking: identical(
+                                                        _speaking,
+                                                        message,
+                                                      ),
+                                                    ),
+                                                    if (message
+                                                        .attachmentImages
+                                                        .isNotEmpty)
+                                                      Padding(
+                                                        padding:
+                                                            const EdgeInsets.only(
+                                                              left: 38,
+                                                              bottom: 10,
+                                                            ),
+                                                        child: AttachmentStrip(
+                                                          items: [
+                                                            for (final entry
+                                                                in message
+                                                                    .attachmentImages
+                                                                    .entries)
+                                                              (
+                                                                name: entry.key,
+                                                                draft: null,
+                                                                saved:
+                                                                    entry.value,
+                                                              ),
+                                                          ],
+                                                        ),
+                                                      ),
+                                                  ],
+                                                );
+                                              }
+
+                                              return PrismPresence(
+                                                key: ObjectKey(message),
+                                                token: message,
+                                                animateOnMount: _entering
+                                                    .remove(message),
+                                                child:
+                                                    identical(
+                                                      message,
+                                                      run?.reply,
+                                                    )
+                                                    ? ValueListenableBuilder<
+                                                        int
+                                                      >(
+                                                        valueListenable:
+                                                            _revision,
+                                                        builder: (_, _, _) =>
+                                                            bubble(),
+                                                      )
+                                                    : bubble(),
+                                              );
+                                            },
                                           ),
-                                          child: AttachmentStrip(
-                                            items: [
-                                              for (final entry
-                                                  in message
-                                                      .attachmentImages
-                                                      .entries)
-                                                (
-                                                  name: entry.key,
-                                                  draft: null,
-                                                  saved: entry.value,
-                                                ),
+                                  ),
+                                ),
+                                Positioned(
+                                  bottom: 8,
+                                  left: 0,
+                                  right: 0,
+                                  child:
+                                      NotificationListener<
+                                        SizeChangedLayoutNotification
+                                      >(
+                                        onNotification: (_) {
+                                          _measureComposer();
+                                          return false;
+                                        },
+                                        child: SizeChangedLayoutNotifier(
+                                          child: Column(
+                                            key: _composerKey,
+                                            mainAxisSize: MainAxisSize.min,
+                                            children: [
+                                              prism.AnimatedEntries(
+                                                children: [
+                                                  if (_error != null)
+                                                    Padding(
+                                                      key: const ValueKey(
+                                                        'chat-error',
+                                                      ),
+                                                      padding:
+                                                          const EdgeInsets.fromLTRB(
+                                                            18,
+                                                            0,
+                                                            18,
+                                                            8,
+                                                          ),
+                                                      child: Text(
+                                                        _error!,
+                                                        style: prism
+                                                            .AppTextStyle
+                                                            .footnote
+                                                            .of(context)
+                                                            .copyWith(
+                                                              color:
+                                                                  scheme.error,
+                                                            ),
+                                                      ),
+                                                    ),
+                                                ],
+                                              ),
+                                              _composer(context, glass, scheme),
                                             ],
                                           ),
                                         ),
-                                    ],
-                                  );
-                                }
-
-                                return PrismPresence(
-                                  key: ObjectKey(message),
-                                  token: message,
-                                  animateOnMount: _entering.remove(message),
-                                  child: identical(message, run?.reply)
-                                      ? ValueListenableBuilder<int>(
-                                          valueListenable: _revision,
-                                          builder: (_, _, _) => bubble(),
-                                        )
-                                      : bubble(),
-                                );
-                              },
-                            ),
-                    ),
-                  ),
-                  Positioned(
-                    bottom: 8,
-                    left: 0,
-                    right: 0,
-                    child: NotificationListener<SizeChangedLayoutNotification>(
-                      onNotification: (_) {
-                        _measureComposer();
-                        return false;
-                      },
-                      child: SizeChangedLayoutNotifier(
-                        child: Column(
-                          key: _composerKey,
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            prism.AnimatedEntries(
-                              children: [
-                                if (_error != null)
-                                  Padding(
-                                    key: const ValueKey('chat-error'),
-                                    padding: const EdgeInsets.fromLTRB(
-                                      18,
-                                      0,
-                                      18,
-                                      8,
-                                    ),
-                                    child: Text(
-                                      _error!,
-                                      style: prism.AppTextStyle.footnote
-                                          .of(context)
-                                          .copyWith(color: scheme.error),
-                                    ),
-                                  ),
+                                      ),
+                                ),
                               ],
                             ),
-                            _composer(context, glass, scheme),
-                          ],
+                          ),
                         ),
-                      ),
+                        if (phone)
+                          TickerMode(
+                            enabled: _phoneTab == 1,
+                            child: _history(inline: true),
+                          ),
+                      ],
                     ),
                   ),
+                  if (phone)
+                    Positioned(
+                      left: 0,
+                      right: 0,
+                      bottom: 0,
+                      child: GlassPhoneDock(
+                        visible: showDock,
+                        index: _phoneTab,
+                        onSelected: _selectPhoneTab,
+                      ),
+                    ),
                 ],
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -1363,36 +1501,45 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
               ),
               Row(
                 children: [
-                  prism.IconButton(
-                    tooltip: '添加附件',
-                    onPressed: _ready ? _pickFiles : null,
-                    icon: const GlyphIcon(ChatGlyphs.attachment),
-                  ),
                   Expanded(
                     child: Wrap(
-                      spacing: 3,
+                      spacing: 5,
                       runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
                       children: [
-                        prism.IconButton(
-                          tooltip: '提示词模板',
-                          onPressed: _showTemplates,
-                          icon: const GlyphIcon(ChatGlyphs.sparkle),
+                        GlassToolGroup(
+                          fused: true,
+                          size: prism.TonalButtonSize.section,
+                          children: [
+                            prism.IconButton(
+                              tooltip: '添加附件',
+                              onPressed: _ready ? _pickFiles : null,
+                              icon: const GlyphIcon(ChatGlyphs.attachment),
+                            ),
+                            prism.IconButton(
+                              tooltip: '提示词模板',
+                              onPressed: _showTemplates,
+                              icon: const GlyphIcon(ChatGlyphs.sparkle),
+                            ),
+                            if (_speech.available)
+                              prism.IconButton(
+                                tooltip: _recording ? '结束录音' : '语音输入',
+                                onPressed: _transcribing || _startingRecording
+                                    ? null
+                                    : _toggleRecording,
+                                icon: _transcribing
+                                    ? const prism.ActivityIndicator(
+                                        size: 17,
+                                        semanticLabel: '正在识别',
+                                      )
+                                    : GlyphIcon(
+                                        _recording
+                                            ? ChatGlyphs.stop
+                                            : _voiceGlyph,
+                                      ),
+                              ),
+                          ],
                         ),
-                        if (_speech.available)
-                          prism.IconButton(
-                            tooltip: _recording ? '结束录音' : '语音输入',
-                            onPressed: _transcribing || _startingRecording
-                                ? null
-                                : _toggleRecording,
-                            icon: _transcribing
-                                ? const prism.ActivityIndicator(
-                                    size: 17,
-                                    semanticLabel: '正在识别',
-                                  )
-                                : GlyphIcon(
-                                    _recording ? ChatGlyphs.stop : _voiceGlyph,
-                                  ),
-                          ),
                         _MiniToggle(
                           glyph: ChatGlyphs.thinking,
                           label: '深度思考',
@@ -1409,30 +1556,17 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
                     ),
                   ),
                   const SizedBox(width: 4),
-                  ElasticControl(
-                    enabled: _busy || _uploading || _ready,
-                    child: prism.IconButton.filled(
-                      key: const ValueKey('send-stop'),
-                      tooltip: _uploading ? '取消上传' : (_busy ? '停止生成' : '发送消息'),
-                      onPressed: _busy || _uploading
-                          ? _stop
-                          : (_ready ? _send : null),
-                      style: prism.ButtonStyle.from(
-                        backgroundColor: _busy
-                            ? scheme.surfaceContainerHighest
-                            : scheme.primary,
-                        foregroundColor: _busy
-                            ? scheme.onSurfaceVariant
-                            : scheme.onPrimary,
-                        shape: prism.AppShape.full,
-                      ),
-                      icon: PrismPresence(
-                        token: _busy || _uploading,
-                        child: GlyphIcon(
-                          _busy || _uploading
-                              ? ChatGlyphs.stop
-                              : ChatGlyphs.send,
-                        ),
+                  GlassIconAction(
+                    buttonKey: const ValueKey('send-stop'),
+                    primary: !_busy && !_uploading,
+                    tooltip: _uploading ? '取消上传' : (_busy ? '停止生成' : '发送消息'),
+                    onPressed: _busy || _uploading
+                        ? _stop
+                        : (_ready ? _send : null),
+                    icon: PrismPresence(
+                      token: _busy || _uploading,
+                      child: GlyphIcon(
+                        _busy || _uploading ? ChatGlyphs.stop : ChatGlyphs.send,
                       ),
                     ),
                   ),

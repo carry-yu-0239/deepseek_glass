@@ -22,7 +22,7 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(find.byType(prism.PrismScaffold), findsOneWidget);
-      expect(find.byType(prism.TonalButtonGroup), findsOneWidget);
+      expect(find.byType(prism.TonalButtonGroup), findsNWidgets(2));
       expect(find.byType(prism.ElasticPress), findsWidgets);
       expect(find.byType(prism.PressSurface), findsWidgets);
       expect(find.text('GlassSeek'), findsOneWidget);
