@@ -75,25 +75,8 @@ jobs:
             rm -f test/widget_test.dart
           fi
 
-      - name: Enable network access in release APK
-        run: |
-          python3 - <<'PY'
-          import xml.etree.ElementTree as ET
-          from pathlib import Path
-          path = Path('android/app/src/main/AndroidManifest.xml')
-          ns = 'http://schemas.android.com/apk/res/android'
-          ET.register_namespace('android', ns)
-          tree = ET.parse(path)
-          root = tree.getroot()
-          name = f'{{{ns}}}name'
-          if not any(p.get(name) == 'android.permission.INTERNET' for p in root.findall('uses-permission')):
-              root.insert(0, ET.Element('uses-permission', {name: 'android.permission.INTERNET'}))
-          application = root.find('application')
-          if application is not None:
-              application.set(f'{{{ns}}}allowBackup', 'false')
-              application.set(f'{{{ns}}}fullBackupContent', 'false')
-          tree.write(path, encoding='utf-8', xml_declaration=True)
-          PY
+      - name: Apply native Android integrations
+        run: python3 platform/android/apply_overlay.py
 
       - name: Install Flutter dependencies
         run: flutter pub get

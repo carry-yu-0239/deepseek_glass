@@ -1,9 +1,6 @@
 import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter/material.dart' as material;
-import 'package:flutter_markdown/flutter_markdown.dart';
-import 'package:markdown/markdown.dart' as md;
 import 'package:prism_ui/prism_ui.dart' as prism;
 import 'package:prism_ui/icons/icons.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -11,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 import '../models/chat_message.dart';
 import 'glass_chip.dart';
 import 'prism_motion.dart';
+import 'rich_reply.dart';
 
 class MessageBubble extends StatefulWidget {
   const MessageBubble({
@@ -19,10 +17,13 @@ class MessageBubble extends StatefulWidget {
     this.onRetry,
     this.onContinue,
     this.onEdit,
+    this.onSpeak,
+    this.speaking = false,
   });
   final ChatMessage message;
   final prism.ColorScheme scheme;
-  final VoidCallback? onRetry, onContinue, onEdit;
+  final VoidCallback? onRetry, onContinue, onEdit, onSpeak;
+  final bool speaking;
   @override
   State<MessageBubble> createState() => MessageBubbleState();
 }
@@ -32,29 +33,10 @@ class MessageBubbleState extends State<MessageBubble> {
   bool _showSources = false;
   bool _copied = false;
   Timer? _copyTimer;
-  String? _parsedSource;
-  List<String> _code = const [];
-
-  List<String> _codeBlocks(String source) {
-    if (source == _parsedSource) return _code;
-    _parsedSource = source;
-    if (!source.contains('```') && !source.contains('~~~'))
-      return _code = const [];
-    final document = md.Document(extensionSet: md.ExtensionSet.gitHubFlavored);
-    final blocks = <String>[];
-    void scan(md.Node node) {
-      if (node is! md.Element) return;
-      if (node.tag == 'pre' && node.textContent.isNotEmpty) {
-        blocks.add(node.textContent);
-        return;
-      }
-      node.children?.forEach(scan);
-    }
-
-    document.parse(source).forEach(scan);
-    return _code = blocks;
-  }
-
+  static const _readGlyph = Glyph([
+    GlyphPath('M4 9 H8 L12 5 V19 L8 15 H4 Z', role: GlyphRole.line),
+    GlyphPath('M15 9 Q18 12 15 15 M18 6 Q23 12 18 18', role: GlyphRole.line),
+  ]);
   static const _urlSchemes = {'http', 'https'};
 
   void _open(String? url) {
@@ -141,7 +123,6 @@ class MessageBubbleState extends State<MessageBubble> {
     final generating =
         message.status == MessageStatus.pending ||
         message.status == MessageStatus.streaming;
-    final code = generating ? const <String>[] : _codeBlocks(message.content);
     final thought = message.blocks
         .where((b) => b['type'] == 'thinking')
         .map((b) => b['thinking']?.toString() ?? '')
@@ -238,39 +219,11 @@ class MessageBubbleState extends State<MessageBubble> {
                     ),
                   )
                 else if (message.content.isNotEmpty)
-                  material.Material(
-                    type: material.MaterialType.transparency,
-                    child: MarkdownBody(
-                      data: message.content,
-                      selectable: true,
-                      onTapLink: (_, href, title) => _open(href),
-                      sizedImageBuilder: (image) => prism.TextButton(
-                        onPressed: () => _open(image.uri.toString()),
-                        child: Text(
-                          image.alt?.trim().isNotEmpty == true
-                              ? image.alt!
-                              : '打开图片',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                      styleSheet:
-                          MarkdownStyleSheet.fromTheme(
-                            material.Theme.of(context),
-                          ).copyWith(
-                            p: prism.AppTextStyle.body
-                                .of(context)
-                                .copyWith(color: scheme.onSurface),
-                            code: TextStyle(
-                              fontFamily: 'monospace',
-                              color: scheme.onSurface,
-                            ),
-                            codeblockDecoration: ShapeDecoration(
-                              color: scheme.surfaceContainerHighest,
-                              shape: prism.AppShape.md,
-                            ),
-                          ),
-                    ),
+                  RichReply(
+                    text: message.content,
+                    scheme: scheme,
+                    streaming: generating,
+                    onOpen: _open,
                   ),
                 if (sources.isNotEmpty) ...[
                   const SizedBox(height: 8),
@@ -321,11 +274,13 @@ class MessageBubbleState extends State<MessageBubble> {
                           icon: GlyphIcon(_copied ? Glyphs.check : Glyphs.copy),
                           onPressed: () => _copy(message.content),
                         ),
-                      for (var i = 0; i < code.length; i++)
-                        GlassChip(
-                          label: code.length == 1 ? '复制代码' : '复制代码 ${i + 1}',
-                          onTap: () => _copy(code[i]),
-                          glass: glass,
+                      if (widget.onSpeak != null && message.content.isNotEmpty)
+                        prism.IconButton(
+                          tooltip: widget.speaking ? '停止朗读' : '朗读',
+                          icon: GlyphIcon(
+                            widget.speaking ? ChatGlyphs.stop : _readGlyph,
+                          ),
+                          onPressed: widget.onSpeak,
                         ),
                       if (widget.onRetry != null)
                         prism.TextButton(

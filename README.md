@@ -13,12 +13,13 @@ Native Flutter DeepSeek client with Prism UI liquid-glass styling and BYOK.
 This source bundle contains the Flutter application layer. Generate the native Android/iOS runner once, then run it:
 
 ```bash
-flutter create --platforms android,ios .
+flutter create --no-pub --platforms android --org=com.carryyu.glassseek --project-name=deepseek_glass .
+python3 platform/android/apply_overlay.py
 flutter pub get
 flutter run
 ```
 
-For Android release builds, confirm the generated `android/app/src/main/AndroidManifest.xml` includes the `INTERNET` permission.
+The overlay adds Android share targets, selected-text actions, audio capture/playback, and generation notifications. The notification service keeps generation active while the app is backgrounded; force-stop or process destruction ends active requests.
 
 ## Current implementation
 
@@ -30,9 +31,12 @@ For Android release builds, confirm the generated `android/app/src/main/AndroidM
 - API key in `flutter_secure_storage`; AES-256-GCM encrypted conversations in local SharedPreferences; the encryption key is stored in platform secure storage. Legacy histories migrate automatically.
 - Markdown and copyable code blocks, searchable/renameable/deletable chat history, and editing or re-generating into a separate conversation without replacing the original.
 
-## Notes
+## Chat workspace
 
-The DeepSeek Chat Demo informs the Messages API behavior. Voice, Mermaid rendering and ZIP history transfer are not part of this release.
+- Parallel generation per conversation, live generation status, automatic conversation titles, pinned/favorite/archived history, prompt templates, token usage estimates and account balance.
+- Math, highlighted code, Mermaid flowcharts, image previews and upload progress.
+- Android share and selection entry points, DeepSeek speech, generation notifications, Markdown/PDF/long-image export.
+- Prism appearance settings, motion and two-column tablet workspace.
 
 `prism_ui` is GPL-3.0. This app depends on it directly; if you distribute the app, the combined work may be subject to GPL-3.0 obligations, including corresponding source and legal notices. Review the package license before distribution. The DeepSeek `chat-demo` is MIT; its license does not override Prism UI's license.
 

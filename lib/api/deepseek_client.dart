@@ -2,8 +2,10 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
+import 'package:uuid/uuid.dart';
 import '../models/chat_message.dart';
 import '../models/generation_settings.dart';
+import '../models/usage.dart';
 import 'request_history.dart';
 
 class DeepSeekClient {
@@ -13,6 +15,47 @@ class DeepSeekClient {
   static const connectionTimeout = Duration(seconds: 30);
   static const idleTimeout = Duration(seconds: 90);
   static const totalTimeout = Duration(minutes: 10);
+
+  /// Configure one client per run. Observers are captured per request.
+  bool generateTitle = false;
+  void Function(String title)? onTitle;
+  void Function(DeepSeekUsage latest)? onUsage;
+
+  // The high-safety / web / title extension ignores custom sampling. The
+  // document path retains its existing compatibility envelope without web tools.
+  static List<SamplingMode> supportedSampling({
+    required GenerationSettings settings,
+    required bool thinking,
+    required bool hasDocument,
+  }) => [
+    SamplingMode.automatic,
+    if (hasDocument && !thinking) SamplingMode.temperature,
+    if (hasDocument &&
+        ((thinking && !settings.isPro) || (!thinking && settings.isPro)))
+      SamplingMode.topP,
+  ];
+
+  Future<DeepSeekBalance> fetchBalance(String key) async {
+    final response = await _client
+        .get(
+          Uri.parse('https://api.deepseek.com/user/balance'),
+          headers: {
+            'Authorization': 'Bearer $key',
+            'Accept': 'application/json',
+          },
+        )
+        .timeout(connectionTimeout);
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw DeepSeekFailure(switch (response.statusCode) {
+        401 || 403 => 'API Key 无效',
+        429 => '查询过于频繁',
+        _ => '余额查询失败（${response.statusCode}）',
+      });
+    }
+    final data = jsonDecode(utf8.decode(response.bodyBytes));
+    if (data is! Map) throw const FormatException('余额响应格式有误');
+    return DeepSeekBalance.fromJson(data);
+  }
 
   Future<void> verifyKey(String key) async {
     final response = await _client
@@ -60,6 +103,48 @@ class DeepSeekClient {
           r'https?://[^\s]+',
           caseSensitive: false,
         ).hasMatch(history.last.content);
+    final permittedSampling = supportedSampling(
+      settings: settings,
+      thinking: thinking,
+      hasDocument: hasDocument,
+    );
+    final sampling = permittedSampling.contains(settings.sampling)
+        ? settings.sampling
+        : SamplingMode.automatic;
+    // The official integrated title is free and needs no separate request.
+    // Do not use it if that would disable genuinely supported document sampling.
+    final wantsTitle =
+        generateTitle && prefix == null && sampling == SamplingMode.automatic;
+    final titleObserver = onTitle;
+    final usageObserver = onUsage;
+    final startedAt = DateTime.now().toUtc();
+    var usage = DeepSeekUsageRecord(
+      id: const Uuid().v4(),
+      model: settings.model,
+      startedAt: startedAt,
+      reportedAt: startedAt,
+    );
+    void updateUsage(Object? raw, {required bool complete}) {
+      if (raw is! Map ||
+          !raw.keys.any(
+            const {
+              'input_tokens',
+              'cache_read_input_tokens',
+              'cache_creation_input_tokens',
+              'output_tokens',
+              'server_tool_use',
+            }.contains,
+          )) {
+        return;
+      }
+      usage = usage.withProvider(
+        usage: raw,
+        reportedAt: DateTime.now().toUtc(),
+        complete: complete,
+      );
+      usageObserver?.call(DeepSeekUsage([usage]));
+    }
+
     final payload = <String, dynamic>{
       'model': settings.model,
       'stream': true,
@@ -68,10 +153,9 @@ class DeepSeekClient {
       'messages': messages,
       'thinking': {'type': thinking ? 'enabled' : 'disabled'},
       if (thinking) 'output_config': {'effort': settings.effort},
-      if (!thinking && settings.sampling == SamplingMode.temperature)
+      if (sampling == SamplingMode.temperature)
         'temperature': settings.temperature,
-      if (settings.sampling == SamplingMode.topP &&
-          ((thinking && !settings.isPro) || (!thinking && settings.isPro)))
+      if (sampling == SamplingMode.topP)
         'top_p': thinking ? settings.topP.clamp(.95, 1) : settings.topP,
       if (!hasDocument && (webSearch || link))
         'tools': [
@@ -80,7 +164,7 @@ class DeepSeekClient {
           if (link) {'type': 'deepseek_read_url', 'name': 'deepseek_read_url'},
         ],
       if (!hasDocument) 'safety_check': {'level': 'high'},
-      if (!hasDocument) 'title': {'enabled': false},
+      if (wantsTitle || !hasDocument) 'title': {'enabled': wantsTitle},
     };
     final deadline = Completer<void>();
     final timer = Timer(totalTimeout, () => deadline.complete());
@@ -113,6 +197,7 @@ class DeepSeekClient {
     final data = <String>[];
     String? eventName;
     String? stopReason;
+    String? suggestedTitle;
     try {
       final response = await _client.send(request).timeout(connectionTimeout);
       if (response.statusCode < 200 || response.statusCode >= 300) {
@@ -159,6 +244,10 @@ class DeepSeekClient {
         }
         final index = event['index'];
         switch (event['type']) {
+          case 'message_start':
+            final message = event['message'];
+            if (message is Map) updateUsage(message['usage'], complete: false);
+            break;
           case 'content_block_start':
             final value = event['content_block'];
             if (index is! int || value is! Map) {
@@ -219,10 +308,28 @@ class DeepSeekClient {
             break;
           case 'message_delta':
             final delta = event['delta'];
-            if (delta is Map)
-              stopReason = delta['stop_reason'] as String? ?? stopReason;
+            if (delta is Map) {
+              final reason = delta['stop_reason'];
+              if (reason is String) stopReason = reason;
+              if (wantsTitle &&
+                  (stopReason == 'end_turn' || stopReason == 'max_tokens')) {
+                final title = delta['title'];
+                if (title is String) {
+                  final normalized = title.trim().replaceAll(
+                    RegExp(r'\s+'),
+                    ' ',
+                  );
+                  if (normalized.isNotEmpty) suggestedTitle = normalized;
+                }
+              }
+            }
+            updateUsage(event['usage'], complete: stopReason != null);
             break;
           case 'message_stop':
+            if (suggestedTitle case final title?
+                when stopReason == 'end_turn' || stopReason == 'max_tokens') {
+              titleObserver?.call(title);
+            }
             onStop?.call(stopReason);
             if (stopReason == 'refusal') throw const DeepSeekFailure('本次请求未完成');
             if (stopReason == 'tool_use')

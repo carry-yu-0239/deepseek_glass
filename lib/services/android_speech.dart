@@ -1,0 +1,226 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:flutter/foundation.dart' show visibleForTesting;
+import 'package:http/http.dart' as http;
+import 'package:http_parser/http_parser.dart';
+
+import 'android_bridge.dart';
+
+/// Dart implementation of the official DeepSeek speech tools. Device audio
+/// only leaves the cache when the user finishes recording or requests TTS.
+class DeepSeekSpeech {
+  DeepSeekSpeech({http.Client? client}) : _client = client ?? http.Client();
+
+  final http.Client _client;
+  Completer<void>? _speakingAbort;
+  Completer<void>? _transcribingAbort;
+  int _speechId = 0;
+  bool _disposed = false;
+
+  static const _tools = 'https://api.deepseek.com/v1/tools';
+  static const _asrTimeout = Duration(seconds: 75);
+  static const _ttsTimeout = Duration(seconds: 60);
+  static const _maxWavBytes = 8 * 1024 * 1024;
+  static const _maxTextChunk = 1800;
+
+  bool get available => AndroidBridge.available;
+
+  Future<void> startRecording() {
+    if (_disposed) throw StateError('录音不可用');
+    return AndroidBridge.startRecording();
+  }
+
+  Future<void> cancelRecording() async {
+    final pending = _transcribingAbort;
+    if (pending != null && !pending.isCompleted) pending.complete();
+    if (available) await AndroidBridge.cancelRecording();
+  }
+
+  Future<String> stopRecordingAndTranscribe(String apiKey) async {
+    final filename = await AndroidBridge.finishRecording();
+    if (filename == null) return '';
+    final file = File(filename);
+    final abort = Completer<void>();
+    if (_disposed) {
+      await _delete(file);
+      return '';
+    }
+    final previous = _transcribingAbort;
+    if (previous != null && !previous.isCompleted) previous.complete();
+    _transcribingAbort = abort;
+    final timer = Timer(_asrTimeout, () {
+      if (!abort.isCompleted) abort.complete();
+    });
+    try {
+      final length = await file.length();
+      if (length <= 44 || length > _maxWavBytes) return '';
+      final request = http.AbortableMultipartRequest(
+        'POST',
+        Uri.parse('$_tools/asr'),
+        abortTrigger: abort.future,
+      );
+      request.headers['Authorization'] = 'Bearer $apiKey';
+      request.files.add(
+        http.MultipartFile(
+          'file',
+          file.openRead(),
+          length,
+          filename: 'recording.wav',
+          contentType: MediaType('audio', 'wav'),
+        ),
+      );
+      final response = await http.Response.fromStream(
+        await _client.send(request),
+      );
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw SpeechException('语音识别失败', response.statusCode);
+      }
+      final value = jsonDecode(utf8.decode(response.bodyBytes));
+      if (value is! Map || value['text'] is! String) {
+        throw const SpeechException('无法读取识别结果');
+      }
+      return (value['text'] as String).trim();
+    } finally {
+      timer.cancel();
+      if (identical(_transcribingAbort, abort)) _transcribingAbort = null;
+      await _delete(file);
+    }
+  }
+
+  /// Resolves once playback finishes, or once stopped by the user.
+  Future<void> speak(
+    String apiKey,
+    String text, {
+    String voice = 'stella',
+  }) async {
+    if (!available || _disposed) throw StateError('朗读不可用');
+    if (voice != 'stella' && voice != 'tide') {
+      throw ArgumentError.value(voice, 'voice');
+    }
+    final pieces = speechChunks(text);
+    if (pieces.isEmpty) return;
+    await stopSpeaking();
+    if (_disposed) return;
+    final abort = Completer<void>();
+    final id = ++_speechId;
+    _speakingAbort = abort;
+    try {
+      for (final part in pieces) {
+        if (abort.isCompleted || id != _speechId) return;
+        final request = http.AbortableRequest(
+          'POST',
+          Uri.parse('$_tools/tts'),
+          abortTrigger: abort.future,
+        );
+        request.headers['Authorization'] = 'Bearer $apiKey';
+        request.headers['Content-Type'] = 'application/json';
+        request.body = jsonEncode({
+          'text': part,
+          'voice_id': voice,
+          'format': 'pcm',
+          'filter_markdown': true,
+        });
+        final response = await _client.send(request).timeout(_ttsTimeout);
+        if (response.statusCode < 200 || response.statusCode >= 300) {
+          await response.stream.drain<void>().timeout(_ttsTimeout);
+          throw SpeechException('朗读失败', response.statusCode);
+        }
+        if (abort.isCompleted || id != _speechId) return;
+        await AndroidBridge.openAudioOutput(id);
+
+        // API PCM is little-endian Int16 mono at 24 kHz. Preserve the last
+        // byte of an incomplete sample across arbitrary network boundaries.
+        int? leftover;
+        await for (final chunk in response.stream.timeout(_ttsTimeout)) {
+          if (abort.isCompleted || id != _speechId) return;
+          final joined = Uint8List(chunk.length + (leftover == null ? 0 : 1));
+          final prefix = leftover == null ? 0 : 1;
+          if (leftover != null) joined[0] = leftover;
+          joined.setRange(prefix, joined.length, chunk);
+          final end = joined.length & ~1;
+          leftover = end == joined.length ? null : joined.last;
+          for (var offset = 0; offset < end; offset += 8192) {
+            if (abort.isCompleted || id != _speechId) return;
+            final boundary = offset + 8192 < end ? offset + 8192 : end;
+            await AndroidBridge.writeAudioOutput(
+              id,
+              Uint8List.sublistView(joined, offset, boundary),
+            );
+          }
+        }
+        await AndroidBridge.finishAudioOutput(id);
+      }
+    } on Object {
+      if (!abort.isCompleted && id == _speechId && !_disposed) rethrow;
+    } finally {
+      if (!abort.isCompleted) abort.complete();
+      if (id == _speechId) {
+        _speakingAbort = null;
+        await AndroidBridge.stopAudioOutput(id);
+      }
+    }
+  }
+
+  Future<void> stopSpeaking() async {
+    final interrupt = _speakingAbort;
+    if (interrupt != null && !interrupt.isCompleted) interrupt.complete();
+    final id = _speechId;
+    _speechId++;
+    _speakingAbort = null;
+    if (available && id > 0) await AndroidBridge.stopAudioOutput(id);
+  }
+
+  Future<void> dispose() async {
+    if (_disposed) return;
+    _disposed = true;
+    _client.close();
+    await Future.wait([cancelRecording(), stopSpeaking()]);
+  }
+
+  // Segment on sentence boundaries where possible; fall back to Unicode
+  // scalar boundaries rather than splitting a surrogate pair.
+  @visibleForTesting
+  static List<String> speechChunks(String markdown) {
+    final text = markdown.trim();
+    if (text.isEmpty) return const [];
+    final scalars = text.runes.toList(growable: false);
+    const separators = {0x0a, 0x3002, 0xff1f, 0xff01, 0x2e, 0x21, 0x3f};
+    final pieces = <String>[];
+    for (var start = 0; start < scalars.length;) {
+      var end = start + _maxTextChunk;
+      if (end >= scalars.length) {
+        end = scalars.length;
+      } else {
+        for (var i = end - 1; i > start + _maxTextChunk ~/ 2; i--) {
+          if (separators.contains(scalars[i])) {
+            end = i + 1;
+            break;
+          }
+        }
+      }
+      final piece = String.fromCharCodes(scalars.getRange(start, end)).trim();
+      if (piece.isNotEmpty) pieces.add(piece);
+      start = end;
+    }
+    return pieces;
+  }
+
+  static Future<void> _delete(File file) async {
+    try {
+      await file.delete();
+    } on FileSystemException {
+      // Recording cache is cleaned periodically by the native bridge.
+    }
+  }
+}
+
+class SpeechException implements Exception {
+  const SpeechException(this.message, [this.status]);
+  final String message;
+  final int? status;
+  @override
+  String toString() => status == null ? message : '$message ($status)';
+}

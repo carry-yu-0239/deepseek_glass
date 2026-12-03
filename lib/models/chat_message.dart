@@ -1,5 +1,6 @@
 import 'package:uuid/uuid.dart';
 import 'generation_settings.dart';
+import 'usage.dart';
 
 enum MessageStatus { pending, streaming, completed, interrupted, failed }
 
@@ -12,10 +13,13 @@ class ChatMessage {
     List<Map<String, dynamic>>? blocks,
     this.stopReason,
     this.generation,
+    this.usage,
+    Map<String, String>? attachmentImages,
     List<String>? attachments,
   }) : createdAt = createdAt ?? DateTime.now(),
        blocks = blocks ?? [],
-       attachments = attachments ?? [];
+       attachments = attachments ?? [],
+       attachmentImages = attachmentImages ?? {};
   final String role;
   String content;
   final DateTime createdAt;
@@ -24,6 +28,8 @@ class ChatMessage {
   String? stopReason;
   final GenerationSettings? generation;
   final List<String> attachments;
+  final Map<String, String> attachmentImages;
+  DeepSeekUsage? usage;
   bool get canContinue =>
       status == MessageStatus.interrupted &&
       (stopReason == 'max_tokens' || stopReason == 'stopped') &&
@@ -55,6 +61,8 @@ class ChatMessage {
     'stopReason': stopReason,
     if (generation != null) 'generation': generation!.toJson(),
     if (attachments.isNotEmpty) 'attachments': attachments,
+    if (attachmentImages.isNotEmpty) 'attachmentImages': attachmentImages,
+    if (usage != null) 'usage': usage!.toJson(),
   };
   factory ChatMessage.fromJson(Map<String, dynamic> json) {
     final role = json['role'] as String;
@@ -78,6 +86,12 @@ class ChatMessage {
               json['generation'] as Map<String, dynamic>,
             )
           : null,
+      usage: json['usage'] is Map<String, dynamic>
+          ? DeepSeekUsage.fromJson(json['usage'] as Map<String, dynamic>)
+          : null,
+      attachmentImages: (json['attachmentImages'] as Map?)?.map(
+        (key, value) => MapEntry(key.toString(), value.toString()),
+      ),
       attachments: (json['attachments'] as List? ?? const [])
           .whereType<String>()
           .toList(),
@@ -90,12 +104,19 @@ class ChatMessage {
 }
 
 class ChatSession {
-  ChatSession({String? id, List<ChatMessage>? messages, this.name})
-    : id = id ?? const Uuid().v4(),
-      messages = messages ?? [];
+  ChatSession({
+    String? id,
+    List<ChatMessage>? messages,
+    this.name,
+    this.pinned = false,
+    this.favorite = false,
+    this.archived = false,
+  }) : id = id ?? const Uuid().v4(),
+       messages = messages ?? [];
   final String id;
   final List<ChatMessage> messages;
   String? name;
+  bool pinned, favorite, archived;
   String get title {
     if (name case final title? when title.trim().isNotEmpty) return title;
     for (final m in messages) {
@@ -108,11 +129,17 @@ class ChatSession {
   Map<String, dynamic> toJson() => {
     'id': id,
     if (name != null) 'name': name,
+    if (pinned) 'pinned': true,
+    if (favorite) 'favorite': true,
+    if (archived) 'archived': true,
     'messages': messages.map((m) => m.toJson()).toList(),
   };
   factory ChatSession.fromJson(Map<String, dynamic> json) => ChatSession(
     id: json['id'] as String,
     name: json['name'] as String?,
+    pinned: json['pinned'] == true,
+    favorite: json['favorite'] == true,
+    archived: json['archived'] == true,
     messages: (json['messages'] as List)
         .map((e) => ChatMessage.fromJson(Map<String, dynamic>.from(e as Map)))
         .toList(),

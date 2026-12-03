@@ -7,13 +7,24 @@ import 'package:prism_ui/icons/icons.dart';
 import 'ui/prism_motion.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 import 'api/deepseek_client.dart';
+import 'api/request_history.dart';
 import 'models/chat_message.dart';
 import 'models/generation_settings.dart';
+import 'models/usage.dart';
 import 'screens/settings_sheet.dart';
 import 'screens/history_sheet.dart';
 import 'ui/glass_chip.dart';
 import 'ui/message_bubble.dart';
 import 'storage/local_store.dart';
+import 'services/android_bridge.dart';
+import 'services/android_speech.dart';
+import 'ui/attachment_preview.dart';
+import 'screens/usage_sheet.dart';
+import 'screens/prompt_templates.dart';
+import 'screens/appearance_sheet.dart';
+import 'ui/appearance_backdrop.dart';
+import 'ui/appearance_scope.dart';
+import 'ui/appearance_workspace.dart';
 
 class GlassSeekApp extends StatefulWidget {
   const GlassSeekApp({super.key, this.clientFactory, this.store});
@@ -34,7 +45,11 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
   final List<ChatSession> _sessions = [];
   List<ChatMessage> get _messages => _activeSession.messages;
   String? _apiKey;
-  bool _busy = false;
+  final _runs = <String, _GenerationRun>{};
+  final _drafts = <String, ({String text, List<PlatformFile> files})>{};
+  _GenerationRun? get _activeRun => _runs[_activeSession.id];
+  bool get _busy => _activeRun != null;
+  bool get _canNavigate => !_uploading && !_restoring && !_storageUnavailable;
   bool _restoring = true;
   bool _storageUnavailable = false;
   GenerationSettings _settings = const GenerationSettings();
@@ -44,15 +59,37 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
   bool _uploading = false;
   bool get _hasKey => _apiKey?.isNotEmpty ?? false;
   bool get _ready =>
-      !_busy && !_uploading && !_restoring && !_storageUnavailable;
+      !_busy &&
+      !_uploading &&
+      !_recording &&
+      !_startingRecording &&
+      !_restoring &&
+      !_storageUnavailable;
+  static const _voiceGlyph = Glyph([
+    GlyphPath(
+      'M12 3 A3 3 0 0 1 15 6 V11 A3 3 0 0 1 9 11 V6 A3 3 0 0 1 12 3 Z M6 10 V11 A6 6 0 0 0 18 11 V10 M12 17 V21 M9 21 H15',
+      role: GlyphRole.line,
+    ),
+  ]);
   static const _images = {'jpg', 'jpeg', 'png', 'gif', 'webp'};
   static const _rich = {'pdf', 'doc', 'docx', 'ppt', 'pptx'};
   String? _error;
+  final _speech = DeepSeekSpeech();
+  StreamSubscription<AndroidIncomingShare>? _shares;
+  StreamSubscription<String>? _openSession;
+  ChatSession? _recordingSession;
+  bool _startingRecording = false;
+  String? _requestedSession;
+  final _queuedShares = <AndroidIncomingShare>[];
+  bool _recording = false;
+  bool _transcribing = false;
+  ChatMessage? _speaking;
+  int _speechEpoch = 0;
+  double? _uploadProgress;
+
   Completer<void>? _abort;
   DeepSeekClient? _activeClient;
-  ChatMessage? _activeReply;
-  Timer? _refresh;
-  Timer? _checkpoint;
+
   bool _scrollQueued = false;
   double _composerHeight = 140;
 
@@ -61,7 +98,23 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
     super.initState();
     _activeSession = ChatSession();
     _sessions.add(_activeSession);
-    unawaited(_restore());
+    _shares = AndroidBridge.incoming.listen(_receiveShare);
+    _openSession = AndroidBridge.openSession.listen(_openFromNotification);
+    unawaited(
+      _restore().then((_) async {
+        if (!mounted) return;
+        final target =
+            _requestedSession ?? await AndroidBridge.takeOpenSession();
+        if (target != null) _openFromNotification(target);
+        final pending = await AndroidBridge.takeIncoming();
+        if (!mounted) return;
+        final queued = [..._queuedShares, ...pending];
+        _queuedShares.clear();
+        for (final share in queued) {
+          _receiveShare(share);
+        }
+      }),
+    );
   }
 
   Future<void> _restore() async {
@@ -107,12 +160,15 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
   }
 
   Future<void> _configure() async {
-    if (_restoring || _busy || _uploading) return;
+    if (_restoring || _uploading) return;
     await prism.showFormSheet<void>(
       context: context,
       builder: (_) => SettingsSheet(
         initialKey: _apiKey ?? '',
         initial: _settings,
+        hasDocument: _hasDocumentContext,
+        onAppearance: () => showGlassAppearance(context),
+        onUsage: _showUsage,
         onSave: (key, settings) async {
           if (key != (_apiKey ?? '')) {
             if (key.isEmpty) {
@@ -132,10 +188,22 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
     );
   }
 
+  bool get _hasDocumentContext =>
+      _files.any((file) => !AttachmentImages.isImage(file)) ||
+      requestHistory([
+        ..._messages,
+        ChatMessage(role: 'user', content: ''),
+      ]).any((message) {
+        final blocks = message['content'];
+        return blocks is List &&
+            blocks.whereType<Map>().any((block) => block['type'] == 'document');
+      });
+
   DeepSeekClient _client() => widget.clientFactory?.call() ?? DeepSeekClient();
 
   Future<void> _pickFiles() async {
     if (!_ready || _picking || _files.length >= 5) return;
+    final openingSession = _activeSession;
     _picking = true;
     try {
       final result = await FilePicker.platform.pickFiles(
@@ -155,7 +223,11 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
           'js',
         ],
       );
-      if (!mounted || !_ready || result == null) return;
+      if (!mounted ||
+          !_ready ||
+          result == null ||
+          !identical(openingSession, _activeSession))
+        return;
       final chosen = result.files
           .where(
             (file) =>
@@ -189,6 +261,29 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
     }
   }
 
+  bool _isValidAttachment(PlatformFile file) =>
+      (kIsWeb ? file.bytes != null : file.path != null) &&
+      {
+        ..._images,
+        ..._rich,
+        'txt',
+        'md',
+        'csv',
+        'json',
+        'html',
+        'py',
+        'dart',
+        'js',
+      }.contains(file.extension?.toLowerCase()) &&
+      file.size > 0 &&
+      file.size <=
+          (_images.contains(file.extension?.toLowerCase()) ||
+                      _rich.contains(file.extension?.toLowerCase())
+                  ? 64
+                  : 32) *
+              1024 *
+              1024;
+
   Future<void> _send() async {
     final text = _input.text.trim();
     if ((text.isEmpty && _files.isEmpty) || !_ready) return;
@@ -198,6 +293,7 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
     }
     final files = List<PlatformFile>.of(_files);
     final blocks = <Map<String, dynamic>>[];
+    final pictures = <String, String>{};
     if (files.isNotEmpty) {
       if (_settings.isPro &&
           files.any(
@@ -210,8 +306,25 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
       final abort = Completer<void>();
       _activeClient = client;
       _abort = abort;
+      var sent = 0;
+      final total = files.fold<int>(0, (amount, file) => amount + file.size);
+      final updates = Stopwatch()..start();
+      Stream<List<int>> progress(PlatformFile file) async* {
+        await for (final bytes in file.xFile.openRead()) {
+          sent += bytes.length;
+          if (mounted && (updates.elapsedMilliseconds >= 85 || sent >= total)) {
+            setState(
+              () => _uploadProgress = (sent / total).clamp(0, 1).toDouble(),
+            );
+            updates.reset();
+          }
+          yield bytes;
+        }
+      }
+
       setState(() {
         _uploading = true;
+        _uploadProgress = 0;
         _error = null;
       });
       try {
@@ -221,12 +334,26 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
             await client.uploadFile(
               key: _apiKey!,
               name: file.name,
-              bytes: file.xFile.openRead(),
+              bytes: progress(file),
               length: file.size,
               image: _images.contains(file.extension?.toLowerCase()),
               abortTrigger: abort.future,
             ),
           );
+        }
+        if (mounted && !abort.isCompleted) {
+          for (final file in files.where(AttachmentImages.isImage)) {
+            final local = await AttachmentImages.save(file);
+            if (local != null) {
+              var label = file.name;
+              var sequence = 2;
+              while (pictures.containsKey(label)) {
+                label = '${file.name} ($sequence)';
+                sequence++;
+              }
+              pictures[label] = local;
+            }
+          }
         }
       } catch (_) {
         if (mounted && !abort.isCompleted)
@@ -236,18 +363,40 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
         client.close();
         _activeClient = null;
         _abort = null;
-        if (mounted) setState(() => _uploading = false);
+        if (mounted)
+          setState(() {
+            _uploading = false;
+            _uploadProgress = null;
+          });
+        if (_queuedShares.isNotEmpty) {
+          scheduleMicrotask(() {
+            if (!_canNavigate || !mounted) return;
+            final pending = List.of(_queuedShares);
+            _queuedShares.clear();
+            for (final share in pending) {
+              _receiveShare(share);
+            }
+          });
+        }
       }
-      if (!mounted || abort.isCompleted) return;
+      if (!mounted || abort.isCompleted) {
+        for (final name in pictures.values) {
+          unawaited(AttachmentImages.delete(name));
+        }
+        return;
+      }
       if (text.isNotEmpty) blocks.add({'type': 'text', 'text': text});
     }
+    playGlassFeedback(context, primary: true);
     _input.clear();
     _files.clear();
+    _drafts.remove(_activeSession.id);
     final message = ChatMessage(
       role: 'user',
       content: text,
       blocks: blocks,
       attachments: files.map((file) => file.name).toList(),
+      attachmentImages: pictures,
     );
     _entering
       ..clear()
@@ -282,6 +431,8 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
   }
 
   Future<void> _generate({ChatMessage? prefix}) async {
+    final session = _activeSession;
+    if (_runs.containsKey(session.id)) return;
     final key = _apiKey!;
     final settings = _settings;
     final previous = prefix?.generation ?? settings;
@@ -289,49 +440,87 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
       ...previous.toJson(),
       'maxTokens': settings.maxTokens,
     });
-    final history = List<ChatMessage>.of(_messages);
+    final history = List<ChatMessage>.of(session.messages);
     final assistant = ChatMessage(
       role: 'assistant',
       content: prefix?.content ?? '',
       status: MessageStatus.pending,
       generation: requestSettings,
       blocks: prefix?.blocks,
+      usage: prefix?.usage,
     );
     final oldBlocks = prefix?.blocks ?? const <Map<String, dynamic>>[];
     final client = _client();
-    final abort = Completer<void>();
-    _activeClient = client;
-    _abort = abort;
-    _activeReply = assistant;
+    final run = _GenerationRun(client, assistant, requestSettings.thinking);
+    final buffer = StringBuffer(assistant.content);
+    final baseLength = buffer.length;
+    client.generateTitle =
+        session.name == null && history.length == 1 && prefix == null;
+    client.onTitle = (title) {
+      if (session.name == null && title.trim().isNotEmpty) {
+        session.name = title.trim();
+        if (mounted) setState(() {});
+      }
+    };
+    final previousUsage = prefix?.usage;
+    client.onUsage = (latest) {
+      _store.usageLedger = _store.usageLedger.plus(latest);
+      assistant.usage = previousUsage?.plus(latest) ?? latest;
+    };
     setState(() {
       _error = null;
       if (prefix == null) _entering.add(assistant);
-      _messages.add(assistant);
-      _busy = true;
+      session.messages.add(assistant);
+      _runs[session.id] = run;
     });
+    bool isCurrent() => identical(_activeSession, session);
     _jumpToBottom(force: true);
-    final buffer = StringBuffer(assistant.content);
+    unawaited(
+      AndroidBridge.generationStarted(session.id, title: session.title),
+    );
+
+    void notify() {
+      if (!mounted || run.abort.isCompleted) return;
+      if (isCurrent()) {
+        final follow = _nearBottom;
+        _revision.value++;
+        if (follow) _jumpToBottom(force: true);
+      }
+    }
+
     void refresh() {
-      if (!mounted || abort.isCompleted) return;
-      _refresh ??= Timer(
-        Duration(milliseconds: buffer.length > 24000 ? 180 : 60),
+      if (!mounted || run.abort.isCompleted) return;
+      run.refresh ??= Timer(
+        Duration(milliseconds: buffer.length > 24000 ? 170 : 60),
         () {
-          _refresh = null;
+          run.refresh = null;
           if (!mounted) return;
-          final follow = _nearBottom;
           assistant.content = buffer.toString();
-          _revision.value++;
-          if (follow) _jumpToBottom(force: true);
+          notify();
         },
       );
     }
 
     try {
       await _save();
-      if (!mounted || abort.isCompleted) throw StateError('已停止生成');
+      if (!mounted || run.abort.isCompleted) throw StateError('已停止生成');
       assistant.status = MessageStatus.streaming;
-      _checkpoint = Timer.periodic(const Duration(seconds: 5), (_) {
+      run.checkpoint = Timer.periodic(const Duration(seconds: 5), (_) {
         unawaited(_saveSafely());
+      });
+      run.pulse = Timer.periodic(const Duration(seconds: 1), (_) {
+        unawaited(
+          AndroidBridge.generationProgress(
+            session.id,
+            characters: buffer.length - baseLength,
+            stage: switch (run.phase) {
+              '正在思考' => 'thinking',
+              '正在联网搜索' || '正在阅读链接' => 'searching',
+              _ => null,
+            },
+          ),
+        );
+        notify();
       });
       await for (final part in client.streamReply(
         apiKey: key,
@@ -340,21 +529,33 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
         webSearch: requestSettings.search,
         settings: requestSettings,
         prefix: prefix,
-        abortTrigger: abort.future,
+        abortTrigger: run.abort.future,
         onProgress: (blocks) {
           assistant.blocks = [...oldBlocks, ...blocks];
+          final last = blocks.lastOrNull;
+          final type = last?['type'];
+          if (type == 'server_tool_use' && run.firstTextAt == null) {
+            run.phase = last?['name'] == 'deepseek_read_url'
+                ? '正在阅读链接'
+                : '正在联网搜索';
+          } else if (type == 'thinking' && run.firstTextAt == null) {
+            run.phase = '正在思考';
+          }
           refresh();
         },
         onComplete: (blocks) => assistant.blocks = [...oldBlocks, ...blocks],
         onStop: (reason) => assistant.stopReason = reason,
       )) {
-        if (!mounted || abort.isCompleted) break;
+        if (!mounted || run.abort.isCompleted) break;
+        run.firstTextAt ??= run.watch.elapsed;
+        run.phase = '正在生成';
         buffer.write(part);
+        run.characters = buffer.length - baseLength;
         refresh();
       }
-      if (abort.isCompleted) assistant.stopReason = 'stopped';
+      if (run.abort.isCompleted) assistant.stopReason = 'stopped';
       assistant.status =
-          abort.isCompleted || assistant.stopReason == 'max_tokens'
+          run.abort.isCompleted || assistant.stopReason == 'max_tokens'
           ? MessageStatus.interrupted
           : MessageStatus.completed;
     } catch (e) {
@@ -362,35 +563,37 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
         buffer.clear();
         assistant.blocks = [];
       }
-      if (abort.isCompleted) assistant.stopReason = 'stopped';
-      assistant.status = abort.isCompleted || buffer.isNotEmpty
+      if (run.abort.isCompleted) assistant.stopReason = 'stopped';
+      assistant.status = run.abort.isCompleted || buffer.isNotEmpty
           ? MessageStatus.interrupted
           : MessageStatus.failed;
-      if (mounted && !abort.isCompleted) {
+      if (mounted && isCurrent() && !run.abort.isCompleted) {
         final detail = e is FormatException
             ? e.message
             : e.toString().replaceFirst('Exception: ', '');
         setState(() => _error = detail.length > 135 ? '请求失败，请重试' : detail);
       }
     } finally {
-      _refresh?.cancel();
-      _refresh = null;
-      _checkpoint?.cancel();
-      _checkpoint = null;
+      run.disposeTimers();
       assistant.content = buffer.toString();
       if (assistant.status == MessageStatus.completed &&
           assistant.content.isEmpty) {
         assistant.status = MessageStatus.failed;
-        if (mounted) _error = '未返回正文，请重试';
+        if (mounted && isCurrent()) _error = '未返回正文，请重试';
       }
       client.close();
-      _activeClient = null;
-      _activeReply = null;
-      _abort = null;
+      _runs.remove(session.id);
+      unawaited(
+        AndroidBridge.generationFinished(
+          session.id,
+          succeeded: assistant.status == MessageStatus.completed,
+          cancelled: run.abort.isCompleted,
+        ),
+      );
       final save = _saveSafely();
       if (mounted) {
-        final follow = _nearBottom;
-        setState(() => _busy = false);
+        final follow = isCurrent() && _nearBottom;
+        setState(() {});
         if (follow) _jumpToBottom(force: true);
       }
       await save;
@@ -398,6 +601,7 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
   }
 
   void _setTools({bool? thinking, bool? search}) {
+    playGlassFeedback(context);
     final next = _settings.withTools(thinking: thinking, search: search);
     setState(() => _settings = next);
     unawaited(
@@ -431,13 +635,19 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
   Future<void> _edit(int index) async {
     if (!_ready || !_hasKey) return;
     final original = _messages[index];
+    final sourceSession = _activeSession;
     final edited = await _askText('编辑提问', original.content, lines: 5);
-    if (!mounted || !_ready || edited == null || edited == original.content)
+    if (!mounted ||
+        !_ready ||
+        !identical(_activeSession, sourceSession) ||
+        edited == null ||
+        edited == original.content)
       return;
     final next = ChatMessage(
       role: 'user',
       content: edited,
       attachments: original.attachments,
+      attachmentImages: original.attachmentImages,
       blocks: original.blocks.isEmpty
           ? null
           : [
@@ -451,7 +661,7 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
   }
 
   void _stop() {
-    final abort = _abort;
+    final abort = _uploading ? _abort : _activeRun?.abort;
     if (abort != null && !abort.isCompleted) abort.complete();
   }
 
@@ -480,74 +690,300 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
     });
   }
 
-  void _newChat() {
-    if (!_ready || _messages.isEmpty) return;
-    setState(() {
-      _entering.clear();
-      _activeSession = ChatSession();
-      _sessions.insert(0, _activeSession);
-      _error = null;
-      _input.clear();
-      _files.clear();
-    });
-    unawaited(_saveSafely());
+  void _rememberDraft() {
+    if (_input.text.isEmpty && _files.isEmpty) {
+      _drafts.remove(_activeSession.id);
+    } else {
+      _drafts[_activeSession.id] = (text: _input.text, files: List.of(_files));
+    }
   }
 
-  Future<void> _showHistory() async {
-    if (!_ready) return;
-    final selected = await prism.showSheet<ChatSession>(
-      context: context,
-      builder: (_) => HistorySheet(
-        sessions: _sessions,
-        active: _activeSession,
-        rename: (session) async {
-          final name = await _askText('重命名', session.title);
-          if (!mounted || name == null) return;
-          setState(() => session.name = name);
-          await _saveSafely();
-        },
-        remove: (session) async {
-          final yes = await prism.showFloatingDialog<bool>(
-            context: context,
-            child: const ConfirmDelete(),
-          );
-          if (yes != true || !mounted) return;
-          setState(() {
-            _sessions.remove(session);
-            if (_sessions.isEmpty) _sessions.add(ChatSession());
-            if (identical(_activeSession, session)) {
-              _activeSession = _sessions.first;
-              _input.clear();
-              _files.clear();
-              _error = null;
-            }
-          });
-          await _saveSafely();
-        },
-      ),
-    );
-    if (!mounted ||
-        selected == null ||
-        !_ready ||
-        identical(selected, _activeSession))
-      return;
+  void _activate(
+    ChatSession session, {
+    bool save = true,
+    bool remember = true,
+  }) {
+    if (identical(session, _activeSession)) return;
+    if (remember) _rememberDraft();
+    final draft = _drafts[session.id];
     setState(() {
-      _entering.clear();
-      _activeSession = selected;
+      _activeSession = session;
       _error = null;
-      _input.clear();
-      _files.clear();
+      _input.text = draft?.text ?? '';
+      _files
+        ..clear()
+        ..addAll(draft?.files ?? []);
     });
     _jumpToBottom(force: true);
-    unawaited(_saveSafely());
+    if (save) unawaited(_saveSafely());
+  }
+
+  void _newChat() {
+    if (!_canNavigate ||
+        (_messages.isEmpty && _input.text.isEmpty && _files.isEmpty))
+      return;
+    playGlassFeedback(context);
+    final session = ChatSession();
+    _sessions.insert(0, session);
+    _activate(session);
+  }
+
+  Future<void> _renameSession(ChatSession session) async {
+    final name = await _askText('重命名', session.title);
+    if (!mounted || name == null) return;
+    setState(() => session.name = name);
+    await _saveSafely();
+  }
+
+  Future<void> _removeSession(ChatSession session) async {
+    if (_runs.containsKey(session.id)) {
+      setState(() => _error = '请先停止这条对话的生成');
+      return;
+    }
+    final yes = await prism.showFloatingDialog<bool>(
+      context: context,
+      child: const ConfirmDelete(),
+    );
+    if (yes != true || !mounted || _runs.containsKey(session.id)) return;
+    _sessions.remove(session);
+    _drafts.remove(session.id);
+    if (_sessions.isEmpty) _sessions.add(ChatSession());
+    if (identical(_activeSession, session)) {
+      _activate(
+        _sessions.firstWhere(
+          (item) => !item.archived,
+          orElse: () => _sessions.first,
+        ),
+        save: false,
+        remember: false,
+      );
+    } else {
+      setState(() {});
+    }
+    await _saveSafely();
+    final retained = _sessions
+        .expand((item) => item.messages)
+        .expand((message) => message.attachmentImages.values)
+        .toSet();
+    for (final name
+        in session.messages
+            .expand((message) => message.attachmentImages.values)
+            .toSet()) {
+      if (!retained.contains(name)) unawaited(AttachmentImages.delete(name));
+    }
+  }
+
+  Future<void> _historyChanged(ChatSession session) async {
+    if (!mounted) return;
+    if (session.archived && identical(session, _activeSession)) {
+      final candidates = _sessions.where((item) => !item.archived);
+      if (candidates.isEmpty) _sessions.insert(0, ChatSession());
+      _activate(_sessions.firstWhere((item) => !item.archived), save: false);
+    } else {
+      setState(() {});
+    }
+    await _saveSafely();
+  }
+
+  HistorySheet _history({bool inline = false}) => HistorySheet(
+    sessions: _sessions,
+    active: _activeSession,
+    rename: _renameSession,
+    remove: _removeSession,
+    onChanged: _historyChanged,
+    inline: inline,
+    onSelect: inline
+        ? (session) {
+            if (_canNavigate) _activate(session);
+          }
+        : null,
+    generatingSessionIds: _runs.keys.toSet(),
+  );
+
+  Future<void> _showHistory() async {
+    if (!_canNavigate) return;
+    final selected = await prism.showSheet<ChatSession>(
+      context: context,
+      builder: (_) => _history(),
+    );
+    if (!mounted || selected == null || !_canNavigate) return;
+    _activate(selected);
+  }
+
+  Future<void> _showTemplates() async {
+    if (!_canNavigate) return;
+    final value = await prism.showFormSheet<String>(
+      context: context,
+      builder: (_) => const PromptTemplatesSheet(),
+    );
+    if (value != null && mounted) {
+      _input.text = value;
+      _input.selection = TextSelection.collapsed(offset: value.length);
+      _focus.requestFocus();
+    }
+  }
+
+  void _showUsage() {
+    unawaited(
+      showUsageSheet(
+        context,
+        apiKey: _apiKey ?? '',
+        records: [
+          _store.usageLedger,
+          ..._sessions
+              .expand((session) => session.messages)
+              .map((message) => message.usage)
+              .whereType<DeepSeekUsage>(),
+        ],
+      ),
+    );
+  }
+
+  void _openFromNotification(String id) {
+    if (!mounted) return;
+    if (!_canNavigate) {
+      _requestedSession = id;
+      return;
+    }
+    _requestedSession = null;
+    final session = _sessions
+        .where((candidate) => candidate.id == id)
+        .firstOrNull;
+    if (session != null) _activate(session);
+  }
+
+  void _receiveShare(AndroidIncomingShare share) {
+    if (!mounted) return;
+    if (!_canNavigate) {
+      _queuedShares.add(share);
+      return;
+    }
+    if (_messages.isNotEmpty || _input.text.isNotEmpty || _files.isNotEmpty) {
+      final fresh = ChatSession();
+      _sessions.insert(0, fresh);
+      _activate(fresh);
+    }
+    setState(() {
+      final text = share.text.trim();
+      _input.text = share.fromSelection && text.isNotEmpty
+          ? '请解释这段文字：\n\n$text'
+          : text;
+      _input.selection = TextSelection.collapsed(offset: _input.text.length);
+      final valid = share.files.where(_isValidAttachment).take(5).toList();
+      _files.addAll(valid);
+      if (valid.length < share.files.length || share.rejectedFiles > 0)
+        _error = '部分附件未添加';
+    });
+    if (share.fromSelection && _input.text.isNotEmpty) {
+      final session = _activeSession;
+      final initial = _input.text;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && identical(session, _activeSession)) {
+          unawaited(_quickQuestion(session, initial));
+        }
+      });
+    } else {
+      _focus.requestFocus();
+    }
+  }
+
+  Future<void> _quickQuestion(ChatSession session, String initial) async {
+    final query = await _askText('快捷提问', initial, lines: 5);
+    if (!mounted || !identical(session, _activeSession) || query == null)
+      return;
+    _input.text = query;
+    _input.selection = TextSelection.collapsed(offset: query.length);
+    _focus.requestFocus();
+  }
+
+  Future<void> _toggleRecording() async {
+    if (_transcribing || _startingRecording || (!_ready && !_recording)) return;
+    if (!_hasKey) {
+      await _configure();
+      return;
+    }
+    if (!_recording) {
+      final session = _activeSession;
+      setState(() => _startingRecording = true);
+      try {
+        await _speech.startRecording();
+        if (mounted)
+          setState(() {
+            _recording = true;
+            _recordingSession = session;
+            _error = null;
+          });
+      } catch (_) {
+        if (mounted) setState(() => _error = '无法使用麦克风');
+      } finally {
+        if (mounted) setState(() => _startingRecording = false);
+      }
+      return;
+    }
+    final session = _recordingSession ?? _activeSession;
+    _recordingSession = null;
+    setState(() {
+      _recording = false;
+      _transcribing = true;
+    });
+    try {
+      final text = (await _speech.stopRecordingAndTranscribe(_apiKey!)).trim();
+      if (!mounted || text.isEmpty) return;
+      if (identical(_activeSession, session)) {
+        _input.text = _input.text.isEmpty ? text : '${_input.text} $text';
+        _input.selection = TextSelection.collapsed(offset: _input.text.length);
+        _focus.requestFocus();
+      } else {
+        final draft = _drafts[session.id];
+        _drafts[session.id] = (
+          text: [
+            draft?.text,
+            text,
+          ].whereType<String>().where((line) => line.isNotEmpty).join(' '),
+          files: draft?.files ?? [],
+        );
+      }
+    } catch (_) {
+      if (mounted) setState(() => _error = '语音识别失败，请重试');
+    } finally {
+      if (mounted) setState(() => _transcribing = false);
+    }
+  }
+
+  Future<void> _readAloud(ChatMessage message) async {
+    if (!_hasKey) {
+      await _configure();
+      return;
+    }
+    final epoch = ++_speechEpoch;
+    final stop = identical(_speaking, message);
+    setState(() => _speaking = stop ? null : message);
+    try {
+      await _speech.stopSpeaking();
+      if (!mounted || stop || epoch != _speechEpoch) return;
+      await _speech.speak(_apiKey!, message.content);
+    } catch (_) {
+      if (mounted && epoch == _speechEpoch) setState(() => _error = '朗读失败，请重试');
+    } finally {
+      if (mounted && epoch == _speechEpoch) setState(() => _speaking = null);
+    }
   }
 
   @override
   void dispose() {
+    _shares?.cancel();
+    _openSession?.cancel();
+    if (_recording || _startingRecording) {
+      unawaited(_speech.cancelRecording().catchError((Object _) {}));
+    }
     _stop();
     _activeClient?.close();
-    _refresh?.cancel();
-    _checkpoint?.cancel();
+    for (final run in _runs.values) {
+      if (!run.abort.isCompleted) run.abort.complete();
+      run.client.close();
+      run.disposeTimers();
+    }
+    unawaited(_speech.dispose().catchError((Object _) {}));
     _revision.dispose();
     _input.dispose();
     _focus.dispose();
@@ -600,146 +1036,192 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
       ),
       body: Stack(
         children: [
-          Positioned.fill(
-            child: DecoratedBox(
-              decoration: BoxDecoration(
-                gradient: LinearGradient(
-                  begin: Alignment.topLeft,
-                  end: Alignment.bottomRight,
-                  colors: [
-                    Color.alphaBlend(
-                      scheme.primary.withValues(alpha: .065),
-                      scheme.surface,
-                    ),
-                    scheme.surface,
-                    Color.alphaBlend(
-                      scheme.secondary.withValues(alpha: .10),
-                      scheme.surface,
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-          Positioned(
-            top: -110,
-            right: -80,
-            child: _Orb(
-              color: scheme.primary.withValues(alpha: .19),
-              size: 280,
-            ),
-          ),
-          Positioned(
-            bottom: 90,
-            left: -120,
-            child: _Orb(
-              color: const Color(0xFF6D8DFF).withValues(alpha: .17),
-              size: 250,
-            ),
-          ),
+          const Positioned.fill(child: GlassAppearanceBackdrop()),
           SafeArea(
-            child: Stack(
-              children: [
-                Positioned.fill(
-                  child: PrismPresence(
-                    token: (_activeSession.id, _messages.isEmpty),
-                    child: _messages.isEmpty
-                        ? Padding(
-                            padding: EdgeInsets.only(
-                              top: 12,
-                              bottom: _composerHeight + 12,
-                            ),
-                            child: _welcome(context, scheme, glass),
-                          )
-                        : ListView.builder(
-                            key: ValueKey(_activeSession.id),
-                            controller: _scroll,
-                            keyboardDismissBehavior:
-                                ScrollViewKeyboardDismissBehavior.onDrag,
-                            padding: EdgeInsets.fromLTRB(
-                              18,
-                              12,
-                              18,
-                              _composerHeight + 24,
-                            ),
-                            itemCount: _messages.length,
-                            itemBuilder: (_, i) {
-                              final message = _messages[i];
-                              final lastReply =
-                                  i == _messages.length - 1 &&
-                                  !message.isUser &&
-                                  _ready;
-                              Widget bubble() => MessageBubble(
-                                message: message,
-                                scheme: scheme,
-                                onRetry: lastReply ? _retry : null,
-                                onContinue: lastReply && message.canContinue
-                                    ? _continue
-                                    : null,
-                                onEdit: message.isUser && _ready
-                                    ? () => _edit(i)
-                                    : null,
-                              );
+            child: GlassWorkspaceLayout(
+              history: _history(inline: true),
+              conversation: Stack(
+                children: [
+                  Positioned.fill(
+                    child: PrismPresence(
+                      token: (_activeSession.id, _messages.isEmpty),
+                      child: _messages.isEmpty
+                          ? Padding(
+                              padding: EdgeInsets.only(
+                                top: 12,
+                                bottom: _composerHeight + 12,
+                              ),
+                              child: _welcome(context, scheme, glass),
+                            )
+                          : ListView.builder(
+                              key: ValueKey(_activeSession.id),
+                              controller: _scroll,
+                              keyboardDismissBehavior:
+                                  ScrollViewKeyboardDismissBehavior.onDrag,
+                              padding: EdgeInsets.fromLTRB(
+                                18,
+                                12,
+                                18,
+                                _composerHeight + 24,
+                              ),
+                              itemCount: _messages.length,
+                              itemBuilder: (_, i) {
+                                final message = _messages[i];
+                                final run = _activeRun;
+                                final lastReply =
+                                    i == _messages.length - 1 &&
+                                    !message.isUser &&
+                                    _ready;
+                                Widget bubble() {
+                                  final active =
+                                      run != null &&
+                                      identical(run.reply, message);
+                                  return Column(
+                                    crossAxisAlignment:
+                                        CrossAxisAlignment.stretch,
+                                    children: [
+                                      if (active) _liveStatus(context, run),
+                                      MessageBubble(
+                                        message: message,
+                                        scheme: scheme,
+                                        onRetry: lastReply ? _retry : null,
+                                        onContinue:
+                                            lastReply && message.canContinue
+                                            ? _continue
+                                            : null,
+                                        onEdit: message.isUser && _ready
+                                            ? () => _edit(i)
+                                            : null,
+                                        onSpeak:
+                                            _speech.available &&
+                                                !message.isUser &&
+                                                message.content.isNotEmpty &&
+                                                !active
+                                            ? () => _readAloud(message)
+                                            : null,
+                                        speaking: identical(_speaking, message),
+                                      ),
+                                      if (message.attachmentImages.isNotEmpty)
+                                        Padding(
+                                          padding: const EdgeInsets.only(
+                                            left: 38,
+                                            bottom: 10,
+                                          ),
+                                          child: AttachmentStrip(
+                                            items: [
+                                              for (final entry
+                                                  in message
+                                                      .attachmentImages
+                                                      .entries)
+                                                (
+                                                  name: entry.key,
+                                                  draft: null,
+                                                  saved: entry.value,
+                                                ),
+                                            ],
+                                          ),
+                                        ),
+                                    ],
+                                  );
+                                }
 
-                              return PrismPresence(
-                                key: ObjectKey(message),
-                                token: message,
-                                animateOnMount: _entering.remove(message),
-                                child: identical(message, _activeReply)
-                                    ? ValueListenableBuilder<int>(
-                                        valueListenable: _revision,
-                                        builder: (_, value, child) => bubble(),
-                                      )
-                                    : bubble(),
-                              );
-                            },
-                          ),
+                                return PrismPresence(
+                                  key: ObjectKey(message),
+                                  token: message,
+                                  animateOnMount: _entering.remove(message),
+                                  child: identical(message, run?.reply)
+                                      ? ValueListenableBuilder<int>(
+                                          valueListenable: _revision,
+                                          builder: (_, _, _) => bubble(),
+                                        )
+                                      : bubble(),
+                                );
+                              },
+                            ),
+                    ),
                   ),
-                ),
-                Positioned(
-                  bottom: 8,
-                  left: 0,
-                  right: 0,
-                  child: NotificationListener<SizeChangedLayoutNotification>(
-                    onNotification: (_) {
-                      _measureComposer();
-                      return false;
-                    },
-                    child: SizeChangedLayoutNotifier(
-                      child: Column(
-                        key: _composerKey,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          prism.AnimatedEntries(
-                            children: [
-                              if (_error != null)
-                                Padding(
-                                  key: const ValueKey('chat-error'),
-                                  padding: const EdgeInsets.fromLTRB(
-                                    18,
-                                    0,
-                                    18,
-                                    8,
+                  Positioned(
+                    bottom: 8,
+                    left: 0,
+                    right: 0,
+                    child: NotificationListener<SizeChangedLayoutNotification>(
+                      onNotification: (_) {
+                        _measureComposer();
+                        return false;
+                      },
+                      child: SizeChangedLayoutNotifier(
+                        child: Column(
+                          key: _composerKey,
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            prism.AnimatedEntries(
+                              children: [
+                                if (_error != null)
+                                  Padding(
+                                    key: const ValueKey('chat-error'),
+                                    padding: const EdgeInsets.fromLTRB(
+                                      18,
+                                      0,
+                                      18,
+                                      8,
+                                    ),
+                                    child: Text(
+                                      _error!,
+                                      style: prism.AppTextStyle.footnote
+                                          .of(context)
+                                          .copyWith(color: scheme.error),
+                                    ),
                                   ),
-                                  child: Text(
-                                    _error!,
-                                    style: prism.AppTextStyle.footnote
-                                        .of(context)
-                                        .copyWith(color: scheme.error),
-                                  ),
-                                ),
-                            ],
-                          ),
-                          _composer(context, glass, scheme),
-                        ],
+                              ],
+                            ),
+                            _composer(context, glass, scheme),
+                          ],
+                        ),
                       ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _liveStatus(BuildContext context, _GenerationRun run) {
+    final elapsed = run.watch.elapsed.inSeconds;
+    final fromText = run.firstTextAt;
+    final rate = fromText == null
+        ? 0
+        : (run.characters /
+                  ((run.watch.elapsed - fromText).inMilliseconds.clamp(
+                        1,
+                        600000,
+                      ) /
+                      1000))
+              .round();
+    final detail = fromText == null
+        ? '${elapsed} 秒'
+        : (run.watch.elapsed - fromText).inMilliseconds >= 800 && rate > 0
+        ? '$rate 字符/秒'
+        : '${elapsed} 秒';
+    final scheme = prism.Theme.of(context).colorScheme;
+    return Align(
+      alignment: Alignment.centerLeft,
+      child: Padding(
+        padding: const EdgeInsets.only(left: 40, bottom: 8),
+        child: prism.LiquidGlass(
+          style: prism.LiquidGlassStyle.pill(scheme),
+          borderRadius: prism.AppRadius.full,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            child: Text(
+              '${run.phase} · $detail',
+              style: prism.AppTextStyle.caption1.of(context),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -749,19 +1231,19 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
       key: const ValueKey('history'),
       tooltip: '对话历史',
       icon: const GlyphIcon(ChatGlyphs.history),
-      onPressed: _ready ? _showHistory : null,
+      onPressed: _canNavigate ? _showHistory : null,
     ),
     prism.IconButton(
       key: const ValueKey('new-chat'),
       tooltip: '新对话',
       icon: const GlyphIcon(ChatGlyphs.add),
-      onPressed: _ready ? _newChat : null,
+      onPressed: _canNavigate ? _newChat : null,
     ),
     prism.IconButton(
       key: const ValueKey('settings'),
       tooltip: '设置',
       icon: const GlyphIcon(ChatGlyphs.settings),
-      onPressed: _busy || _uploading ? null : _configure,
+      onPressed: _uploading ? null : _configure,
     ),
   ];
 
@@ -852,26 +1334,16 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
             mainAxisSize: MainAxisSize.min,
             children: [
               if (_files.isNotEmpty)
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: Wrap(
-                    spacing: 4,
-                    children: [
-                      for (final file in _files)
-                        prism.TextButton(
-                          onPressed: _uploading
-                              ? null
-                              : () => setState(() => _files.remove(file)),
-                          child: Text(
-                            '${file.name} ×',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                    ],
-                  ),
+                AttachmentStrip(
+                  items: [
+                    for (final file in _files)
+                      (name: file.name, draft: file, saved: null),
+                  ],
+                  onRemove: _uploading
+                      ? null
+                      : (i) => setState(() => _files.removeAt(i)),
+                  progress: _uploadProgress,
                 ),
-
               prism.TextField(
                 key: const ValueKey('composer-input'),
                 controller: _input,
@@ -901,6 +1373,26 @@ class _GlassSeekAppState extends State<GlassSeekApp> {
                       spacing: 3,
                       runSpacing: 4,
                       children: [
+                        prism.IconButton(
+                          tooltip: '提示词模板',
+                          onPressed: _showTemplates,
+                          icon: const GlyphIcon(ChatGlyphs.sparkle),
+                        ),
+                        if (_speech.available)
+                          prism.IconButton(
+                            tooltip: _recording ? '结束录音' : '语音输入',
+                            onPressed: _transcribing || _startingRecording
+                                ? null
+                                : _toggleRecording,
+                            icon: _transcribing
+                                ? const prism.ActivityIndicator(
+                                    size: 17,
+                                    semanticLabel: '正在识别',
+                                  )
+                                : GlyphIcon(
+                                    _recording ? ChatGlyphs.stop : _voiceGlyph,
+                                  ),
+                          ),
                         _MiniToggle(
                           glyph: ChatGlyphs.thinking,
                           label: '深度思考',
@@ -999,14 +1491,21 @@ class _MiniToggle extends StatelessWidget {
   }
 }
 
-class _Orb extends StatelessWidget {
-  const _Orb({required this.color, required this.size});
-  final Color color;
-  final double size;
-  @override
-  Widget build(BuildContext context) => Container(
-    width: size,
-    height: size,
-    decoration: BoxDecoration(shape: BoxShape.circle, color: color),
-  );
+class _GenerationRun {
+  _GenerationRun(this.client, this.reply, bool thinking)
+    : phase = thinking ? '正在思考' : '正在生成';
+  final DeepSeekClient client;
+  final ChatMessage reply;
+  final abort = Completer<void>();
+  final watch = Stopwatch()..start();
+  Duration? firstTextAt;
+  String phase;
+  int characters = 0;
+  Timer? refresh, checkpoint, pulse;
+  void disposeTimers() {
+    refresh?.cancel();
+    checkpoint?.cancel();
+    pulse?.cancel();
+    watch.stop();
+  }
 }

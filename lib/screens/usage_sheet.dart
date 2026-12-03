@@ -1,0 +1,271 @@
+import 'package:flutter/widgets.dart';
+import 'package:prism_ui/icons/icons.dart';
+import 'package:prism_ui/prism_ui.dart' as prism;
+
+import '../api/deepseek_client.dart';
+import '../models/usage.dart';
+
+Future<void> showUsageSheet(
+  BuildContext context, {
+  required String apiKey,
+  required Iterable<DeepSeekUsage> records,
+  DeepSeekClient Function()? clientFactory,
+}) => prism.showFormSheet<void>(
+  context: context,
+  builder: (_) => UsageSheet(
+    apiKey: apiKey,
+    usage: DeepSeekUsage(records.expand((item) => item.records)),
+    clientFactory: clientFactory,
+  ),
+);
+
+class UsageSheet extends StatefulWidget {
+  const UsageSheet({
+    super.key,
+    required this.apiKey,
+    required this.usage,
+    this.clientFactory,
+  });
+
+  final String apiKey;
+  final DeepSeekUsage usage;
+  final DeepSeekClient Function()? clientFactory;
+
+  @override
+  State<UsageSheet> createState() => _UsageSheetState();
+}
+
+class _UsageSheetState extends State<UsageSheet> {
+  DeepSeekClient? _client;
+  DeepSeekBalance? _balance;
+  String? _balanceError;
+  var _loading = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.apiKey.trim().isNotEmpty) _refresh();
+  }
+
+  Future<void> _refresh() async {
+    if (_loading || widget.apiKey.trim().isEmpty) return;
+    final client = (widget.clientFactory ?? DeepSeekClient.new)();
+    _client = client;
+    setState(() {
+      _loading = true;
+      _balanceError = null;
+    });
+    try {
+      final balance = await client.fetchBalance(widget.apiKey.trim());
+      if (mounted) setState(() => _balance = balance);
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _balanceError = error is DeepSeekFailure ? error.message : '余额查询失败';
+        });
+      }
+    } finally {
+      if (identical(_client, client)) {
+        _client = null;
+        client.close();
+      }
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  @override
+  void dispose() {
+    _client?.close();
+    _client = null;
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final usage = widget.usage;
+    final theme = prism.Theme.of(context).colorScheme;
+    final style = prism.LiquidGlassStyle.menu(theme);
+    final titleStyle = prism.AppTextStyle.title2.of(context, emphasized: true);
+    final error = _balanceError;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (prism.ScaffoldSurface.of(context).hasDragHandle)
+          const prism.SheetDragHandle(),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(22, 6, 12, 8),
+          child: Row(
+            children: [
+              Expanded(child: Text('用量与余额', style: titleStyle)),
+              prism.IconButton(
+                tooltip: '关闭',
+                icon: const GlyphIcon(Glyphs.close),
+                onPressed: () => Navigator.pop(context),
+              ),
+            ],
+          ),
+        ),
+        Flexible(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 20),
+            child: Column(
+              children: [
+                _group(
+                  context,
+                  style,
+                  headline: 'API 余额',
+                  action: prism.TextButton(
+                    onPressed: _loading || widget.apiKey.trim().isEmpty
+                        ? null
+                        : _refresh,
+                    child: const Text('刷新'),
+                  ),
+                  children: [
+                    if (widget.apiKey.trim().isEmpty) const Text('未设置 API Key'),
+                    if (_loading)
+                      const SizedBox(
+                        height: 30,
+                        child: Center(child: prism.ActivityIndicator()),
+                      ),
+                    if (error != null)
+                      Text(error, style: TextStyle(color: theme.error)),
+                    if (_balance case final balance?) ...[
+                      if (balance.currencies.isEmpty && !_loading)
+                        const Text('暂无余额数据'),
+                      for (final currency in balance.currencies) ...[
+                        _line(
+                          context,
+                          '可用余额 · ${currency.code}',
+                          currency.total,
+                          prominent: true,
+                        ),
+                        _line(context, '赠金', currency.granted),
+                        _line(context, '充值余额', currency.toppedUp),
+                      ],
+                      if (!balance.available) const Text('余额不可用于 API 调用'),
+                    ],
+                  ],
+                ),
+                const SizedBox(height: 12),
+                _group(
+                  context,
+                  style,
+                  headline: '已记录用量',
+                  children: [
+                    if (usage.requests == 0)
+                      const Text('暂无用量记录')
+                    else ...[
+                      _line(context, '请求', _groupDigits(usage.requests)),
+                      _line(
+                        context,
+                        '总 Token',
+                        _groupDigits(usage.total),
+                        prominent: true,
+                      ),
+                      _line(context, '输入', _groupDigits(usage.input)),
+                      _line(context, '命中缓存', _groupDigits(usage.cachedInput)),
+                      _line(context, '输出', _groupDigits(usage.output)),
+                      if (usage.thought > 0)
+                        _line(context, '其中：思考', _groupDigits(usage.thought)),
+                      if (usage.searches > 0)
+                        _line(context, '联网搜索', _groupDigits(usage.searches)),
+                      if (usage.fetches > 0)
+                        _line(context, '网页抓取', _groupDigits(usage.fetches)),
+                      if (usage.incomplete > 0)
+                        _line(
+                          context,
+                          '未回传完整用量',
+                          _groupDigits(usage.incomplete),
+                        ),
+                      _line(
+                        context,
+                        'Token 费用估算',
+                        _displayCost(usage.cost),
+                        prominent: true,
+                      ),
+                    ],
+                  ],
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+Widget _group(
+  BuildContext context,
+  prism.LiquidGlassStyle style, {
+  required String headline,
+  required List<Widget> children,
+  Widget? action,
+}) => prism.LiquidGlass(
+  style: style,
+  borderRadius: prism.AppRadius.xl,
+  child: Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                headline,
+                style: prism.AppTextStyle.headline.of(
+                  context,
+                  emphasized: true,
+                ),
+              ),
+            ),
+            if (action != null) action,
+          ],
+        ),
+        const SizedBox(height: 6),
+        ...children,
+      ],
+    ),
+  ),
+);
+
+Widget _line(
+  BuildContext context,
+  String label,
+  String value, {
+  bool prominent = false,
+}) => Padding(
+  padding: const EdgeInsets.symmetric(vertical: 4),
+  child: Row(
+    children: [
+      Expanded(
+        child: Text(label, style: prism.AppTextStyle.footnote.of(context)),
+      ),
+      const SizedBox(width: 10),
+      Flexible(
+        child: Text(
+          value,
+          textAlign: TextAlign.end,
+          style: prism.AppTextStyle.subheadline.of(
+            context,
+            emphasized: prominent,
+          ),
+        ),
+      ),
+    ],
+  ),
+);
+
+String _groupDigits(int value) => value.toString().replaceAllMapped(
+  RegExp(r'\B(?=(\d{3})+(?!\d))'),
+  (_) => ',',
+);
+
+String _displayCost(TokenCost? value) {
+  if (value == null) return '—';
+  String number(double n) =>
+      n == 0 ? '0' : (n < .000001 ? '<0.000001' : n.toStringAsFixed(6));
+  final min = number(value.minimumCny), max = number(value.maximumCny);
+  return min == max ? '¥$min' : '¥$min – ¥$max';
+}
