@@ -4,7 +4,7 @@ Native Flutter DeepSeek client with Prism UI liquid-glass styling and BYOK.
 
 ## Requirements
 
-- Flutter 3.47+ and Dart 3.10+
+- Flutter 3.50.1 (the version used in CI) and its bundled Dart SDK
 - Android or iOS device
 - DeepSeek API key from https://platform.deepseek.com/
 
@@ -24,16 +24,18 @@ For Android release builds, confirm the generated `android/app/src/main/AndroidM
 
 - Prism UI (`prism_ui`) scaffold, native sheets and controls, elastic presses, glyphs, native loading and fade-through arrivals, and ultra-quality liquid-glass rendering.
 - DeepSeek official Anthropic-compatible Messages API: `POST https://api.deepseek.com/anthropic/v1/messages`.
-- `deepseek-flash`, SSE streaming with cancellation, interruption recovery, thinking toggle, web-search tools and persisted citation blocks.
+- DeepSeek Flash and V4 Pro with SSE streaming, cancellation, and continuation from a supported partial reply.
+- A generation settings sheet for model, thinking effort, optional output-token limit, sampling, system instructions, search and link reading.
+- Image and document attachments through the DeepSeek Files API, with source links and expandable thinking in the response.
 - API key in `flutter_secure_storage`; AES-256-GCM encrypted conversations in local SharedPreferences; the encryption key is stored in platform secure storage. Legacy histories migrate automatically.
-- Markdown rendering, multi-conversation history and a floating glass chat composer.
+- Markdown and copyable code blocks, searchable/renameable/deletable chat history, and editing or re-generating into a separate conversation without replacing the original.
 
 ## Notes
 
-The first cut focuses on native chat and BYOK. File uploads, audio, rich search-result cards, message branch editing, ZIP history import/export and full parity with DeepSeek's web demo are not implemented yet. The DeepSeek demo's extension protocol is documented in its source and can be ported incrementally.
+The DeepSeek Chat Demo informs the Messages API behavior. Voice, Mermaid rendering and ZIP history transfer are not part of this release.
 
 `prism_ui` is GPL-3.0. This app depends on it directly; if you distribute the app, the combined work may be subject to GPL-3.0 obligations, including corresponding source and legal notices. Review the package license before distribution. The DeepSeek `chat-demo` is MIT; its license does not override Prism UI's license.
 
 ## Release validation
 
-CI runs static analysis and all tests before publishing APKs; its artifact includes the resolved dependency lockfile. Android release builds disable app backup. The current signing configuration is inherited from the generated Flutter runner; a persistent production signing key must be configured separately before guaranteeing in-place upgrades. The Prism Ultra setting is retained; the settings sheet reports whether the device advertises shader-filter support. Real GPU rendering and live API requests require device/API-key validation.
+CI runs static analysis and all tests before publishing APKs; its artifact includes the resolved dependency lockfile. Android release builds disable app backup. The current signing configuration is inherited from the generated Flutter runner; a persistent production signing key must be configured separately before guaranteeing in-place upgrades. Prism Ultra remains the application default. Real GPU rendering and live API requests require device/API-key validation.
