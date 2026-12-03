@@ -70,10 +70,14 @@ class GenerationSettings {
     );
   }
 
-  GenerationSettings withTools({bool? thinking, bool? search}) =>
-      GenerationSettings.fromJson({
-        ...toJson(),
-        'thinking': thinking ?? this.thinking,
-        'search': search ?? this.search,
-      });
+  GenerationSettings withTools({
+    bool? thinking,
+    bool? search,
+    bool? readLinks,
+  }) => GenerationSettings.fromJson({
+    ...toJson(),
+    'thinking': thinking ?? this.thinking,
+    'search': search ?? this.search,
+    'readLinks': readLinks ?? this.readLinks,
+  });
 }

@@ -5,7 +5,8 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../api/deepseek_client.dart';
 import '../models/generation_settings.dart';
-import '../ui/prism_motion.dart';
+import '../ui/glass_controls.dart';
+import '../ui/glass_segments.dart';
 import '../ui/glass_chip.dart';
 
 class SettingsSheet extends StatefulWidget {
@@ -15,11 +16,12 @@ class SettingsSheet extends StatefulWidget {
     required this.initial,
     required this.onSave,
     this.hasDocument = false,
+    this.inline = false,
     this.onAppearance,
     this.onUsage,
   });
   final String initialKey;
-  final bool hasDocument;
+  final bool hasDocument, inline;
   final VoidCallback? onAppearance, onUsage;
   final GenerationSettings initial;
   final Future<void> Function(String key, GenerationSettings settings) onSave;
@@ -37,10 +39,12 @@ class _SettingsSheetState extends State<SettingsSheet> {
   var _obscure = true;
   var _busy = false;
   String? _message;
+  bool _saved = false;
 
   void _change(String field, Object? value) => setState(() {
     _draft = GenerationSettings.fromJson({..._draft.toJson(), field: value});
     _message = null;
+    _saved = false;
   });
 
   Future<void> _save() async {
@@ -48,16 +52,22 @@ class _SettingsSheetState extends State<SettingsSheet> {
     final raw = _tokens.text;
     final tokens = int.tryParse(raw);
     if (raw.isNotEmpty && (tokens == null || tokens < 1 || tokens > 384000)) {
-      setState(() => _message = '输出上限须在 1 至 384,000 之间');
+      setState(() {
+        _saved = false;
+        _message = '输出上限须在 1 至 384,000 之间';
+      });
       return;
     }
     final next = GenerationSettings.fromJson({
       ..._draft.toJson(),
       'maxTokens': tokens,
       'system': _system.text,
+      'thinking': true,
+      'search': true,
     });
     setState(() {
       _busy = true;
+      _saved = false;
       _message = null;
     });
     try {
@@ -70,7 +80,16 @@ class _SettingsSheetState extends State<SettingsSheet> {
         }
       }
       await widget.onSave(key, next);
-      if (mounted) Navigator.pop(context);
+      if (!mounted) return;
+      if (widget.inline) {
+        FocusManager.instance.primaryFocus?.unfocus();
+        setState(() {
+          _saved = true;
+          _message = '已保存';
+        });
+      } else {
+        Navigator.pop(context);
+      }
     } catch (_) {
       if (mounted) setState(() => _message = '保存失败，请检查密钥和网络后重试');
     } finally {
@@ -84,6 +103,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
       _tokens.clear();
       _system.clear();
       _message = null;
+      _saved = false;
     });
   }
 
@@ -101,7 +121,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
     final style = prism.LiquidGlassStyle.menu(scheme);
     final available = DeepSeekClient.supportedSampling(
       settings: _draft,
-      thinking: _draft.thinking,
+      thinking: true,
       hasDocument: widget.hasDocument,
     );
     final canTemperature = available.contains(SamplingMode.temperature);
@@ -112,9 +132,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
         ? _draft.sampling
         : SamplingMode.automatic;
     return Column(
-      mainAxisSize: MainAxisSize.min,
+      mainAxisSize: widget.inline ? MainAxisSize.max : MainAxisSize.min,
       children: [
-        if (prism.ScaffoldSurface.of(context).hasDragHandle)
+        if (!widget.inline && prism.ScaffoldSurface.of(context).hasDragHandle)
           const prism.SheetDragHandle(),
         Padding(
           padding: const EdgeInsets.fromLTRB(22, 6, 12, 8),
@@ -129,15 +149,20 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   ),
                 ),
               ),
-              prism.TextButton(
-                onPressed: _busy ? null : _save,
-                child: Text(_busy ? '保存中…' : '保存'),
+              GlassChip(
+                label: _busy ? '保存中…' : '保存',
+                onTap: _busy ? null : _save,
+                glass: prism.LiquidGlassStyle.pill(scheme),
               ),
-              prism.IconButton(
-                tooltip: '关闭',
-                icon: const GlyphIcon(Glyphs.close),
-                onPressed: _busy ? null : () => Navigator.pop(context),
-              ),
+              if (!widget.inline) ...[
+                const SizedBox(width: 6),
+                GlassIconAction(
+                  tooltip: '关闭',
+                  icon: const GlyphIcon(Glyphs.close),
+                  onPressed: _busy ? null : () => Navigator.pop(context),
+                  size: prism.TonalButtonSize.section,
+                ),
+              ],
             ],
           ),
         ),
@@ -184,8 +209,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       decoration: prism.InputDecoration(
                         hintText: 'sk-…',
                         border: prism.AppShape.input,
-                        suffixIcon: prism.IconButton(
-                          key: const ValueKey('reveal-key'),
+                        suffixIcon: GlassIconAction(
+                          buttonKey: const ValueKey('reveal-key'),
+                          size: prism.TonalButtonSize.section,
                           tooltip: _obscure ? '显示密码' : '隐藏密码',
                           onPressed: () => setState(() => _obscure = !_obscure),
                           icon: GlyphIcon(
@@ -198,31 +224,25 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   const SizedBox(height: 12),
                   _group(context, style, '生成', [
                     _label(context, '模型'),
-                    prism.SegmentedControl<String>(
-                      segments: const [
+                    GlassChoices<String>(
+                      choices: const [
                         ('deepseek-flash', 'Flash'),
                         ('deepseek-v4-pro', 'V4 Pro'),
                       ],
                       value: _draft.model,
                       onChanged: (value) => _change('model', value),
                     ),
-                    _toggle(
-                      '深度思考',
-                      _draft.thinking,
-                      (value) => _change('thinking', value),
+                    const SizedBox(height: 8),
+                    _label(context, '推理强度'),
+                    GlassChoices<String>(
+                      choices: const [
+                        ('low', '低'),
+                        ('high', '高'),
+                        ('max', '最高'),
+                      ],
+                      value: _draft.effort,
+                      onChanged: (value) => _change('effort', value),
                     ),
-                    if (_draft.thinking) ...[
-                      _label(context, '推理强度'),
-                      prism.SegmentedControl<String>(
-                        segments: const [
-                          ('low', '低'),
-                          ('high', '高'),
-                          ('max', '最高'),
-                        ],
-                        value: _draft.effort,
-                        onChanged: (value) => _change('effort', value),
-                      ),
-                    ],
                     const SizedBox(height: 12),
                     _label(context, '输出上限（Token）'),
                     prism.TextField(
@@ -249,8 +269,8 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     if (canTemperature || canTopP) ...[
                       const SizedBox(height: 12),
                       _label(context, '采样'),
-                      prism.SegmentedControl<SamplingMode>(
-                        segments: [
+                      GlassChoices<SamplingMode>(
+                        choices: [
                           (SamplingMode.automatic, '自动'),
                           if (canTemperature) (SamplingMode.temperature, '温度'),
                           if (canTopP) (SamplingMode.topP, 'Top P'),
@@ -269,14 +289,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                         ),
                       if (sampling == SamplingMode.topP)
                         prism.Slider(
-                          value: _draft.topP
-                              .clamp(_draft.thinking ? .95 : .01, 1)
-                              .toDouble(),
-                          min: _draft.thinking ? .95 : .01,
-                          divisions: _draft.thinking ? 5 : 99,
-                          label: _draft.topP
-                              .clamp(_draft.thinking ? .95 : .01, 1)
-                              .toStringAsFixed(2),
+                          value: _draft.topP.clamp(.95, 1).toDouble(),
+                          min: .95,
+                          divisions: 5,
+                          label: _draft.topP.clamp(.95, 1).toStringAsFixed(2),
                           onChanged: (value) => _change('topP', value),
                         ),
                     ],
@@ -296,11 +312,6 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   const SizedBox(height: 12),
                   _group(context, style, '工具', [
                     _toggle(
-                      '联网搜索',
-                      _draft.search,
-                      (value) => _change('search', value),
-                    ),
-                    _toggle(
                       '阅读链接',
                       _draft.readLinks,
                       (value) => _change('readLinks', value),
@@ -309,11 +320,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                   const SizedBox(height: 10),
                   Align(
                     alignment: Alignment.centerLeft,
-                    child: ElasticControl(
-                      child: prism.TextButton(
-                        onPressed: _reset,
-                        child: const Text('恢复默认参数'),
-                      ),
+                    child: GlassChip(
+                      label: '恢复默认参数',
+                      onTap: _reset,
+                      glass: prism.LiquidGlassStyle.pill(scheme),
                     ),
                   ),
                 ],
@@ -328,7 +338,9 @@ class _SettingsSheetState extends State<SettingsSheet> {
               message,
               style: prism.AppTextStyle.footnote
                   .of(context)
-                  .copyWith(color: scheme.error),
+                  .copyWith(
+                    color: _saved ? scheme.onSurfaceVariant : scheme.error,
+                  ),
             ),
           ),
       ],

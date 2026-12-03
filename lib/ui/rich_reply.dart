@@ -9,10 +9,11 @@ import 'package:highlight/highlight.dart' as syntax;
 import 'package:markdown/markdown.dart' as md;
 import 'package:prism_ui/prism_ui.dart' as prism;
 
+import 'appearance_scope.dart';
 import 'prism_motion.dart';
 import 'rich_flowchart.dart';
 
-enum ReplyPartKind { markdown, code, equation }
+enum ReplyPartKind { markdown, table, code, equation }
 
 class ReplyPart {
   const ReplyPart(
@@ -42,6 +43,9 @@ List<ReplyPart> splitRichReply(String source) {
   final complexMarkdown = RegExp(
     r'^(?: {0,3}(?:[-+*]|[0-9]{1,9}[.)])\s| {0,3}>| {4}|\t| {0,3}\[[^\]]+\]:)',
     multiLine: true,
+  );
+  final tableDelimiter = RegExp(
+    r'^ {0,3}\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)+\|?[ \t]*$',
   );
   final parts = <ReplyPart>[];
   final offsets = <int>[0];
@@ -149,6 +153,32 @@ List<ReplyPart> splitRichReply(String source) {
       );
       i = closing;
       plainStart = i + 1;
+      continue;
+    }
+
+    // Isolate GFM tables so their native horizontal drag is not captured by
+    // individual selectable text cells. Other Markdown stays selectable.
+    if (i + 1 < lines.length &&
+        canStartMath &&
+        line.contains('|') &&
+        !line.trimLeft().startsWith('>') &&
+        tableDelimiter.hasMatch(lines[i + 1])) {
+      var next = i + 2;
+      while (next < lines.length &&
+          lines[next].trim().isNotEmpty &&
+          lines[next].contains('|')) {
+        next++;
+      }
+      proseUntil(i);
+      parts.add(
+        ReplyPart(
+          offsets[i],
+          ReplyPartKind.table,
+          lines.sublist(i, next).join('\n'),
+        ),
+      );
+      plainStart = next;
+      i = next - 1;
     }
   }
   proseUntil(lines.length);
@@ -162,12 +192,14 @@ class RichReply extends StatefulWidget {
     required this.scheme,
     required this.streaming,
     required this.onOpen,
+    this.reasoning = false,
   });
 
   final String text;
   final prism.ColorScheme scheme;
   final bool streaming;
   final ValueChanged<String?> onOpen;
+  final bool reasoning;
 
   @override
   State<RichReply> createState() => _RichReplyState();
@@ -229,9 +261,17 @@ class _RichReplyState extends State<RichReply> {
 
   @override
   Widget build(BuildContext context) {
-    final style = prism.AppTextStyle.body
-        .of(context)
-        .copyWith(color: widget.scheme.onSurface);
+    final appearance = GlassAppearanceScope.of(context);
+    final base = widget.reasoning
+        ? prism.AppTextStyle.footnote.of(context)
+        : prism.AppTextStyle.body.of(context);
+    final style = appearance.applyReadingTypography(
+      base.copyWith(
+        color: widget.reasoning
+            ? widget.scheme.onSurfaceVariant
+            : widget.scheme.onSurface,
+      ),
+    );
     return LayoutBuilder(
       builder: (context, size) {
         final width = size.hasBoundedWidth ? size.maxWidth : 420.0;
@@ -246,23 +286,34 @@ class _RichReplyState extends State<RichReply> {
                 animateOnMount: widget.streaming && index >= parts.length - 3,
                 child: Padding(
                   padding: EdgeInsets.only(
-                    bottom: index + 1 < parts.length ? 10 : 0,
+                    bottom: index + 1 == parts.length
+                        ? 0
+                        : switch (part.kind) {
+                            ReplyPartKind.markdown => widget.reasoning ? 9 : 13,
+                            ReplyPartKind.table ||
+                            ReplyPartKind.code ||
+                            ReplyPartKind.equation => 16,
+                          },
                   ),
                   child: switch (part.kind) {
-                    ReplyPartKind.markdown => _Prose(
+                    ReplyPartKind.markdown || ReplyPartKind.table => _Prose(
                       source: part.text,
                       scheme: widget.scheme,
                       textStyle: style,
                       width: width,
                       onOpen: widget.onOpen,
+                      reasoning: widget.reasoning,
+                      table: part.kind == ReplyPartKind.table,
                     ),
                     ReplyPartKind.equation => _DisplayMath(
                       source: part.text,
                       style: style,
+                      scheme: widget.scheme,
                     ),
                     ReplyPartKind.code => _CodeBlock(
                       part: part,
                       scheme: widget.scheme,
+                      reasoning: widget.reasoning,
                       rendersGraph:
                           part.closed &&
                           part.language.toLowerCase() == 'mermaid',
@@ -284,6 +335,8 @@ class _Prose extends StatelessWidget {
     required this.textStyle,
     required this.width,
     required this.onOpen,
+    required this.reasoning,
+    required this.table,
   });
 
   final String source;
@@ -291,35 +344,139 @@ class _Prose extends StatelessWidget {
   final TextStyle textStyle;
   final double width;
   final ValueChanged<String?> onOpen;
+  final bool reasoning;
+  final bool table;
 
   @override
-  Widget build(BuildContext context) => material.Material(
-    type: material.MaterialType.transparency,
-    child: MarkdownBody(
-      data: source,
-      selectable: true,
-      onTapLink: (_, href, title) => onOpen(href),
-      inlineSyntaxes: [_MathSyntax()],
-      builders: {'glass-math': _InlineMathBuilder(width, textStyle)},
-      sizedImageBuilder: (image) => prism.TextButton(
-        onPressed: () => onOpen(image.uri.toString()),
-        child: Text(
-          image.alt?.trim().isNotEmpty == true ? image.alt! : '打开图片',
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-        ),
-      ),
-      styleSheet: MarkdownStyleSheet.fromTheme(material.Theme.of(context))
-          .copyWith(
-            p: textStyle,
-            code: TextStyle(fontFamily: 'monospace', color: scheme.onSurface),
-            codeblockDecoration: ShapeDecoration(
-              color: scheme.surfaceContainerHighest,
-              shape: prism.AppShape.md,
+  Widget build(BuildContext context) {
+    final appearance = GlassAppearanceScope.of(context);
+    final textColor = textStyle.color ?? scheme.onSurface;
+    final baseSize = textStyle.fontSize ?? 16.0;
+    final hairline = BorderSide(
+      color: scheme.onSurface.withValues(alpha: .12),
+      width: .75,
+    );
+    TextStyle heading(double growth, [FontWeight weight = FontWeight.w700]) {
+      return appearance
+          .applyReadingTypography(
+            textStyle.copyWith(
+              fontSize: baseSize + growth * (reasoning ? .63 : 1),
+              fontWeight: weight,
+              color: scheme.onSurface,
             ),
-          ),
-    ),
-  );
+          )
+          .copyWith(height: 1.22 + (appearance.lineHeight - 1.5) * .35);
+    }
+
+    // Fixed, readable columns let the Markdown library expose its horizontal
+    // viewport, unlike FlexColumnWidth which squeezes every column on a phone.
+    final tableWidth = (width * .42).clamp(148.0, 226.0).toDouble();
+    final tableText = textStyle.copyWith(fontSize: baseSize - 1);
+    return material.Material(
+      type: material.MaterialType.transparency,
+      child: MarkdownBody(
+        data: source,
+        selectable: !table,
+        onTapLink: reasoning ? null : (_, href, title) => onOpen(href),
+        inlineSyntaxes: [_MathSyntax()],
+        builders: {'glass-math': _InlineMathBuilder(width, textStyle)},
+        // An answer can open a reference explicitly. Never fetch model-
+        // provided image URLs as part of Markdown layout or rendering.
+        sizedImageBuilder: (image) {
+          final label = image.alt?.trim();
+          if (reasoning)
+            return Text(
+              label?.isNotEmpty == true ? label! : '图片',
+              style: textStyle,
+            );
+          return prism.TextButton(
+            onPressed: () => onOpen(image.uri.toString()),
+            child: Text(
+              label?.isNotEmpty == true ? label! : '打开图片',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          );
+        },
+        styleSheet: MarkdownStyleSheet.fromTheme(material.Theme.of(context))
+            .copyWith(
+              p: textStyle,
+              pPadding: const EdgeInsets.symmetric(vertical: 1),
+              a: TextStyle(
+                color: reasoning ? textColor : scheme.primary,
+                decoration: reasoning ? null : TextDecoration.underline,
+                decorationColor: scheme.primary.withValues(alpha: .52),
+              ),
+              strong: TextStyle(
+                color: scheme.onSurface,
+                fontWeight: FontWeight.w700,
+              ),
+              em: const TextStyle(fontStyle: FontStyle.italic),
+              h1: heading(10),
+              h2: heading(7),
+              h3: heading(4),
+              h4: heading(2),
+              h5: heading(1, FontWeight.w600),
+              h6: heading(0, FontWeight.w600),
+              h1Padding: const EdgeInsets.only(top: 9, bottom: 4),
+              h2Padding: const EdgeInsets.only(top: 7, bottom: 3),
+              h3Padding: const EdgeInsets.only(top: 5, bottom: 2),
+              h4Padding: const EdgeInsets.only(top: 3),
+              blockSpacing: reasoning ? 9 : 13,
+              listIndent: 21,
+              listBullet: textStyle.copyWith(color: scheme.primary),
+              blockquote: textStyle.copyWith(color: scheme.onSurfaceVariant),
+              blockquotePadding: const EdgeInsets.fromLTRB(13, 9, 12, 9),
+              blockquoteDecoration: BoxDecoration(
+                color: scheme.primary.withValues(alpha: .035),
+                borderRadius: BorderRadius.circular(12),
+                border: Border.fromBorderSide(hairline),
+              ),
+              code: TextStyle(
+                fontFamily: 'monospace',
+                fontSize: baseSize * .90,
+                color: scheme.primary,
+                backgroundColor: scheme.primary.withValues(alpha: .075),
+              ),
+              codeblockDecoration: ShapeDecoration(
+                color: scheme.onSurface.withValues(alpha: .035),
+                shape: prism.AppShape.md,
+              ),
+              horizontalRuleDecoration: BoxDecoration(
+                border: Border(
+                  top: BorderSide(
+                    color: scheme.onSurface.withValues(alpha: .14),
+                    width: .65,
+                  ),
+                ),
+              ),
+              tableHead: tableText.copyWith(
+                color: scheme.onSurface,
+                fontWeight: FontWeight.w700,
+                height: 1.32,
+              ),
+              tableBody: tableText,
+              tableHeadAlign: TextAlign.start,
+              tableColumnWidth: FixedColumnWidth(tableWidth),
+              tableScrollbarThumbVisibility: true,
+              tableCellsPadding: const EdgeInsets.fromLTRB(12, 9, 12, 9),
+              tableCellsDecoration: BoxDecoration(
+                color: scheme.onSurface.withValues(alpha: .024),
+              ),
+              tableBorder: TableBorder(
+                top: hairline,
+                right: hairline,
+                bottom: hairline,
+                left: hairline,
+                horizontalInside: hairline,
+                verticalInside: hairline,
+                borderRadius: BorderRadius.circular(11),
+              ),
+              tablePadding: const EdgeInsets.only(bottom: 2),
+            ),
+      ),
+    );
+  }
 }
 
 class _MathSyntax extends md.InlineSyntax {
@@ -386,17 +543,28 @@ Widget _formula(String tex, TextStyle style, MathStyle mathStyle) {
 }
 
 class _DisplayMath extends StatelessWidget {
-  const _DisplayMath({required this.source, required this.style});
+  const _DisplayMath({
+    required this.source,
+    required this.style,
+    required this.scheme,
+  });
   final String source;
   final TextStyle style;
+  final prism.ColorScheme scheme;
 
   @override
-  Widget build(BuildContext context) => Align(
-    alignment: AlignmentDirectional.centerStart,
-    child: SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      padding: const EdgeInsets.symmetric(vertical: 6),
-      child: _formula(source, style, MathStyle.display),
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: ShapeDecoration(
+      color: scheme.primary.withValues(alpha: .04),
+      shape: prism.AppShape.md,
+    ),
+    child: Align(
+      alignment: AlignmentDirectional.centerStart,
+      child: SingleChildScrollView(
+        scrollDirection: Axis.horizontal,
+        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 13),
+        child: _formula(source, style, MathStyle.display),
+      ),
     ),
   );
 }
@@ -406,11 +574,13 @@ class _CodeBlock extends StatefulWidget {
     required this.part,
     required this.scheme,
     required this.rendersGraph,
+    required this.reasoning,
   });
 
   final ReplyPart part;
   final prism.ColorScheme scheme;
   final bool rendersGraph;
+  final bool reasoning;
 
   @override
   State<_CodeBlock> createState() => _CodeBlockState();
@@ -459,48 +629,99 @@ class _CodeBlockState extends State<_CodeBlock> {
       prism.LiquidGlassStyle.tinted(scheme, scheme.primary),
       0.10,
     );
-    return prism.LiquidGlass(
-      style: decoration,
-      borderRadius: prism.AppRadius.lg,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsetsDirectional.fromSTEB(12, 3, 6, 3),
-            child: Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    label,
-                    overflow: TextOverflow.ellipsis,
-                    style: prism.AppTextStyle.caption1
-                        .of(context)
-                        .copyWith(color: scheme.onSurfaceVariant),
-                  ),
-                ),
-                if (widget.rendersGraph)
-                  prism.TextButton(
-                    onPressed: () => setState(() => _source = !_source),
-                    child: Text(_source ? '流程图' : '源码'),
-                  ),
-                prism.TextButton(
-                  onPressed: () => unawaited(_copy()),
-                  child: Text(_copied ? '已复制' : '复制代码'),
-                ),
-              ],
+    final contents = Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        DecoratedBox(
+          decoration: BoxDecoration(
+            color: scheme.onSurface.withValues(alpha: .035),
+            border: Border(
+              bottom: BorderSide(
+                color: scheme.onSurface.withValues(alpha: .11),
+                width: .75,
+              ),
             ),
           ),
-          if (graph)
-            MermaidFlowchart(
-              source: part.text,
-              scheme: scheme,
-              fallback: _code(context),
-            )
-          else
-            _code(context),
-        ],
-      ),
+          child: Padding(
+            padding: const EdgeInsetsDirectional.fromSTEB(13, 1, 5, 1),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final language = Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: prism.AppTextStyle.caption1
+                      .of(context, emphasized: true)
+                      .copyWith(
+                        color: scheme.onSurfaceVariant,
+                        letterSpacing: .45,
+                      ),
+                );
+                final actions = Wrap(
+                  alignment: WrapAlignment.end,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (widget.rendersGraph)
+                      prism.TextButton(
+                        onPressed: () => setState(() => _source = !_source),
+                        child: Text(_source ? '流程图' : '源码'),
+                      ),
+                    prism.TextButton(
+                      onPressed: () => unawaited(_copy()),
+                      child: Text(_copied ? '已复制' : '复制代码'),
+                    ),
+                  ],
+                );
+                final narrow =
+                    constraints.maxWidth < 215 &&
+                    (widget.rendersGraph ||
+                        MediaQuery.textScalerOf(context).scale(14) > 19);
+                return narrow
+                    ? Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Padding(
+                            padding: const EdgeInsets.only(top: 6),
+                            child: language,
+                          ),
+                          actions,
+                        ],
+                      )
+                    : Row(
+                        children: [
+                          Expanded(child: language),
+                          Flexible(flex: 3, fit: FlexFit.loose, child: actions),
+                        ],
+                      );
+              },
+            ),
+          ),
+        ),
+        if (graph)
+          MermaidFlowchart(
+            source: part.text,
+            scheme: scheme,
+            fallback: _code(context),
+          )
+        else
+          _code(context),
+      ],
     );
+    // Reasoning already lives inside a glass pane; use one composited glass
+    // layer there and a compact tinted surface for nested code.
+    return widget.reasoning
+        ? ClipRRect(
+            borderRadius: const BorderRadius.all(Radius.circular(12)),
+            child: ColoredBox(
+              color: scheme.onSurface.withValues(alpha: .04),
+              child: contents,
+            ),
+          )
+        : prism.LiquidGlass(
+            style: decoration,
+            borderRadius: prism.AppRadius.lg,
+            child: contents,
+          );
   }
 
   Widget _code(BuildContext context) {
@@ -508,7 +729,7 @@ class _CodeBlockState extends State<_CodeBlock> {
     final scheme = widget.scheme;
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
-      padding: const EdgeInsetsDirectional.fromSTEB(12, 3, 12, 12),
+      padding: const EdgeInsetsDirectional.fromSTEB(13, 10, 13, 13),
       child: prism.SelectionArea(
         child: Text.rich(
           TextSpan(

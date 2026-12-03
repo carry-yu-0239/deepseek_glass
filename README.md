@@ -36,7 +36,7 @@ The overlay adds Android share targets, selected-text actions, audio capture/pla
 - Parallel generation per conversation, live generation status, automatic conversation titles, pinned/favorite/archived history, prompt templates, token usage estimates and account balance.
 - Math, highlighted code, Mermaid flowcharts, image previews and upload progress.
 - Android share and selection entry points, DeepSeek speech, generation notifications, Markdown/PDF/long-image export.
-- Prism appearance settings and two-column tablet workspace. On phones the native dock switches between chat and history and clears the keyboard area; anchored glass menus, elastic controls and the reduced-motion fallback use Prism components.
+- Prism appearance settings and two-column tablet workspace. On phones, the native dock orders History, Chat, and Settings and clears the keyboard area. The composer uses a unified microphone/send control with a hold-and-release per-message mode picker. Reading typography (family, line and letter spacing) is persisted separately from font size. Anchored glass menus and reduced-motion fallbacks use Prism controls.
 
 `prism_ui` is GPL-3.0. This app depends on it directly; if you distribute the app, the combined work may be subject to GPL-3.0 obligations, including corresponding source and legal notices. Review the package license before distribution. The DeepSeek `chat-demo` is MIT; its license does not override Prism UI's license.
 

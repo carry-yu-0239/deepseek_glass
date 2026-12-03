@@ -1,4 +1,8 @@
 import 'package:deepseek_glass/l10n.dart';
+import 'package:deepseek_glass/models/appearance_settings.dart';
+import 'package:deepseek_glass/models/chat_message.dart';
+import 'package:deepseek_glass/ui/appearance_scope.dart';
+import 'package:deepseek_glass/ui/message_bubble.dart';
 import 'package:deepseek_glass/ui/rich_flowchart.dart';
 import 'package:deepseek_glass/ui/rich_reply.dart';
 import 'package:flutter/material.dart' as material;
@@ -10,12 +14,23 @@ import 'package:flutter_markdown/flutter_markdown.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
+class _ReadingAppearance extends AppearanceStore {
+  @override
+  Future<AppearanceSettings> read() async => const AppearanceSettings(
+    readingFont: AppearanceReadingFont.serif,
+    lineHeight: 1.82,
+    letterSpacing: .8,
+  );
+}
+
 Widget _host(
   String text, {
   bool streaming = false,
   bool reducedMotion = false,
+  WidgetBuilder? content,
+  GlassAppearanceController? appearance,
 }) {
-  return prism.PrismApp(
+  final page = prism.PrismApp(
     theme: prism.ThemeData(
       colorScheme: prism.ColorScheme.fromSeed(
         seedColor: const Color(0xff4469e8),
@@ -31,17 +46,22 @@ Widget _host(
         child: material.Theme(
           data: material.ThemeData(),
           child: SingleChildScrollView(
-            child: RichReply(
-              text: text,
-              scheme: prism.Theme.of(context).colorScheme,
-              streaming: streaming,
-              onOpen: (_) {},
-            ),
+            child:
+                content?.call(context) ??
+                RichReply(
+                  text: text,
+                  scheme: prism.Theme.of(context).colorScheme,
+                  streaming: streaming,
+                  onOpen: (_) {},
+                ),
           ),
         ),
       ),
     ),
   );
+  return appearance == null
+      ? page
+      : GlassAppearanceScope(controller: appearance, child: page);
 }
 
 void main() {
@@ -202,6 +222,124 @@ A[开始] --> B{判断}
       );
       expect(rendered(), [full]);
       await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('A four-column CJK table scrolls without crushing the cells', (
+    tester,
+  ) async {
+    final prefs = GlassAppearanceController(_ReadingAppearance());
+    await prefs.restore();
+    addTearDown(prefs.dispose);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(350, 760);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      _host(
+        '''
+# 概览
+
+> 这是一段引用，保留层次但不遮挡正文。
+
+---
+
+| 模块名称 | 主要操作 | 可用范围 | 状态说明 |
+| --- | --- | --- | --- |
+| 数据准备与清理 | 导入并核对覆盖范围 | 一般业务与特殊流程 | 核对后即可继续 |
+''',
+        reducedMotion: true,
+        appearance: prefs,
+      ),
+    );
+    await tester.pumpAndSettle();
+    final table = find.byType(Table);
+    expect(table, findsOneWidget);
+    expect(tester.getSize(table).width, greaterThanOrEqualTo(592));
+    final styles = tester
+        .widgetList<MarkdownBody>(find.byType(MarkdownBody))
+        .map((w) => w.styleSheet!)
+        .toList();
+    final style = styles.first;
+    expect(style.p!.fontFamily, 'serif');
+    expect(style.p!.height, 1.82);
+    expect(style.p!.letterSpacing, .8);
+    expect(style.blockquote!.height, 1.82);
+    expect(style.h1!.fontFamily, 'serif');
+    expect(style.code!.fontFamily, 'monospace');
+    expect(style.h1!.fontSize, greaterThan(style.p!.fontSize!));
+    final quote = style.blockquoteDecoration! as BoxDecoration;
+    expect(quote.color!.a, lessThan(.08));
+    final rule = style.horizontalRuleDecoration! as BoxDecoration;
+    expect((rule.border! as Border).top.width, lessThan(1));
+    final horizontal = find.ancestor(
+      of: table,
+      matching: find.byWidgetPredicate(
+        (widget) =>
+            widget is Scrollable &&
+            (widget.axisDirection == AxisDirection.right ||
+                widget.axisDirection == AxisDirection.left),
+      ),
+    );
+    expect(horizontal, findsOneWidget);
+    final state = tester.state<ScrollableState>(horizontal);
+    expect(state.position.maxScrollExtent, greaterThan(200));
+    await tester.drag(horizontal, const Offset(-160, 0));
+    await tester.pumpAndSettle();
+    expect(state.position.pixels, greaterThan(100));
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+    'Thinking stays collapsed until tapped and renders safe Markdown',
+    (tester) async {
+      final message = ChatMessage(
+        role: 'assistant',
+        content: '这是完整回答。',
+        blocks: [
+          {
+            'type': 'thinking',
+            'thinking': '''
+### 推理小结
+
+图片 ![仅显示图片替代文本](https://example.invalid/remote.png)
+
+[普通链接](https://example.invalid/remote)
+''',
+          },
+        ],
+      );
+      await tester.pumpWidget(
+        _host(
+          '',
+          reducedMotion: true,
+          content: (context) => MessageBubble(
+            message: message,
+            scheme: prism.Theme.of(context).colorScheme,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('reasoning-markdown')), findsNothing);
+      final toggle = find.byKey(const ValueKey('toggle-reasoning'));
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      final panel = find.byKey(const ValueKey('reasoning-markdown'));
+      expect(panel, findsOneWidget);
+      final markdown = tester.widgetList<MarkdownBody>(
+        find.descendant(of: panel, matching: find.byType(MarkdownBody)),
+      );
+      expect(markdown.any((body) => body.data.contains('推理小结')), isTrue);
+      expect(markdown.every((body) => body.onTapLink == null), isTrue);
+      expect(find.text('仅显示图片替代文本'), findsOneWidget);
+      expect(
+        find.descendant(of: panel, matching: find.byType(Image)),
+        findsNothing,
+      );
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(panel, findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
