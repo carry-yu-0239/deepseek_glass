@@ -1,5 +1,7 @@
 import 'dart:ui' as ui;
-import 'package:flutter/material.dart';
+import 'package:flutter/widgets.dart';
+import 'package:prism_ui/icons/icons.dart';
+import '../ui/prism_motion.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 import '../api/deepseek_client.dart';
 
@@ -30,32 +32,80 @@ class _SettingsSheetState extends State<SettingsSheet> {
     finally { if (mounted) setState(() => _checking = false); }
   }
 
-  @override Widget build(BuildContext context) {
+  @override
+  Widget build(BuildContext context) {
     final scheme = prism.Theme.of(context).colorScheme;
-    return Padding(padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
-      child: Container(padding: const EdgeInsets.fromLTRB(22, 12, 22, 28),
-        decoration: BoxDecoration(color: scheme.surface.withValues(alpha: .96), borderRadius: const BorderRadius.vertical(top: Radius.circular(30))),
-        child: SafeArea(top: false, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Center(child: Container(width: 38, height: 4, decoration: BoxDecoration(color: scheme.outlineVariant, borderRadius: BorderRadius.circular(9)))),
-          const SizedBox(height: 22),
-          Text('连接 DeepSeek', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700, color: scheme.onSurface)),
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(22, 6, 22, 28),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (prism.ScaffoldSurface.of(context).hasDragHandle)
+            const Center(child: prism.SheetDragHandle()),
+          Row(children: [
+            Expanded(child: Text('连接 DeepSeek', style: prism.AppTextStyle.title2.of(context, emphasized: true))),
+            prism.IconButton(
+              tooltip: '关闭',
+              icon: const GlyphIcon(Glyphs.close),
+              onPressed: _checking ? null : () => Navigator.pop(context),
+            ),
+          ]),
           const SizedBox(height: 6),
-          Text('使用自己的 API Key。密钥通过系统安全存储保存在本机。', style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant, height: 1.5)),
+          Text('使用自己的 API Key。密钥通过系统安全存储保存在本机。', style: prism.AppTextStyle.footnote.of(context).copyWith(color: scheme.onSurfaceVariant)),
           const SizedBox(height: 20),
-          TextField(controller: _controller, obscureText: _obscure, autocorrect: false,
-            decoration: InputDecoration(labelText: 'DeepSeek API Key', hintText: 'sk-…', suffixIcon: IconButton(
-              onPressed: () => setState(() => _obscure = !_obscure), icon: Icon(_obscure ? Icons.visibility_outlined : Icons.visibility_off_outlined)),
-              border: OutlineInputBorder(borderRadius: BorderRadius.circular(16)))),
-          if (_message != null) Padding(padding: const EdgeInsets.only(top: 8), child: Text(_message!, style: const TextStyle(color: Colors.redAccent, fontSize: 12))),
+          Text('DeepSeek API Key', style: prism.AppTextStyle.subheadline.of(context, emphasized: true)),
+          const SizedBox(height: 6),
+          prism.TextField(
+            key: const ValueKey('api-key'),
+            controller: _controller,
+            obscureText: _obscure,
+            autocorrect: false,
+            enableSuggestions: false,
+            enableIMEPersonalizedLearning: false,
+            decoration: prism.InputDecoration(
+              hintText: 'sk-…',
+              suffixIcon: prism.IconButton(
+                key: const ValueKey('reveal-key'),
+                tooltip: _obscure ? '显示密码' : '隐藏密码',
+                onPressed: () => setState(() => _obscure = !_obscure),
+                icon: GlyphIcon(_obscure ? Glyphs.eye : Glyphs.eyeOff),
+              ),
+              border: prism.AppShape.input,
+            ),
+          ),
+          prism.AnimatedEntries(children: [
+            if (_message != null)
+              Padding(
+                key: const ValueKey('settings-error'),
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(_message!, style: prism.AppTextStyle.footnote.of(context).copyWith(color: scheme.error)),
+              ),
+          ]),
           const SizedBox(height: 18),
-          SizedBox(width: double.infinity, height: 49, child: FilledButton(onPressed: _checking ? null : _save,
-            child: Text(_checking ? '保存中…' : '保存并开始使用'))),
-          if (widget.initialKey.isNotEmpty) Center(child: TextButton(onPressed: _checking ? null : () async { await widget.onClear(); if (context.mounted) Navigator.pop(context); }, child: const Text('清除本机密钥'))),
+          SizedBox(width: double.infinity, child: ElasticControl(
+            enabled: !_checking,
+            child: prism.FilledButton(
+              onPressed: _checking ? null : _save,
+              child: Row(mainAxisSize: MainAxisSize.min, children: [
+                if (_checking) ...[
+                  prism.ActivityIndicator(size: 18, color: scheme.onPrimary, semanticLabel: '正在验证密钥'),
+                  const SizedBox(width: 8),
+                ],
+                Text(_checking ? '保存中…' : '保存并开始使用'),
+              ]),
+            ),
+          )),
+          if (widget.initialKey.isNotEmpty)
+            Center(child: prism.TextButton(onPressed: _checking ? null : () async {
+              await widget.onClear();
+              if (context.mounted) Navigator.pop(context);
+            }, child: const Text('清除本机密钥'))),
           const SizedBox(height: 8),
-          Center(child: Text('API Key 在设备本地保存，直接发送至 api.deepseek.com。', textAlign: TextAlign.center, style: TextStyle(fontSize: 10, color: scheme.onSurfaceVariant))),
+          Center(child: Text('API Key 在设备本地保存，直接发送至 api.deepseek.com。', textAlign: TextAlign.center, style: prism.AppTextStyle.caption2.of(context).copyWith(color: scheme.onSurfaceVariant))),
           const SizedBox(height: 8),
-          Text('玻璃渲染：Ultra · ${ui.ImageFilter.isShaderFilterSupported ? '支持着色器滤镜' : '设备未报告着色器滤镜支持'}', style: TextStyle(fontSize: 10, color: scheme.onSurfaceVariant)),
-        ]))),
+          Text('玻璃渲染：Ultra · ${ui.ImageFilter.isShaderFilterSupported ? '支持着色器滤镜' : '设备未报告着色器滤镜支持'}', style: prism.AppTextStyle.caption2.of(context).copyWith(color: scheme.onSurfaceVariant)),
+        ],
       ),
     );
   }
