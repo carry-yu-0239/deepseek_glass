@@ -61,7 +61,7 @@ class _ControlledClient extends DeepSeekClient {
 
 void main() {
   testWidgets(
-    'two conversations stream independently and store replies in the correct session',
+    'three conversations stream independently and store replies in the correct session',
     (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(1040, 840);
@@ -81,7 +81,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('history')), findsOneWidget);
+      expect(find.byKey(const ValueKey('tablet-history-pane')), findsOneWidget);
       final composer = find.byKey(const ValueKey('composer-input'));
       Future<void> pumpFrames() async {
         for (var i = 0; i < 6; i++) {
@@ -99,6 +99,13 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('send-stop')));
       await pumpFrames();
       expect(clients.map((client) => client.question), ['第一段提问', '第二段提问']);
+      await tester.tap(find.byKey(const ValueKey('new-chat')));
+      await pumpFrames();
+      await tester.enterText(composer, '第三段提问');
+      await tester.tap(find.byKey(const ValueKey('send-stop')));
+      await pumpFrames();
+      expect(clients[2].question, '第三段提问');
+      clients[2].finish('第三个独立回复');
       clients[1].finish('第二个独立回复');
       await pumpFrames();
       clients[0].finish('第一个独立回复');
@@ -109,6 +116,7 @@ void main() {
       };
       expect(byQuestion['第一段提问'], '第一个独立回复');
       expect(byQuestion['第二段提问'], '第二个独立回复');
+      expect(byQuestion['第三段提问'], '第三个独立回复');
       expect(tester.takeException(), isNull);
     },
   );

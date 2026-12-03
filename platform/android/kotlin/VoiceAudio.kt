@@ -20,6 +20,7 @@ import kotlin.concurrent.thread
 internal class WavCapture private constructor(
     private val path: File,
     private val recorder: AudioRecord,
+    private val onFrame: (RecordingFrame) -> Unit,
 ) {
     private val done = CountDownLatch(1)
     private val terminal = Any()
@@ -52,6 +53,8 @@ internal class WavCapture private constructor(
 
     private fun runWriter() {
         var count = 0L
+        val meter = PcmRecordingMeter(RATE)
+        var lastFrameAt = 0L
         try {
             RandomAccessFile(path, "rw").use { wav ->
                 wav.write(ByteArray(44))
@@ -65,6 +68,12 @@ internal class WavCapture private constructor(
                     val completeSamples = read and 1.inv()
                     wav.write(data, 0, completeSamples)
                     count += completeSamples
+                    meter.add(data, completeSamples)
+                    val now = SystemClock.elapsedRealtime()
+                    if (now - lastFrameAt >= METER_INTERVAL_MS && !cancelled) {
+                        lastFrameAt = now
+                        dispatchFrame(meter.takeFrame())
+                    }
                 }
                 wav.seek(0)
                 wav.write(wavHeader(count.toInt()))
@@ -81,15 +90,22 @@ internal class WavCapture private constructor(
                 if (recording == null) path.delete()
             }
             done.countDown()
+            if (!cancelled) dispatchFrame(meter.takeFrame(ended = true))
         }
+    }
+
+    private fun dispatchFrame(frame: RecordingFrame) {
+        // A stale or detached UI must not affect a user's WAV.
+        try { onFrame(frame) } catch (_: RuntimeException) { }
     }
 
     companion object {
         private const val RATE = 16_000
         private const val MAX_BYTES = 115L * RATE * 2
+        private const val METER_INTERVAL_MS = 95L
 
         @SuppressLint("MissingPermission")
-        fun start(directory: File): WavCapture {
+        fun start(directory: File, onFrame: (RecordingFrame) -> Unit): WavCapture {
             val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             if (min <= 0) throw IOException("No recorder")
             val recorder = AudioRecord(MediaRecorder.AudioSource.MIC, RATE, AudioFormat.CHANNEL_IN_MONO,
@@ -104,7 +120,7 @@ internal class WavCapture private constructor(
                 temporary = destination
                 recorder.startRecording()
                 if (recorder.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IOException("Microphone unavailable")
-                return WavCapture(destination, recorder).also { capture ->
+                return WavCapture(destination, recorder, onFrame).also { capture ->
                     thread(name = "GlassSeek-WAV") { capture.runWriter() }
                 }
             } catch (error: Exception) {

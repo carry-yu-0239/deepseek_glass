@@ -18,6 +18,7 @@ class DeepSeekSpeech {
   Completer<void>? _speakingAbort;
   Completer<void>? _transcribingAbort;
   int _speechId = 0;
+  int _recordingEpoch = 0;
   bool _disposed = false;
 
   static const _tools = 'https://api.deepseek.com/v1/tools';
@@ -28,35 +29,48 @@ class DeepSeekSpeech {
 
   bool get available => AndroidBridge.available;
 
+  Stream<AndroidRecordingFrame> get recordingFrames =>
+      AndroidBridge.recordingFrames;
+
   Future<void> startRecording() {
     if (_disposed) throw StateError('录音不可用');
+    ++_recordingEpoch;
+    _abortTranscription();
     return AndroidBridge.startRecording();
   }
 
   Future<void> cancelRecording() async {
-    final pending = _transcribingAbort;
-    if (pending != null && !pending.isCompleted) pending.complete();
+    ++_recordingEpoch;
+    _abortTranscription();
     if (available) await AndroidBridge.cancelRecording();
   }
 
+  void _abortTranscription() {
+    final pending = _transcribingAbort;
+    if (pending != null && !pending.isCompleted) pending.complete();
+  }
+
   Future<String> stopRecordingAndTranscribe(String apiKey) async {
+    if (_disposed) return '';
+    final epoch = _recordingEpoch;
+    bool isCurrent() => !_disposed && epoch == _recordingEpoch;
     final filename = await AndroidBridge.finishRecording();
     if (filename == null) return '';
     final file = File(filename);
-    final abort = Completer<void>();
-    if (_disposed) {
+    if (!isCurrent()) {
       await _delete(file);
       return '';
     }
-    final previous = _transcribingAbort;
-    if (previous != null && !previous.isCompleted) previous.complete();
+    final abort = Completer<void>();
+    _abortTranscription();
     _transcribingAbort = abort;
     final timer = Timer(_asrTimeout, () {
       if (!abort.isCompleted) abort.complete();
     });
+    var transcript = '';
     try {
       final length = await file.length();
-      if (length <= 44 || length > _maxWavBytes) return '';
+      if (!isCurrent() || length <= 44 || length > _maxWavBytes) return '';
       final request = http.AbortableMultipartRequest(
         'POST',
         Uri.parse('$_tools/asr'),
@@ -75,6 +89,7 @@ class DeepSeekSpeech {
       final response = await http.Response.fromStream(
         await _client.send(request),
       );
+      if (!isCurrent()) return '';
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw SpeechException('语音识别失败', response.statusCode);
       }
@@ -82,12 +97,16 @@ class DeepSeekSpeech {
       if (value is! Map || value['text'] is! String) {
         throw const SpeechException('无法读取识别结果');
       }
-      return (value['text'] as String).trim();
+      transcript = (value['text'] as String).trim();
+    } on Object {
+      if (!isCurrent()) return '';
+      rethrow;
     } finally {
       timer.cancel();
       if (identical(_transcribingAbort, abort)) _transcribingAbort = null;
       await _delete(file);
     }
+    return isCurrent() ? transcript : '';
   }
 
   /// Resolves once playback finishes, or once stopped by the user.

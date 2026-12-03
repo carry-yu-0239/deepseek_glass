@@ -13,7 +13,7 @@ import 'appearance_scope.dart';
 import 'prism_motion.dart';
 import 'rich_flowchart.dart';
 
-enum ReplyPartKind { markdown, table, code, equation }
+enum ReplyPartKind { markdown, table, code, equation, literal }
 
 class ReplyPart {
   const ReplyPart(
@@ -185,6 +185,114 @@ List<ReplyPart> splitRichReply(String source) {
   return parts;
 }
 
+/// Incremental, bounded **preview** segmentation for an append-only stream.
+/// The completed response always re-enters the full Markdown splitter.
+/// Once a block is outside the tail its widgets need not parse again.
+class StreamingReplyParts {
+  static const maxParseUnits = 6144;
+  static const _stableWindowCount = 2;
+
+  final List<ReplyPart> _sealed = [];
+  int _cursor = 0;
+  String _previous = '';
+  int _parsedUnits = 0;
+  bool _literalPreview = false;
+
+  /// Number of source units passed to the parser by the latest update.
+  int get parsedUnits => _parsedUnits;
+
+  List<ReplyPart> update(String source) {
+    final normalized = source.replaceAll('\r\n', '\n');
+    if (!normalized.startsWith(_previous)) reset();
+    _previous = normalized;
+    _parsedUnits = 0;
+
+    int boundary(int index) {
+      if (index > 0 && index < normalized.length) {
+        final previous = normalized.codeUnitAt(index - 1);
+        if (previous >= 0xd800 && previous <= 0xdbff) return index - 1;
+      }
+      return index;
+    }
+
+    List<ReplyPart> parseUntil(int end) {
+      _parsedUnits += end - _cursor;
+      return splitRichReply(normalized.substring(_cursor, end))
+          .map(
+            (part) => ReplyPart(
+              _cursor + part.offset,
+              part.kind,
+              part.text,
+              language: part.language,
+              closed: part.closed,
+            ),
+          )
+          .toList();
+    }
+
+    List<ReplyPart> literalTail() {
+      while (normalized.length - _cursor > maxParseUnits) {
+        final end = boundary(_cursor + maxParseUnits ~/ 2);
+        _sealed.add(
+          ReplyPart(
+            _cursor,
+            ReplyPartKind.literal,
+            normalized.substring(_cursor, end),
+          ),
+        );
+        _cursor = end;
+      }
+      return [
+        ..._sealed,
+        if (_cursor < normalized.length)
+          ReplyPart(
+            _cursor,
+            ReplyPartKind.literal,
+            normalized.substring(_cursor),
+          ),
+      ];
+    }
+
+    if (_literalPreview) return literalTail();
+    while (normalized.length - _cursor > maxParseUnits) {
+      final parsed = parseUntil(boundary(_cursor + maxParseUnits));
+      if (parsed.length > _stableWindowCount) {
+        final count = parsed.length - _stableWindowCount;
+        _sealed.addAll(parsed.take(count));
+        _cursor = parsed[count].offset;
+      } else {
+        // One unclosed code fence, table, or long paragraph can exceed the
+        // entire window. Keep its full text visible as bounded literal
+        // preview chunks instead of repeatedly parsing an unbounded block.
+        _literalPreview = true;
+        return literalTail();
+      }
+    }
+
+    final tail = parseUntil(normalized.length);
+    if (tail.length <= _stableWindowCount) return [..._sealed, ...tail];
+    final count = tail.length - _stableWindowCount;
+    _sealed.addAll(tail.take(count));
+    _cursor = tail[count].offset;
+    return [..._sealed, ...tail.skip(count)];
+  }
+
+  void reset() {
+    _sealed.clear();
+    _previous = '';
+    _cursor = 0;
+    _parsedUnits = 0;
+    _literalPreview = false;
+  }
+}
+
+bool _samePart(ReplyPart a, ReplyPart b) =>
+    a.offset == b.offset &&
+    a.kind == b.kind &&
+    a.language == b.language &&
+    a.closed == b.closed &&
+    a.text == b.text;
+
 class RichReply extends StatefulWidget {
   const RichReply({
     super.key,
@@ -206,56 +314,92 @@ class RichReply extends StatefulWidget {
 }
 
 class _RichReplyState extends State<RichReply> {
-  late String _shown = widget.text;
+  String _shown = '';
+  bool _firstDependencies = true;
+  final _incremental = StreamingReplyParts();
   Timer? _revealTimer;
+  bool _tickerEnabled = true;
   bool _reducedMotion = false;
+  String? _parsedText;
+  bool? _parsedStreaming;
+  List<ReplyPart> _parts = const [];
+  Map<ReplyPart, Widget> _children = {};
+  (double, TextStyle, prism.ColorScheme, bool)? _renderTheme;
+
+  void _cancelReveal() {
+    _revealTimer?.cancel();
+    _revealTimer = null;
+  }
 
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final wasEnabled = _tickerEnabled;
+    _tickerEnabled = TickerMode.valuesOf(context).enabled;
     _reducedMotion = MediaQuery.disableAnimationsOf(context);
-    if (_reducedMotion) {
-      _revealTimer?.cancel();
-      _revealTimer = null;
+    if (!_tickerEnabled) {
+      _cancelReveal();
+    } else if (_firstDependencies || _reducedMotion || !wasEnabled) {
+      _cancelReveal();
       _shown = widget.text;
     }
+    _firstDependencies = false;
   }
 
   @override
   void didUpdateWidget(RichReply oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // This element can receive its widget before didChangeDependencies on
+    // the same frame as an ancestor TickerMode change. Read the live scope.
+    if (!_tickerEnabled || !TickerMode.valuesOf(context).enabled) return;
     if (!widget.streaming ||
-        _reducedMotion ||
+        MediaQuery.disableAnimationsOf(context) ||
         !widget.text.startsWith(_shown)) {
-      _revealTimer?.cancel();
-      _revealTimer = null;
+      _cancelReveal();
       _shown = widget.text;
       return;
     }
     if (_shown.length == widget.text.length || _revealTimer != null) return;
-    _revealTimer = Timer.periodic(const Duration(milliseconds: 24), (timer) {
+    var frame = 0;
+    _revealTimer = Timer.periodic(const Duration(milliseconds: 32), (timer) {
       final target = widget.text;
       final remaining = target.length - _shown.length;
-      // Ease tiny packets into the next paragraph; large responses retain
-      // their throughput. Never leave a UTF-16 surrogate split on screen.
-      int end = remaining <= 6
+      int end = remaining <= 12 || ++frame >= 3 || target.length > 24000
           ? target.length
           : _shown.length + (remaining / 2).ceil();
       if (end < target.length) {
         final previous = target.codeUnitAt(end - 1);
-        if (previous >= 0xd800 && previous <= 0xdbff) end += 1;
+        if (previous >= 0xd800 && previous <= 0xdbff) end++;
       }
       setState(() => _shown = target.substring(0, end));
-      if (end == target.length) {
-        timer.cancel();
-        _revealTimer = null;
-      }
+      if (end == target.length) _cancelReveal();
     });
+  }
+
+  List<ReplyPart> _currentParts() {
+    final streaming = _tickerEnabled
+        ? widget.streaming
+        : _parsedStreaming ?? widget.streaming;
+    if (_parsedText == _shown && _parsedStreaming == streaming) return _parts;
+    final previous = {for (final part in _parts) part.offset: part};
+    final next = streaming
+        ? _incremental.update(_shown)
+        : splitRichReply(_shown);
+    if (!streaming) _incremental.reset();
+    _parsedText = _shown;
+    _parsedStreaming = streaming;
+    return _parts = [
+      for (final part in next)
+        if (previous[part.offset] case final old? when _samePart(old, part))
+          old
+        else
+          part,
+    ];
   }
 
   @override
   void dispose() {
-    _revealTimer?.cancel();
+    _cancelReveal();
     super.dispose();
   }
 
@@ -272,58 +416,70 @@ class _RichReplyState extends State<RichReply> {
             : widget.scheme.onSurface,
       ),
     );
-    return LayoutBuilder(
-      builder: (context, size) {
-        final width = size.hasBoundedWidth ? size.maxWidth : 420.0;
-        final parts = splitRichReply(_shown);
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            for (final (index, part) in parts.indexed)
-              PrismPresence(
-                key: ValueKey((part.offset, part.kind)),
-                token: part.offset,
-                animateOnMount: widget.streaming && index >= parts.length - 3,
-                child: Padding(
-                  padding: EdgeInsets.only(
-                    bottom: index + 1 == parts.length
-                        ? 0
-                        : switch (part.kind) {
-                            ReplyPartKind.markdown => widget.reasoning ? 9 : 13,
-                            ReplyPartKind.table ||
-                            ReplyPartKind.code ||
-                            ReplyPartKind.equation => 16,
-                          },
+    return SizeChangedLayoutNotifier(
+      child: LayoutBuilder(
+        builder: (context, size) {
+          final width = size.hasBoundedWidth ? size.maxWidth : 420.0;
+          final parts = _currentParts();
+          final theme = (width, style, widget.scheme, widget.reasoning);
+          if (_renderTheme != theme) {
+            _renderTheme = theme;
+            _children = {};
+          }
+          final previous = _children;
+          _children = {};
+          final reasoning = widget.reasoning;
+          final scheme = widget.scheme;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              for (final (index, part) in parts.indexed) ...[
+                if (index != 0)
+                  SizedBox(
+                    height: switch (parts[index - 1].kind) {
+                      ReplyPartKind.markdown => reasoning ? 9 : 13,
+                      ReplyPartKind.literal => 0,
+                      _ => 16,
+                    },
                   ),
-                  child: switch (part.kind) {
-                    ReplyPartKind.markdown || ReplyPartKind.table => _Prose(
-                      source: part.text,
-                      scheme: widget.scheme,
-                      textStyle: style,
-                      width: width,
-                      onOpen: widget.onOpen,
-                      reasoning: widget.reasoning,
-                      table: part.kind == ReplyPartKind.table,
+                _children[part] =
+                    previous[part] ??
+                    PrismPresence(
+                      key: ValueKey((part.offset, part.kind)),
+                      token: part.offset,
+                      animateOnMount:
+                          widget.streaming && index >= parts.length - 3,
+                      child: switch (part.kind) {
+                        ReplyPartKind.markdown || ReplyPartKind.table => _Prose(
+                          source: part.text,
+                          scheme: scheme,
+                          textStyle: style,
+                          width: width,
+                          onOpen: (url) => widget.onOpen(url),
+                          reasoning: reasoning,
+                          table: part.kind == ReplyPartKind.table,
+                        ),
+                        ReplyPartKind.equation => _DisplayMath(
+                          source: part.text,
+                          style: style,
+                          scheme: scheme,
+                        ),
+                        ReplyPartKind.code => _CodeBlock(
+                          part: part,
+                          scheme: scheme,
+                          reasoning: reasoning,
+                          rendersGraph:
+                              part.closed &&
+                              part.language.toLowerCase() == 'mermaid',
+                        ),
+                        ReplyPartKind.literal => Text(part.text, style: style),
+                      },
                     ),
-                    ReplyPartKind.equation => _DisplayMath(
-                      source: part.text,
-                      style: style,
-                      scheme: widget.scheme,
-                    ),
-                    ReplyPartKind.code => _CodeBlock(
-                      part: part,
-                      scheme: widget.scheme,
-                      reasoning: widget.reasoning,
-                      rendersGraph:
-                          part.closed &&
-                          part.language.toLowerCase() == 'mermaid',
-                    ),
-                  },
-                ),
-              ),
-          ],
-        );
-      },
+              ],
+            ],
+          );
+        },
+      ),
     );
   }
 }
@@ -701,7 +857,7 @@ class _CodeBlockState extends State<_CodeBlock> {
           MermaidFlowchart(
             source: part.text,
             scheme: scheme,
-            fallback: _code(context),
+            fallback: Builder(builder: _code),
           )
         else
           _code(context),
@@ -727,6 +883,13 @@ class _CodeBlockState extends State<_CodeBlock> {
   Widget _code(BuildContext context) {
     final part = widget.part;
     final scheme = widget.scheme;
+    if (part.text.length > 16000 || part.text.split('\n').length > 180) {
+      return _LazyCodeBody(
+        source: part.text,
+        language: part.closed ? part.language : '',
+        scheme: scheme,
+      );
+    }
     return SingleChildScrollView(
       scrollDirection: Axis.horizontal,
       padding: const EdgeInsetsDirectional.fromSTEB(13, 10, 13, 13),
@@ -740,8 +903,8 @@ class _CodeBlockState extends State<_CodeBlock> {
               color: scheme.onSurface,
             ),
             children: [
-              if (_parsed(part.text, part.language) case final nodes?)
-                for (final node in nodes) _token(node, scheme)
+              if (part.closed && _parsed(part.text, part.language) != null)
+                for (final node in _nodes!) _token(node, scheme)
               else
                 TextSpan(text: part.text),
             ],
@@ -749,6 +912,188 @@ class _CodeBlockState extends State<_CodeBlock> {
           softWrap: false,
         ),
       ),
+    );
+  }
+}
+
+/// True lazy vertical viewport for long **completed** snippets. Explicitly
+/// preserve the original byte-for-byte text in the independent copy button;
+/// split extreme single lines only for painted preview layout.
+class _LazyCodeBody extends StatefulWidget {
+  const _LazyCodeBody({
+    required this.source,
+    required this.language,
+    required this.scheme,
+  });
+
+  final String source, language;
+  final prism.ColorScheme scheme;
+
+  @override
+  State<_LazyCodeBody> createState() => _LazyCodeBodyState();
+}
+
+class _LazyCodeBodyState extends State<_LazyCodeBody> {
+  final _scroll = ScrollController();
+  late List<(String, int)> _rows;
+  late List<(int, int, String)> _runs;
+  late int _widest;
+
+  void _indexRows() {
+    final rows = <(String, int)>[];
+    int maxWidth = 1;
+    int offset = 0;
+    for (final line in widget.source.split('\n')) {
+      if (line.isEmpty) rows.add(('', offset));
+      int start = 0;
+      while (start < line.length) {
+        var end = (start + 360).clamp(0, line.length).toInt();
+        if (end < line.length) {
+          final previous = line.codeUnitAt(end - 1);
+          if (previous >= 0xd800 && previous <= 0xdbff) end++;
+        }
+        rows.add((line.substring(start, end), offset + start));
+        if (end - start > maxWidth) maxWidth = end - start;
+        start = end;
+      }
+      offset += line.length + 1;
+    }
+    _rows = rows;
+    _widest = maxWidth;
+
+    // Retain lexical state across block comments and strings. Index the
+    // tokens once; only build styled spans for lines the viewport mounts.
+    final runs = <(int, int, String)>[];
+    var index = 0;
+    void add(syntax.Node node, String? parentStyle) {
+      final style = node.className ?? parentStyle;
+      if (node.value case final text?) {
+        final end = index + text.length;
+        if (style != null && index < end) runs.add((index, end, style));
+        index = end;
+      }
+      for (final child in node.children ?? const <syntax.Node>[]) {
+        add(child, style);
+      }
+    }
+
+    for (final root
+        in _highlight(widget.source, widget.language) ??
+            const <syntax.Node>[]) {
+      add(root, null);
+    }
+    _runs = index == widget.source.length ? runs : const [];
+  }
+
+  Widget _line(int i) {
+    final (text, start) = _rows[i];
+    final style = TextStyle(
+      fontFamily: 'monospace',
+      fontSize: 13,
+      height: 1.45,
+      color: widget.scheme.onSurface,
+    );
+    if (_runs.isEmpty || text.isEmpty) {
+      return Text(text, maxLines: 1, softWrap: false, style: style);
+    }
+    final end = start + text.length;
+    var lo = 0, hi = _runs.length;
+    while (lo < hi) {
+      final mid = (lo + hi) ~/ 2;
+      if (_runs[mid].$2 <= start) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    final spans = <InlineSpan>[];
+    var cursor = start;
+    for (var i = lo; i < _runs.length && _runs[i].$1 < end; i++) {
+      final (from, to, role) = _runs[i];
+      final a = from.clamp(cursor, end);
+      final b = to.clamp(a, end);
+      if (a > cursor) {
+        spans.add(TextSpan(text: text.substring(cursor - start, a - start)));
+      }
+      if (b > a) {
+        spans.add(
+          TextSpan(
+            text: text.substring(a - start, b - start),
+            style: _syntaxStyle(role, widget.scheme),
+          ),
+        );
+      }
+      cursor = b;
+    }
+    if (end > cursor) spans.add(TextSpan(text: text.substring(cursor - start)));
+    return Text.rich(
+      TextSpan(children: spans),
+      maxLines: 1,
+      softWrap: false,
+      style: style,
+    );
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _indexRows();
+  }
+
+  @override
+  void didUpdateWidget(_LazyCodeBody oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.source != widget.source ||
+        oldWidget.language != widget.language) {
+      _indexRows();
+    }
+  }
+
+  @override
+  void dispose() {
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final size = MediaQuery.textScalerOf(context).scale(13);
+    final rowHeight = size * 1.58;
+    return LayoutBuilder(
+      builder: (context, box) {
+        final contentWidth = (_widest * size + 26)
+            .clamp(box.maxWidth, double.infinity)
+            .toDouble();
+        return SizedBox(
+          height: (_rows.length * rowHeight + 20).clamp(56.0, 340.0).toDouble(),
+          child: RawScrollbar(
+            controller: _scroll,
+            radius: const Radius.circular(4),
+            padding: const EdgeInsets.symmetric(horizontal: 3),
+            thumbColor: widget.scheme.onSurface.withValues(alpha: .3),
+            notificationPredicate: (note) => note.metrics.axis == Axis.vertical,
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              primary: false,
+              child: SizedBox(
+                width: contentWidth,
+                child: ListView.builder(
+                  key: const ValueKey('lazy-code-viewport'),
+                  controller: _scroll,
+                  primary: false,
+                  padding: const EdgeInsets.symmetric(vertical: 8),
+                  itemExtent: rowHeight,
+                  itemCount: _rows.length,
+                  itemBuilder: (_, i) => Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 13),
+                    child: _line(i),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      },
     );
   }
 }
@@ -773,8 +1118,13 @@ List<syntax.Node>? _highlight(String source, String language) {
   }
 }
 
-TextSpan _token(syntax.Node node, prism.ColorScheme scheme) {
-  final role = node.className;
+TextSpan _token(syntax.Node node, prism.ColorScheme scheme) => TextSpan(
+  text: node.value,
+  style: _syntaxStyle(node.className, scheme),
+  children: node.children?.map((child) => _token(child, scheme)).toList(),
+);
+
+TextStyle? _syntaxStyle(String? role, prism.ColorScheme scheme) {
   final color = switch (role) {
     'keyword' || 'selector-tag' || 'literal' || 'meta' => scheme.primary,
     'string' || 'regexp' || 'built_in' => scheme.tertiary,
@@ -785,15 +1135,11 @@ TextSpan _token(syntax.Node node, prism.ColorScheme scheme) {
     'deletion' => scheme.error,
     _ => null,
   };
-  return TextSpan(
-    text: node.value,
-    style: color == null
-        ? null
-        : TextStyle(
-            color: color,
-            fontWeight: role == 'keyword' ? FontWeight.w600 : null,
-            fontStyle: role == 'comment' ? FontStyle.italic : null,
-          ),
-    children: node.children?.map((child) => _token(child, scheme)).toList(),
-  );
+  return color == null
+      ? null
+      : TextStyle(
+          color: color,
+          fontWeight: role == 'keyword' ? FontWeight.w600 : null,
+          fontStyle: role == 'comment' ? FontStyle.italic : null,
+        );
 }

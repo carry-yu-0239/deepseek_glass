@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math' as math;
 
 import 'package:flutter/services.dart';
@@ -39,6 +40,7 @@ class _ComposerSendControlState extends State<ComposerSendControl>
     with WidgetsBindingObserver {
   static const _padding = 5.0;
   static const _gap = 8.0;
+  static const _minRowHeight = 48.0;
   static const _items = <({String label, ComposerSendMode? mode, Glyph glyph})>[
     (
       label: '仅推理',
@@ -69,12 +71,16 @@ class _ComposerSendControlState extends State<ComposerSendControl>
   final _menuFocus = FocusNode(debugLabel: 'GlassSeek send options');
 
   OverlayEntry? _menu;
+  ModalRoute<dynamic>? _tapSelectorRoute;
   bool _dragging = false;
+  bool _openSelectorOnRelease = false;
+  bool _tapSelectorOpen = false;
+  int _selectorEpoch = 0;
   bool _restoreFocus = false;
   bool _focused = false;
   int? _selected;
   Rect? _initialGlobalBounds;
-  double _rowHeight = 48;
+  double _rowHeight = _minRowHeight;
 
   bool get _offersModes =>
       widget.enabled &&
@@ -100,7 +106,10 @@ class _ComposerSendControlState extends State<ComposerSendControl>
   @override
   void didUpdateWidget(covariant ComposerSendControl oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!_offersModes) _close(restoreFocus: false);
+    if (!_offersModes) {
+      _dismissTapSelector();
+      _close(restoreFocus: false);
+    }
   }
 
   @override
@@ -108,6 +117,7 @@ class _ComposerSendControlState extends State<ComposerSendControl>
 
   @override
   void deactivate() {
+    _dismissTapSelector();
     _close(restoreFocus: false);
     super.deactivate();
   }
@@ -122,7 +132,7 @@ class _ComposerSendControlState extends State<ComposerSendControl>
   }
 
   void _tap() {
-    if (!widget.enabled || _dragging) return;
+    if (!widget.enabled || _dragging || _tapSelectorOpen) return;
     if (_menu != null) {
       _close();
       return;
@@ -137,7 +147,7 @@ class _ComposerSendControlState extends State<ComposerSendControl>
   }
 
   void _open({required bool dragging}) {
-    if (!_offersModes || _menu != null) return;
+    if (!_offersModes || _menu != null || _tapSelectorOpen) return;
     final overlay = Overlay.maybeOf(context);
     final anchor = _anchor.currentContext?.findRenderObject();
     final overlayBox = overlay?.context.findRenderObject();
@@ -163,21 +173,29 @@ class _ComposerSendControlState extends State<ComposerSendControl>
         _gap;
     final maxWidth = rightEdge - leftEdge;
     final maxHeight = bottomEdge - topEdge;
-    if (maxWidth < 64 || maxHeight < 80) return;
     final textScale = media.textScaler.scale(16) / 16;
-    final width = math.min(maxWidth, 170.0 + math.max(0.0, textScale - 1) * 65);
-    final menuHeight = math.min(
-      maxHeight,
-      math.max(48.0, textScale * 38) * _items.length + _padding * 2,
-    );
-    _rowHeight = (menuHeight - _padding * 2) / _items.length;
+    final desiredWidth = 170.0 + math.max(0.0, textScale - 1) * 65;
+    _rowHeight = math.max(_minRowHeight, textScale * 38);
+    final menuHeight = _rowHeight * _items.length + _padding * 2;
     final upper = anchorRect.top - _gap - menuHeight;
     final lower = anchorRect.bottom + _gap;
-    final top = upper >= topEdge
-        ? upper
-        : lower + menuHeight <= bottomEdge
-        ? lower
-        : upper.clamp(topEdge, bottomEdge - menuHeight).toDouble();
+    final fitsAbove = upper >= topEdge && upper + menuHeight <= bottomEdge;
+    final fitsBelow = lower >= topEdge && lower + menuHeight <= bottomEdge;
+    if (maxWidth < desiredWidth ||
+        maxHeight < menuHeight ||
+        (!fitsAbove && !fitsBelow)) {
+      if (dragging) {
+        // Present only after the original pointer is lifted, so release can
+        // never choose an item in the compact, scrollable selector.
+        _openSelectorOnRelease = true;
+      } else {
+        unawaited(_openTapSelector());
+      }
+      return;
+    }
+
+    final width = desiredWidth;
+    final top = fitsAbove ? upper : lower;
     final left = (anchorRect.right - width)
         .clamp(leftEdge, rightEdge - width)
         .toDouble();
@@ -211,11 +229,118 @@ class _ComposerSendControlState extends State<ComposerSendControl>
     }
   }
 
+  Future<void> _openTapSelector() async {
+    if (!_offersModes || _tapSelectorOpen || !mounted) return;
+    _tapSelectorOpen = true;
+    final epoch = ++_selectorEpoch;
+    final restoreFocus = _buttonFocus.hasFocus;
+    // Reclaim the soft keyboard's area before the sheet starts sizing itself.
+    FocusManager.instance.primaryFocus?.unfocus();
+    try {
+      final mode = await prism.showFormSheet<ComposerSendMode>(
+        context: context,
+        builder: (sheet) {
+          _tapSelectorRoute = ModalRoute.of(sheet);
+          if (!mounted || epoch != _selectorEpoch || !_offersModes) {
+            _dismissTapSelector();
+            return const SizedBox.shrink();
+          }
+          final scheme = prism.Theme.of(sheet).colorScheme;
+          return SingleChildScrollView(
+            key: const ValueKey('compose-mode-selector'),
+            padding: const EdgeInsets.fromLTRB(12, 6, 12, 12),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (prism.ScaffoldSurface.of(sheet).hasDragHandle)
+                  const prism.SheetDragHandle(),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 6, 10, 8),
+                  child: Text(
+                    '发送方式',
+                    style: prism.AppTextStyle.headline.of(sheet),
+                  ),
+                ),
+                prism.LiquidGlass(
+                  style: prism.LiquidGlassStyle.menu(scheme),
+                  borderRadius: prism.AppRadius.lg,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (final (index, item) in _items.indexed)
+                        prism.PressSurface(
+                          key: ValueKey('compose-mode-row-$index'),
+                          shape: prism.AppShape.md,
+                          fill: prism.Colors.transparent,
+                          foreground: item.mode == null
+                              ? scheme.onSurfaceVariant
+                              : scheme.onSurface,
+                          minimum: const BoxConstraints(
+                            minHeight: _minRowHeight,
+                          ),
+                          tapTarget: const Size.square(_minRowHeight),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 10,
+                          ),
+                          onPressed: _offersModes
+                              ? () => Navigator.of(sheet).pop(item.mode)
+                              : null,
+                          child: Row(
+                            children: [
+                              GlyphIcon(item.glyph, size: 18),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  item.label,
+                                  style: prism.AppTextStyle.subheadline.of(
+                                    sheet,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          );
+        },
+      );
+      if (mounted && epoch == _selectorEpoch && _offersModes) {
+        if (mode != null) {
+          widget.onSend(mode);
+        } else if (restoreFocus && _buttonFocus.canRequestFocus) {
+          _buttonFocus.requestFocus();
+        }
+      }
+    } finally {
+      _tapSelectorOpen = false;
+      _tapSelectorRoute = null;
+    }
+  }
+
+  void _dismissTapSelector() {
+    _selectorEpoch++;
+    final route = _tapSelectorRoute;
+    if (route == null) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (identical(_tapSelectorRoute, route) && route.isCurrent) {
+        route.navigator?.pop();
+      }
+    });
+  }
+
   void _close({bool restoreFocus = true}) {
     final menu = _menu;
     final shouldRestore = _restoreFocus;
     _menu = null;
     _dragging = false;
+    _openSelectorOnRelease = false;
     _restoreFocus = false;
     _selected = null;
     _initialGlobalBounds = null;
@@ -331,6 +456,8 @@ class _ComposerSendControlState extends State<ComposerSendControl>
                         cursor: SystemMouseCursors.click,
                         onEnter: (_) => _highlight(index),
                         child: prism.PressSurface(
+                          key: ValueKey('compose-mode-row-$index'),
+                          tapTarget: const Size.square(_minRowHeight),
                           shape: prism.AppShape.md,
                           fill: _selected == index
                               ? scheme.primary.withValues(alpha: 0.15)
@@ -417,12 +544,17 @@ class _ComposerSendControlState extends State<ComposerSendControl>
                 : null,
             onLongPressEnd: _offersModes
                 ? (details) {
-                    if (_dragging) _choose(_itemAt(details.globalPosition));
+                    if (_dragging) {
+                      _choose(_itemAt(details.globalPosition));
+                    } else if (_openSelectorOnRelease) {
+                      _openSelectorOnRelease = false;
+                      unawaited(_openTapSelector());
+                    }
                   }
                 : null,
             onLongPressCancel: _offersModes
                 ? () {
-                    if (_dragging) _close();
+                    if (_dragging || _openSelectorOnRelease) _close();
                   }
                 : null,
             child: SizedBox(

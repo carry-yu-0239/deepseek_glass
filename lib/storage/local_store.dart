@@ -1,7 +1,10 @@
 import 'dart:convert';
+
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
+
 import '../models/chat_message.dart';
 import '../models/generation_settings.dart';
 import '../models/usage.dart';
@@ -12,8 +15,32 @@ class LocalStore {
   static const _historyName = 'glassseek_history_v1';
   static const _encryptedName = 'glassseek_sessions_v2';
   static const _encryptionKeyName = 'glassseek_history_aes_key_v2';
+  static const _manifestName = 'glassseek_sessions_v3_manifest';
+  static const _recordPrefix = 'glassseek_sessions_v3_record_';
+  static const _recordIds = Uuid();
+
   final _cipher = AesGcm.with256bits();
+  final _sha = Sha256();
   Future<void> _writeTail = Future.value();
+  SecretKey? _key;
+  _HistoryIndex? _index;
+  final _recordHashes = <String, Hash>{};
+  final _snapshottedIds = <String>{};
+  final _uncommittedRecords = <String, String>{};
+  DeepSeekUsage? _committedLedger;
+  final _drafts = <String, String>{};
+  final _scrollOffsets = <String, double>{};
+  Map<String, String>? _nextDrafts, _uncommittedDrafts;
+  Map<String, double>? _nextOffsets, _uncommittedOffsets;
+  int _saveRevision = 0;
+
+  /// Optional dirty and view state for the next save. Values are captured
+  /// synchronously by saveSessions so pending saves do not share mutable state.
+  Set<String>? dirtySessionIds;
+  Map<String, String> get draftTexts => Map.of(_drafts);
+  set draftTexts(Map<String, String> value) => _nextDrafts = Map.of(value);
+  Map<String, double> get readingOffsets => Map.of(_scrollOffsets);
+  set readingOffsets(Map<String, double> value) => _nextOffsets = Map.of(value);
   DeepSeekUsage usageLedger = DeepSeekUsage();
 
   static const _settingsName = 'glassseek_generation_settings_v1';
@@ -44,70 +71,373 @@ class LocalStore {
   Future<void> clearApiKey() => _secure.delete(key: _keyName);
 
   Future<SecretKey> _historyKey({required bool create}) async {
+    if (_key case final cached?) return cached;
     final existing = await _secure.read(key: _encryptionKeyName);
-    if (existing != null) return SecretKey(base64Decode(existing));
+    if (existing != null) return _key = SecretKey(base64Decode(existing));
     if (!create) throw StateError('本地会话加密密钥丢失。');
     final key = await _cipher.newSecretKey();
     await _secure.write(
       key: _encryptionKeyName,
       value: base64Encode(await key.extractBytes()),
     );
-    return key;
+    return _key = key;
   }
 
-  Future<({List<ChatSession> sessions, String? activeId})>
-  readSessions() async {
-    final prefs = await SharedPreferences.getInstance();
-    final encrypted = prefs.getString(_encryptedName);
-    if (encrypted != null) {
-      final key = await _historyKey(create: false);
-      final box = SecretBox.fromConcatenation(
-        base64Decode(encrypted),
-        nonceLength: 12,
-        macLength: 16,
-      );
-      final json =
-          jsonDecode(utf8.decode(await _cipher.decrypt(box, secretKey: key)))
-              as Map;
-      final ledger = json['usage'];
-      if (ledger is Map) usageLedger = DeepSeekUsage.fromJson(ledger);
-      final sessions = (json['sessions'] as List)
-          .map((e) => ChatSession.fromJson(Map<String, dynamic>.from(e as Map)))
-          .toList();
-      return (sessions: sessions, activeId: json['activeId'] as String?);
-    }
-    final legacy = prefs.getString(_historyName);
-    if (legacy == null) return (sessions: <ChatSession>[], activeId: null);
-    final messages = (jsonDecode(legacy) as List)
-        .map((e) => ChatMessage.fromJson(Map<String, dynamic>.from(e as Map)))
-        .toList();
-    final session = ChatSession(messages: messages);
-    await saveSessions([session], session.id);
-    // Delete the plaintext only after the encrypted migration has succeeded.
-    await prefs.remove(_historyName);
-    return (sessions: [session], activeId: session.id);
+  Future<T> _enqueue<T>(Future<T> Function() operation) {
+    final next = _writeTail.then((_) => operation());
+    _writeTail = next.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return next;
   }
 
-  Future<void> saveSessions(List<ChatSession> sessions, String activeId) {
-    final snapshot = jsonEncode({
-      'activeId': activeId,
-      'sessions': sessions.map((s) => s.toJson()).toList(),
-      if (usageLedger.requests > 0) 'usage': usageLedger.toJson(),
-    });
-    final write = _writeTail.then((_) async {
-      final prefs = await SharedPreferences.getInstance();
-      final key = await _historyKey(create: !prefs.containsKey(_encryptedName));
-      final box = await _cipher.encrypt(utf8.encode(snapshot), secretKey: key);
-      final ok = await prefs.setString(
-        _encryptedName,
-        base64Encode(box.concatenation()),
-      );
-      if (!ok) throw StateError('无法保存本地会话。');
-    });
-    _writeTail = write.then<void>(
-      (_) {},
-      onError: (Object error, StackTrace stack) {},
+  Future<String> _decrypt(
+    SharedPreferences prefs,
+    String name, {
+    bool legacy = false,
+  }) async {
+    final encoded = prefs.getString(name);
+    if (encoded == null) throw StateError('本地会话记录缺失。');
+    final box = SecretBox.fromConcatenation(
+      base64Decode(encoded),
+      nonceLength: 12,
+      macLength: 16,
     );
-    return write;
+    return utf8.decode(
+      await _cipher.decrypt(
+        box,
+        secretKey: await _historyKey(create: false),
+        aad: legacy ? const [] : utf8.encode(name),
+      ),
+    );
   }
+
+  Future<void> _setEncrypted(
+    SharedPreferences prefs,
+    String name,
+    List<int> bytes,
+  ) async {
+    final encrypted = await _cipher.encrypt(
+      bytes,
+      secretKey: await _historyKey(create: true),
+      aad: utf8.encode(name),
+    );
+    if (!await prefs.setString(name, base64Encode(encrypted.concatenation()))) {
+      throw StateError('无法保存本地会话。');
+    }
+  }
+
+  Future<void> _initialize(SharedPreferences prefs) async {
+    if (_index != null) return;
+    if (prefs.containsKey(_manifestName)) {
+      final raw = jsonDecode(await _decrypt(prefs, _manifestName)) as Map;
+      final index = _HistoryIndex.fromJson(raw);
+      final drafts = <String, String>{};
+      final offsets = <String, double>{};
+      for (final entry in index.views.entries) {
+        final view = jsonDecode(await _decrypt(prefs, entry.value)) as Map;
+        if (view['draft'] case final String draft) drafts[entry.key] = draft;
+        if (view['scroll'] case final num offset) {
+          offsets[entry.key] = offset.toDouble();
+        }
+      }
+      final usage = index.usage;
+      if (usage != null) {
+        usageLedger = DeepSeekUsage.fromJson(
+          jsonDecode(await _decrypt(prefs, usage)) as Map,
+        );
+      }
+      _committedLedger = usageLedger;
+      _drafts.addAll(drafts);
+      _scrollOffsets.addAll(offsets);
+      _index = index;
+      return;
+    }
+
+    final List<ChatSession> sessions;
+    final String? activeId;
+    if (prefs.containsKey(_encryptedName)) {
+      final whole =
+          jsonDecode(await _decrypt(prefs, _encryptedName, legacy: true))
+              as Map;
+      final ledger = whole['usage'];
+      if (ledger is Map) usageLedger = DeepSeekUsage.fromJson(ledger);
+      sessions = (whole['sessions'] as List)
+          .map(
+            (json) =>
+                ChatSession.fromJson(Map<String, dynamic>.from(json as Map)),
+          )
+          .toList();
+      activeId = whole['activeId'] as String?;
+    } else if (prefs.getString(_historyName) case final legacy?) {
+      final messages = (jsonDecode(legacy) as List)
+          .map(
+            (json) =>
+                ChatMessage.fromJson(Map<String, dynamic>.from(json as Map)),
+          )
+          .toList();
+      final session = ChatSession(messages: messages);
+      sessions = [session];
+      activeId = session.id;
+    } else {
+      _index = const _HistoryIndex();
+      _committedLedger = usageLedger;
+      return;
+    }
+
+    // Keep all old data unless and until the encrypted v3 commit succeeds.
+    await _commit(
+      prefs,
+      ids: sessions.map((session) => session.id),
+      activeId: activeId,
+      snapshots: {
+        for (final session in sessions)
+          session.id: jsonEncode(session.toJson()),
+      },
+      ledger: usageLedger,
+      force: true,
+    );
+  }
+
+  Future<({List<ChatSession> sessions, String? activeId})> readSessions() {
+    final revision = _saveRevision;
+    return _enqueue(() async {
+      final prefs = await SharedPreferences.getInstance();
+      await _initialize(prefs);
+      final index = _index!;
+      final sessions = <ChatSession>[];
+      for (final entry in index.records.entries) {
+        final raw = await _decrypt(prefs, entry.value);
+        final session = ChatSession.fromJson(
+          jsonDecode(raw) as Map<String, dynamic>,
+        );
+        if (session.id != entry.key) throw StateError('本地会话索引不匹配。');
+        _recordHashes[entry.key] = await _sha.hash(utf8.encode(raw));
+        sessions.add(session);
+      }
+      if (revision == _saveRevision) {
+        _snapshottedIds
+          ..clear()
+          ..addAll(index.records.keys);
+      }
+      if (prefs.containsKey(_manifestName)) await _removeObsolete(prefs, index);
+      return (sessions: sessions, activeId: index.activeId);
+    });
+  }
+
+  /// [dirtySessionIds] is an optional caller guarantee that only these
+  /// conversations changed. New conversations are automatically captured.
+  /// Null keeps the original whole-list API semantics. Supplied view maps
+  /// replace previous values; absent maps retain them.
+  Future<void> saveSessions(List<ChatSession> sessions, String activeId) {
+    final dirtyIds = dirtySessionIds;
+    final draftSnapshot = _nextDrafts;
+    final scrollSnapshot = _nextOffsets;
+    dirtySessionIds = null;
+    _nextDrafts = null;
+    _nextOffsets = null;
+    final ids = [for (final session in sessions) session.id];
+    final idSet = ids.toSet();
+    if (idSet.length != ids.length) {
+      throw ArgumentError('Duplicate session IDs');
+    }
+    // Snapshot mutable models synchronously, but only stringify dirty/new IDs.
+    // Values captured by a queued operation are unaffected by later edits.
+    final snapshots = {
+      for (final session in sessions)
+        if (dirtyIds == null ||
+            dirtyIds.contains(session.id) ||
+            !_snapshottedIds.contains(session.id))
+          session.id: jsonEncode(session.toJson()),
+    };
+    _snapshottedIds
+      ..clear()
+      ..addAll(ids);
+    _saveRevision++;
+    final ledger = usageLedger;
+    return _enqueue(() async {
+      final prefs = await SharedPreferences.getInstance();
+      // Preserve snapshots from a failed write for later queued metadata-only
+      // saves, while the latest snapshot wins for each ID. Deletion wins too.
+      _uncommittedRecords.addAll(snapshots);
+      _uncommittedRecords.removeWhere((id, _) => !idSet.contains(id));
+      if (draftSnapshot != null) _uncommittedDrafts = draftSnapshot;
+      if (scrollSnapshot != null) _uncommittedOffsets = scrollSnapshot;
+      await _initialize(prefs);
+      await _commit(
+        prefs,
+        ids: ids,
+        activeId: activeId,
+        snapshots: _uncommittedRecords,
+        drafts: _uncommittedDrafts,
+        scrollOffsets: _uncommittedOffsets,
+        ledger: ledger,
+      );
+      _uncommittedRecords.clear();
+      _uncommittedDrafts = null;
+      _uncommittedOffsets = null;
+    });
+  }
+
+  Future<void> _commit(
+    SharedPreferences prefs, {
+    required Iterable<String> ids,
+    required String? activeId,
+    required Map<String, String> snapshots,
+    required DeepSeekUsage ledger,
+    Map<String, String>? drafts,
+    Map<String, double>? scrollOffsets,
+    bool force = false,
+  }) async {
+    final old = _index ?? const _HistoryIndex();
+    final nextRecords = <String, String>{};
+    final nextViews = <String, String>{};
+    final nextHashes = <String, Hash>{};
+    final nextDrafts = <String, String>{};
+    final nextOffsets = <String, double>{};
+    var usage = old.usage;
+    Future<String> writeRecord(List<int> bytes) async {
+      final name = '$_recordPrefix${_recordIds.v4()}';
+      await _setEncrypted(prefs, name, bytes);
+      return name;
+    }
+
+    try {
+      for (final id in ids) {
+        final snapshot = snapshots[id];
+        final existing = old.records[id];
+        final oldHash = _recordHashes[id];
+        if (snapshot != null) {
+          final bytes = utf8.encode(snapshot);
+          final hash = await _sha.hash(bytes);
+          nextHashes[id] = hash;
+          nextRecords[id] = existing != null && hash == oldHash
+              ? existing
+              : await writeRecord(bytes);
+        } else if (existing != null) {
+          nextRecords[id] = existing;
+          if (oldHash != null) nextHashes[id] = oldHash;
+        } else {
+          throw StateError('缺少需保存的会话快照。');
+        }
+
+        final draft = (drafts ?? _drafts)[id];
+        final offset = (scrollOffsets ?? _scrollOffsets)[id];
+        final hasDraft = draft != null && draft.isNotEmpty;
+        final hasOffset = offset != null && offset.isFinite && offset >= 0;
+        if (!hasDraft && !hasOffset) continue;
+        if (hasDraft) nextDrafts[id] = draft;
+        if (hasOffset) nextOffsets[id] = offset;
+        final existingView = old.views[id];
+        nextViews[id] =
+            existingView != null &&
+                nextDrafts[id] == _drafts[id] &&
+                nextOffsets[id] == _scrollOffsets[id]
+            ? existingView
+            : await writeRecord(
+                utf8.encode(
+                  jsonEncode({
+                    if (hasDraft) 'draft': draft,
+                    if (hasOffset) 'scroll': offset,
+                  }),
+                ),
+              );
+      }
+      if (force ||
+          !identical(ledger, _committedLedger) ||
+          usage == null && ledger.requests > 0) {
+        usage = ledger.requests == 0
+            ? null
+            : await writeRecord(utf8.encode(jsonEncode(ledger.toJson())));
+      }
+      final next = _HistoryIndex(
+        records: nextRecords,
+        views: nextViews,
+        activeId: activeId,
+        usage: usage,
+      );
+      final nextJson = jsonEncode(next.toJson());
+      if (force || nextJson != jsonEncode(old.toJson())) {
+        // Records are immutable and written first. Readers can see either
+        // complete index, not a partially rewritten conversation. This does
+        // not change the OS durability guarantees of SharedPreferences.
+        await _setEncrypted(prefs, _manifestName, utf8.encode(nextJson));
+      }
+      _index = next;
+      _committedLedger = ledger;
+      _recordHashes
+        ..clear()
+        ..addAll(nextHashes);
+      _drafts
+        ..clear()
+        ..addAll(nextDrafts);
+      _scrollOffsets
+        ..clear()
+        ..addAll(nextOffsets);
+    } on Object {
+      // SharedPreferences mutates its Dart-side cache before platform success.
+      // Don't let an unsuccessful marker write masquerade as a committed one.
+      try {
+        await prefs.reload();
+      } on Object {
+        // Preserve the original write error.
+      }
+      rethrow;
+    }
+
+    if (prefs.containsKey(_manifestName)) {
+      await _removeObsolete(prefs, _index!);
+    }
+  }
+
+  Future<void> _removeObsolete(
+    SharedPreferences prefs,
+    _HistoryIndex index,
+  ) async {
+    final live = {...index.records.values, ...index.views.values, index.usage};
+    for (final key in prefs.getKeys()) {
+      if (key != _historyName &&
+          key != _encryptedName &&
+          (!key.startsWith(_recordPrefix) || live.contains(key))) {
+        continue;
+      }
+      try {
+        if (!await prefs.remove(key)) await prefs.reload();
+      } on Object {
+        // Stale v3 slots remain encrypted. Retrying cleanup must not invalidate
+        // a successfully published marker (or delete a legitimate live slot).
+        try {
+          await prefs.reload();
+        } on Object {
+          // Retried on the next successful history read/save.
+        }
+      }
+    }
+  }
+}
+
+class _HistoryIndex {
+  const _HistoryIndex({
+    this.records = const {},
+    this.views = const {},
+    this.activeId,
+    this.usage,
+  });
+
+  final Map<String, String> records;
+  final Map<String, String> views;
+  final String? activeId;
+  final String? usage;
+
+  Map<String, Object?> toJson() => {
+    'activeId': activeId,
+    'records': records,
+    'views': views,
+    'usage': usage,
+  };
+
+  factory _HistoryIndex.fromJson(Map raw) => _HistoryIndex(
+    activeId: raw['activeId'] as String?,
+    records: Map<String, String>.from(raw['records'] as Map),
+    views: Map<String, String>.from(raw['views'] as Map),
+    usage: raw['usage'] as String?,
+  );
 }

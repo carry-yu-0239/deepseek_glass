@@ -83,10 +83,12 @@ class AttachmentStrip extends StatelessWidget {
     required this.items,
     this.onRemove,
     this.progress,
+    this.processing = false,
   });
   final List<({String name, PlatformFile? draft, String? saved})> items;
   final ValueChanged<int>? onRemove;
   final double? progress;
+  final bool processing;
 
   @override
   Widget build(BuildContext context) {
@@ -122,13 +124,13 @@ class AttachmentStrip extends StatelessWidget {
             child: Row(
               children: [
                 Text(
-                  '上传 ${(value * 100).round()}%',
+                  processing ? '正在准备预览' : '上传 ${(value * 100).round()}%',
                   style: prism.AppTextStyle.caption1.of(context),
                 ),
                 const SizedBox(width: 7),
                 Expanded(
                   child: Semantics(
-                    value: '${(value * 100).round()}%',
+                    value: processing ? null : '${(value * 100).round()}%',
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(8),
                       child: ColoredBox(
@@ -204,7 +206,12 @@ class _AttachmentTileState extends State<_AttachmentTile> {
                       ClipRRect(
                         borderRadius: BorderRadius.circular(6),
                         child: Image(
-                          image: ResizeImage(image, width: 100),
+                          image: ResizeImage(
+                            image,
+                            width: 100,
+                            height: 100,
+                            policy: ResizeImagePolicy.fit,
+                          ),
                           width: 35,
                           height: 35,
                           fit: BoxFit.cover,
@@ -247,6 +254,15 @@ class _FullImage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = prism.Theme.of(context).colorScheme;
+    // Keep roughly 2x screen detail for zoom, without decoding a full original.
+    final screen = MediaQuery.sizeOf(context);
+    final scale = MediaQuery.devicePixelRatioOf(context) * 2;
+    final preview = ResizeImage(
+      image,
+      width: (screen.width * scale).round().clamp(1, 2400),
+      height: (screen.height * scale).round().clamp(1, 2400),
+      policy: ResizeImagePolicy.fit,
+    );
     return SafeArea(
       child: Padding(
         padding: const EdgeInsets.all(8),
@@ -280,7 +296,7 @@ class _FullImage extends StatelessWidget {
                   maxScale: 6,
                   child: Center(
                     child: Image(
-                      image: image,
+                      image: preview,
                       fit: BoxFit.contain,
                       errorBuilder: (_, _, _) => const Text('无法打开图片'),
                     ),
