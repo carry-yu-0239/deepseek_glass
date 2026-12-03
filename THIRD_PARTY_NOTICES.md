@@ -12,3 +12,9 @@
 - Source: https://github.com/deepseek-ai/chat-demo
 - License: MIT
 - This project references its documented API protocol and feature design. It does not bundle the web application's source files.
+
+## DeepSeek Chat Demo
+
+GlassSeek's Messages API history, file handling and continuation behavior are
+adapted from [DeepSeek Chat Demo](https://github.com/deepseek-ai/chat-demo)
+(MIT). The original notice is included in `licenses/deepseek-chat-demo.txt`.

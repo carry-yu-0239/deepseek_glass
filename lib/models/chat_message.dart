@@ -1,4 +1,5 @@
 import 'package:uuid/uuid.dart';
+import 'generation_settings.dart';
 
 enum MessageStatus { pending, streaming, completed, interrupted, failed }
 
@@ -9,21 +10,51 @@ class ChatMessage {
     DateTime? createdAt,
     this.status = MessageStatus.completed,
     List<Map<String, dynamic>>? blocks,
-  }) : createdAt = createdAt ?? DateTime.now(), blocks = blocks ?? [];
+    this.stopReason,
+    this.generation,
+    List<String>? attachments,
+  }) : createdAt = createdAt ?? DateTime.now(),
+       blocks = blocks ?? [],
+       attachments = attachments ?? [];
   final String role;
   String content;
   final DateTime createdAt;
   MessageStatus status;
   List<Map<String, dynamic>> blocks;
+  String? stopReason;
+  final GenerationSettings? generation;
+  final List<String> attachments;
+  bool get canContinue =>
+      status == MessageStatus.interrupted &&
+      (stopReason == 'max_tokens' || stopReason == 'stopped') &&
+      content.trim().isNotEmpty &&
+      !blocks.any(
+        (b) =>
+            const {
+              'tool_use',
+              'server_tool_use',
+              'web_search_tool_result',
+              'web_fetch_tool_result',
+            }.contains(b['type']) ||
+            b['is_template'] == true ||
+            b['isTemplate'] == true,
+      );
   bool get isUser => role == 'user';
 
   Map<String, dynamic> toApiJson() => {
-    'role': role, 'content': blocks.isEmpty ? content : blocks,
+    'role': role,
+    'content': blocks.isEmpty ? content : blocks,
   };
 
   Map<String, dynamic> toJson() => {
-    'role': role, 'content': content, 'createdAt': createdAt.toIso8601String(),
-    'status': status.name, 'blocks': blocks,
+    'role': role,
+    'content': content,
+    'createdAt': createdAt.toIso8601String(),
+    'status': status.name,
+    'blocks': blocks,
+    'stopReason': stopReason,
+    if (generation != null) 'generation': generation!.toJson(),
+    if (attachments.isNotEmpty) 'attachments': attachments,
   };
   factory ChatMessage.fromJson(Map<String, dynamic> json) {
     final role = json['role'] as String;
@@ -31,38 +62,59 @@ class ChatMessage {
     var status = MessageStatus.values.firstWhere(
       (s) => s.name == json['status'],
       orElse: () => role == 'assistant' && content.isEmpty
-          ? MessageStatus.interrupted : MessageStatus.completed,
+          ? MessageStatus.interrupted
+          : MessageStatus.completed,
     );
     if (status == MessageStatus.pending || status == MessageStatus.streaming) {
       status = MessageStatus.interrupted;
     }
     return ChatMessage(
-      role: role, content: content, status: status,
+      role: role,
+      content: content,
+      status: status,
+      stopReason: json['stopReason'] as String?,
+      generation: json['generation'] is Map<String, dynamic>
+          ? GenerationSettings.fromJson(
+              json['generation'] as Map<String, dynamic>,
+            )
+          : null,
+      attachments: (json['attachments'] as List? ?? const [])
+          .whereType<String>()
+          .toList(),
       createdAt: DateTime.tryParse(json['createdAt'] as String? ?? ''),
       blocks: (json['blocks'] as List? ?? [])
-          .map((e) => Map<String, dynamic>.from(e as Map)).toList(),
+          .map((e) => Map<String, dynamic>.from(e as Map))
+          .toList(),
     );
   }
 }
 
 class ChatSession {
-  ChatSession({String? id, List<ChatMessage>? messages})
-      : id = id ?? const Uuid().v4(), messages = messages ?? [];
+  ChatSession({String? id, List<ChatMessage>? messages, this.name})
+    : id = id ?? const Uuid().v4(),
+      messages = messages ?? [];
   final String id;
   final List<ChatMessage> messages;
+  String? name;
   String get title {
+    if (name case final title? when title.trim().isNotEmpty) return title;
     for (final m in messages) {
       if (m.isUser && m.content.trim().isNotEmpty) return m.content.trim();
+      if (m.isUser && m.attachments.isNotEmpty) return m.attachments.first;
     }
     return '新对话';
   }
+
   Map<String, dynamic> toJson() => {
-    'id': id, 'messages': messages.map((m) => m.toJson()).toList(),
+    'id': id,
+    if (name != null) 'name': name,
+    'messages': messages.map((m) => m.toJson()).toList(),
   };
   factory ChatSession.fromJson(Map<String, dynamic> json) => ChatSession(
     id: json['id'] as String,
-    messages: (json['messages'] as List).map(
-      (e) => ChatMessage.fromJson(Map<String, dynamic>.from(e as Map)),
-    ).toList(),
+    name: json['name'] as String?,
+    messages: (json['messages'] as List)
+        .map((e) => ChatMessage.fromJson(Map<String, dynamic>.from(e as Map)))
+        .toList(),
   );
 }
