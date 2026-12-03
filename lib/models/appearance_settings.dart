@@ -1,11 +1,12 @@
 import 'dart:convert';
 
-import 'package:flutter/foundation.dart';
+import 'package:flutter/foundation.dart' show immutable;
+import 'package:flutter/painting.dart' show TextStyle;
 import 'package:shared_preferences/shared_preferences.dart';
 
 enum AppearanceTheme { system, light, dark }
 
-enum AppearanceAccent { ocean, jade, violet, amber, rose }
+enum AppearanceAccent { gray, ocean, jade, violet, amber, rose }
 
 enum AppearanceGlass { ultra, standard, off }
 
@@ -21,16 +22,30 @@ enum AppearanceFont {
   final double multiplier;
 }
 
+enum AppearanceReadingFont {
+  system(null, '系统'),
+  sansSerif('sans-serif', '无衬线'),
+  serif('serif', '衬线'),
+  monospace('monospace', '等宽');
+
+  const AppearanceReadingFont(this.family, this.label);
+  final String? family;
+  final String label;
+}
+
 enum AppearanceHaptics { off, soft, standard, strong }
 
 @immutable
 class AppearanceSettings {
   const AppearanceSettings({
     this.theme = AppearanceTheme.system,
-    this.accent = AppearanceAccent.ocean,
+    this.accent = AppearanceAccent.gray,
     this.glass = AppearanceGlass.ultra,
     this.background = AppearanceBackground.ambient,
     this.font = AppearanceFont.system,
+    this.readingFont = AppearanceReadingFont.system,
+    this.lineHeight = 1.5,
+    this.letterSpacing = 0,
     this.haptics = AppearanceHaptics.standard,
   });
 
@@ -39,6 +54,21 @@ class AppearanceSettings {
   final AppearanceGlass glass;
   final AppearanceBackground background;
   final AppearanceFont font;
+  final AppearanceReadingFont readingFont;
+  final double lineHeight;
+  final double letterSpacing;
+  String? get readingFontFamily => readingFont.family;
+
+  static const minLineHeight = 1.2;
+  static const maxLineHeight = 2.2;
+  static const minLetterSpacing = -.5;
+  static const maxLetterSpacing = 2.0;
+
+  TextStyle applyReadingTypography(TextStyle base) => base.copyWith(
+    height: lineHeight,
+    letterSpacing: letterSpacing,
+    fontFamily: readingFontFamily,
+  );
   final AppearanceHaptics haptics;
 
   AppearanceSettings copyWith({
@@ -47,6 +77,9 @@ class AppearanceSettings {
     AppearanceGlass? glass,
     AppearanceBackground? background,
     AppearanceFont? font,
+    AppearanceReadingFont? readingFont,
+    double? lineHeight,
+    double? letterSpacing,
     AppearanceHaptics? haptics,
   }) => AppearanceSettings(
     theme: theme ?? this.theme,
@@ -54,6 +87,19 @@ class AppearanceSettings {
     glass: glass ?? this.glass,
     background: background ?? this.background,
     font: font ?? this.font,
+    readingFont: readingFont ?? this.readingFont,
+    lineHeight: _normalized(
+      lineHeight,
+      this.lineHeight,
+      minLineHeight,
+      maxLineHeight,
+    ),
+    letterSpacing: _normalized(
+      letterSpacing,
+      this.letterSpacing,
+      minLetterSpacing,
+      maxLetterSpacing,
+    ),
     haptics: haptics ?? this.haptics,
   );
 
@@ -63,6 +109,9 @@ class AppearanceSettings {
     'glass': glass.name,
     'background': background.name,
     'font': font.name,
+    'readingFont': readingFont.name,
+    'lineHeight': lineHeight,
+    'letterSpacing': letterSpacing,
     'haptics': haptics.name,
   };
 
@@ -86,8 +135,35 @@ class AppearanceSettings {
         fallback.background,
       ),
       font: choice('font', AppearanceFont.values, fallback.font),
+      readingFont: choice(
+        'readingFont',
+        AppearanceReadingFont.values,
+        fallback.readingFont,
+      ),
+      lineHeight: _normalized(
+        json['lineHeight'],
+        fallback.lineHeight,
+        minLineHeight,
+        maxLineHeight,
+      ),
+      letterSpacing: _normalized(
+        json['letterSpacing'],
+        fallback.letterSpacing,
+        minLetterSpacing,
+        maxLetterSpacing,
+      ),
       haptics: choice('haptics', AppearanceHaptics.values, fallback.haptics),
     );
+  }
+
+  static double _normalized(
+    Object? value,
+    double fallback,
+    double min,
+    double max,
+  ) {
+    if (value is! num || !value.isFinite) return fallback;
+    return value.clamp(min, max).toDouble();
   }
 
   bool sameAs(AppearanceSettings other) =>
@@ -96,6 +172,9 @@ class AppearanceSettings {
       glass == other.glass &&
       background == other.background &&
       font == other.font &&
+      readingFont == other.readingFont &&
+      lineHeight == other.lineHeight &&
+      letterSpacing == other.letterSpacing &&
       haptics == other.haptics;
 }
 

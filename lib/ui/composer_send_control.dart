@@ -1,0 +1,470 @@
+import 'dart:math' as math;
+
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:prism_ui/icons/icons.dart';
+import 'package:prism_ui/prism_ui.dart' as prism;
+
+import 'prism_motion.dart';
+
+enum ComposerSendMode { standard, reasoningOnly, webOnly, economy }
+
+/// The only primary action on the composer. A normal tap sends the default
+/// mode, whereas a held drag works like a marking menu and commits on release.
+class ComposerSendControl extends StatefulWidget {
+  const ComposerSendControl({
+    super.key,
+    required this.hasContent,
+    required this.enabled,
+    required this.onSend,
+    required this.onVoice,
+    this.recording = false,
+    this.onStop,
+    this.stopLabel = '停止生成',
+  });
+
+  final bool hasContent;
+  final bool enabled;
+  final bool recording;
+  final ValueChanged<ComposerSendMode> onSend;
+  final VoidCallback onVoice;
+  final VoidCallback? onStop;
+  final String stopLabel;
+
+  @override
+  State<ComposerSendControl> createState() => _ComposerSendControlState();
+}
+
+class _ComposerSendControlState extends State<ComposerSendControl>
+    with WidgetsBindingObserver {
+  static const _padding = 5.0;
+  static const _gap = 8.0;
+  static const _items = <({String label, ComposerSendMode? mode, Glyph glyph})>[
+    (
+      label: '仅推理',
+      mode: ComposerSendMode.reasoningOnly,
+      glyph: ChatGlyphs.thinking,
+    ),
+    (label: '仅联网', mode: ComposerSendMode.webOnly, glyph: ChatGlyphs.globe),
+    (label: '节省', mode: ComposerSendMode.economy, glyph: _economyGlyph),
+    (label: '取消发送', mode: null, glyph: _cancelGlyph),
+  ];
+
+  static const _micGlyph = Glyph([
+    GlyphPath(
+      'M9 6 A3 3 0 0 1 15 6 V11 A3 3 0 0 1 9 11 Z M6 10 V11 A6 6 0 0 0 18 11 V10 M12 17 V21 M9 21 H15',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const _economyGlyph = Glyph([
+    GlyphPath('M13 2 L5 13 H11 L10 22 L19 10 H13 Z', role: GlyphRole.line),
+  ]);
+  static const _cancelGlyph = Glyph([
+    GlyphPath('M6 6 L18 18 M18 6 L6 18', role: GlyphRole.line),
+  ]);
+
+  final _anchor = GlobalKey();
+  final _menuBox = GlobalKey();
+  final _buttonFocus = FocusNode(debugLabel: 'GlassSeek composer action');
+  final _menuFocus = FocusNode(debugLabel: 'GlassSeek send options');
+
+  OverlayEntry? _menu;
+  bool _dragging = false;
+  bool _restoreFocus = false;
+  bool _focused = false;
+  int? _selected;
+  Rect? _initialGlobalBounds;
+  double _rowHeight = 48;
+
+  bool get _offersModes =>
+      widget.enabled &&
+      widget.hasContent &&
+      !widget.recording &&
+      widget.onStop == null;
+
+  bool get _isStop => widget.onStop != null || widget.recording;
+  String get _label => widget.onStop != null
+      ? widget.stopLabel
+      : widget.recording
+      ? '结束录音'
+      : widget.hasContent
+      ? '发送消息'
+      : '语音输入';
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  @override
+  void didUpdateWidget(covariant ComposerSendControl oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_offersModes) _close(restoreFocus: false);
+  }
+
+  @override
+  void didChangeMetrics() => _close(restoreFocus: false);
+
+  @override
+  void deactivate() {
+    _close(restoreFocus: false);
+    super.deactivate();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _close(restoreFocus: false);
+    _buttonFocus.dispose();
+    _menuFocus.dispose();
+    super.dispose();
+  }
+
+  void _tap() {
+    if (!widget.enabled || _dragging) return;
+    if (_menu != null) {
+      _close();
+      return;
+    }
+    if (widget.onStop case final stop?) {
+      stop();
+    } else if (widget.recording || !widget.hasContent) {
+      widget.onVoice();
+    } else {
+      widget.onSend(ComposerSendMode.standard);
+    }
+  }
+
+  void _open({required bool dragging}) {
+    if (!_offersModes || _menu != null) return;
+    final overlay = Overlay.maybeOf(context);
+    final anchor = _anchor.currentContext?.findRenderObject();
+    final overlayBox = overlay?.context.findRenderObject();
+    if (overlay == null ||
+        anchor is! RenderBox ||
+        overlayBox is! RenderBox ||
+        !anchor.hasSize ||
+        !overlayBox.hasSize) {
+      return;
+    }
+    final media = MediaQuery.of(context);
+    final anchorOrigin = anchor.localToGlobal(
+      Offset.zero,
+      ancestor: overlayBox,
+    );
+    final anchorRect = anchorOrigin & anchor.size;
+    final leftEdge = media.padding.left + _gap;
+    final rightEdge = overlayBox.size.width - media.padding.right - _gap;
+    final topEdge = media.padding.top + _gap;
+    final bottomEdge =
+        overlayBox.size.height -
+        math.max(media.padding.bottom, media.viewInsets.bottom) -
+        _gap;
+    final maxWidth = rightEdge - leftEdge;
+    final maxHeight = bottomEdge - topEdge;
+    if (maxWidth < 64 || maxHeight < 80) return;
+    final textScale = media.textScaler.scale(16) / 16;
+    final width = math.min(maxWidth, 170.0 + math.max(0.0, textScale - 1) * 65);
+    final menuHeight = math.min(
+      maxHeight,
+      math.max(48.0, textScale * 38) * _items.length + _padding * 2,
+    );
+    _rowHeight = (menuHeight - _padding * 2) / _items.length;
+    final upper = anchorRect.top - _gap - menuHeight;
+    final lower = anchorRect.bottom + _gap;
+    final top = upper >= topEdge
+        ? upper
+        : lower + menuHeight <= bottomEdge
+        ? lower
+        : upper.clamp(topEdge, bottomEdge - menuHeight).toDouble();
+    final left = (anchorRect.right - width)
+        .clamp(leftEdge, rightEdge - width)
+        .toDouble();
+    final panel = Rect.fromLTWH(left, top, width, menuHeight);
+    _initialGlobalBounds = overlayBox.localToGlobal(panel.topLeft) & panel.size;
+    _dragging = dragging;
+    _restoreFocus = !dragging && _buttonFocus.hasFocus;
+    _selected = dragging ? null : 0;
+
+    final entry = OverlayEntry(
+      builder: (context) => Stack(
+        fit: StackFit.expand,
+        children: [
+          Positioned.fill(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              excludeFromSemantics: true,
+              onTap: _close,
+            ),
+          ),
+          Positioned.fromRect(rect: panel, child: _buildMenu(context)),
+        ],
+      ),
+    );
+    _menu = entry;
+    overlay.insert(entry);
+    if (!dragging) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && identical(_menu, entry)) _menuFocus.requestFocus();
+      });
+    }
+  }
+
+  void _close({bool restoreFocus = true}) {
+    final menu = _menu;
+    final shouldRestore = _restoreFocus;
+    _menu = null;
+    _dragging = false;
+    _restoreFocus = false;
+    _selected = null;
+    _initialGlobalBounds = null;
+    if (menu == null) return;
+    menu.remove();
+    menu.dispose();
+    if (restoreFocus &&
+        shouldRestore &&
+        mounted &&
+        _buttonFocus.canRequestFocus) {
+      _buttonFocus.requestFocus();
+    }
+  }
+
+  int? _itemAt(Offset global) {
+    final menuRender = _menuBox.currentContext?.findRenderObject();
+    late final Offset local;
+    late final Size size;
+    if (menuRender is RenderBox && menuRender.attached && menuRender.hasSize) {
+      local = menuRender.globalToLocal(global);
+      size = menuRender.size;
+    } else if (_initialGlobalBounds case final bounds?) {
+      local = global - bounds.topLeft;
+      size = bounds.size;
+    } else {
+      return null;
+    }
+    if (!(Offset.zero & size).deflate(_padding).contains(local)) return null;
+    final index = ((local.dy - _padding) / _rowHeight).floor();
+    return index >= 0 && index < _items.length ? index : null;
+  }
+
+  void _highlight(int? index) {
+    if (_selected == index) return;
+    _selected = index;
+    _menu?.markNeedsBuild();
+  }
+
+  void _choose(int? index) {
+    final mode = index == null ? null : _items[index].mode;
+    final allowed = _offersModes;
+    _close();
+    if (allowed && mode != null) widget.onSend(mode);
+  }
+
+  KeyEventResult _controlKey(FocusNode node, KeyEvent event) {
+    if (!widget.enabled || event is! KeyDownEvent)
+      return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.arrowUp ||
+        key == LogicalKeyboardKey.contextMenu ||
+        (key == LogicalKeyboardKey.enter &&
+            HardwareKeyboard.instance.isShiftPressed)) {
+      if (!_offersModes) return KeyEventResult.ignored;
+      _open(dragging: false);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.space) {
+      _tap();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  KeyEventResult _menuKey(FocusNode node, KeyEvent event) {
+    if (event is! KeyDownEvent) return KeyEventResult.ignored;
+    final key = event.logicalKey;
+    if (key == LogicalKeyboardKey.escape) {
+      _close();
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.arrowDown ||
+        key == LogicalKeyboardKey.arrowUp) {
+      final direction = key == LogicalKeyboardKey.arrowDown ? 1 : -1;
+      _highlight(((_selected ?? 0) + direction) % _items.length);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.enter || key == LogicalKeyboardKey.space) {
+      _choose(_selected);
+      return KeyEventResult.handled;
+    }
+    if (key == LogicalKeyboardKey.tab) {
+      _close();
+      return KeyEventResult.handled;
+    }
+    return KeyEventResult.ignored;
+  }
+
+  Widget _buildMenu(BuildContext context) {
+    final scheme = prism.Theme.of(context).colorScheme;
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      label: '发送方式',
+      child: Focus(
+        focusNode: _menuFocus,
+        onKeyEvent: _menuKey,
+        child: PrismPresence(
+          token: 'compose-options',
+          animateOnMount: true,
+          child: prism.LiquidGlass(
+            key: _menuBox,
+            style: prism.LiquidGlassStyle.menu(scheme),
+            borderRadius: prism.AppRadius.lg,
+            child: Padding(
+              padding: const EdgeInsets.all(_padding),
+              child: Column(
+                mainAxisSize: MainAxisSize.max,
+                children: [
+                  for (var index = 0; index < _items.length; index++)
+                    Expanded(
+                      child: MouseRegion(
+                        cursor: SystemMouseCursors.click,
+                        onEnter: (_) => _highlight(index),
+                        child: prism.PressSurface(
+                          shape: prism.AppShape.md,
+                          fill: _selected == index
+                              ? scheme.primary.withValues(alpha: 0.15)
+                              : prism.Colors.transparent,
+                          selected: _selected == index,
+                          foreground: index == _items.length - 1
+                              ? scheme.onSurfaceVariant
+                              : scheme.onSurface,
+                          padding: const EdgeInsets.symmetric(horizontal: 10),
+                          onPressed: () => _choose(index),
+                          child: Row(
+                            children: [
+                              GlyphIcon(_items[index].glyph, size: 18),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Text(
+                                  _items[index].label,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: prism.AppTextStyle.subheadline.of(
+                                    context,
+                                    emphasized: _selected == index,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = prism.Theme.of(context).colorScheme;
+    final accented = widget.enabled && !_isStop && widget.hasContent;
+    final foreground = accented ? scheme.onPrimary : scheme.onSurface;
+    final colors = accented
+        ? prism.LiquidGlassStyle.tinted(scheme, scheme.primary)
+        : prism.LiquidGlassStyle.regular(scheme);
+    final kind = _isStop
+        ? 'stop'
+        : widget.hasContent
+        ? 'send'
+        : 'mic';
+    return Semantics(
+      container: true,
+      button: true,
+      enabled: widget.enabled,
+      label: _label,
+      hint: _offersModes ? '长按选择发送方式' : null,
+      onTap: widget.enabled ? _tap : null,
+      onLongPress: _offersModes ? () => _open(dragging: false) : null,
+      child: Focus(
+        focusNode: _buttonFocus,
+        canRequestFocus: widget.enabled,
+        onFocusChange: (value) {
+          if (mounted && _focused != value) setState(() => _focused = value);
+        },
+        onKeyEvent: _controlKey,
+        child: MouseRegion(
+          cursor: widget.enabled
+              ? SystemMouseCursors.click
+              : SystemMouseCursors.basic,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            excludeFromSemantics: true,
+            onTap: widget.enabled ? _tap : null,
+            onSecondaryTap: _offersModes ? () => _open(dragging: false) : null,
+            onLongPressStart: _offersModes
+                ? (_) => _open(dragging: true)
+                : null,
+            onLongPressMoveUpdate: _offersModes
+                ? (details) {
+                    if (_dragging) _highlight(_itemAt(details.globalPosition));
+                  }
+                : null,
+            onLongPressEnd: _offersModes
+                ? (details) {
+                    if (_dragging) _choose(_itemAt(details.globalPosition));
+                  }
+                : null,
+            onLongPressCancel: _offersModes
+                ? () {
+                    if (_dragging) _close();
+                  }
+                : null,
+            child: SizedBox(
+              key: _anchor,
+              width: 48,
+              height: 48,
+              child: ElasticControl(
+                enabled: widget.enabled,
+                child: prism.LiquidGlass(
+                  style: colors,
+                  borderRadius: prism.AppRadius.xl,
+                  child: DecoratedBox(
+                    decoration: ShapeDecoration(
+                      shape: prism.AppShape.full.copyWith(
+                        side: _focused
+                            ? BorderSide(color: scheme.primary, width: 2)
+                            : BorderSide.none,
+                      ),
+                    ),
+                    child: Center(
+                      child: PrismPresence(
+                        token: kind,
+                        child: GlyphIcon(
+                          _isStop
+                              ? ChatGlyphs.stop
+                              : widget.hasContent
+                              ? ChatGlyphs.send
+                              : _micGlyph,
+                          size: 22,
+                          color: foreground.withValues(
+                            alpha: widget.enabled ? 1 : 0.45,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}

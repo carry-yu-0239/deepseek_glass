@@ -4,6 +4,10 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../models/appearance_settings.dart';
 import '../ui/appearance_scope.dart';
+import '../ui/glass_chip.dart';
+import '../ui/glass_controls.dart';
+import '../ui/glass_segments.dart';
+import '../ui/prism_motion.dart';
 
 Future<void> showGlassAppearance(BuildContext context) async {
   if (GlassAppearanceScope.read(context) == null) return;
@@ -22,6 +26,8 @@ class GlassAppearanceSheet extends StatefulWidget {
 
 class _GlassAppearanceSheetState extends State<GlassAppearanceSheet> {
   bool _saveError = false;
+  double? _lineHeightDraft;
+  double? _letterSpacingDraft;
 
   Future<void> _set(
     AppearanceSettings Function(AppearanceSettings) update, {
@@ -68,8 +74,8 @@ class _GlassAppearanceSheetState extends State<GlassAppearanceSheet> {
                     style: prism.AppTextStyle.title2.of(context),
                   ),
                 ),
-                prism.IconButton(
-                  key: const ValueKey('close-appearance'),
+                GlassIconAction(
+                  buttonKey: const ValueKey('close-appearance'),
                   tooltip: '关闭',
                   icon: const GlyphIcon(Glyphs.close),
                   onPressed: () => Navigator.of(context).pop(),
@@ -85,9 +91,9 @@ class _GlassAppearanceSheetState extends State<GlassAppearanceSheet> {
                 children: [
                   _AppearanceGroup(
                     title: '主题',
-                    child: prism.SegmentedControl<AppearanceTheme>(
+                    child: GlassChoices<AppearanceTheme>(
                       key: const ValueKey('appearance-theme'),
-                      segments: const [
+                      choices: const [
                         (AppearanceTheme.system, '跟随系统'),
                         (AppearanceTheme.light, '浅色'),
                         (AppearanceTheme.dark, '深色'),
@@ -116,9 +122,9 @@ class _GlassAppearanceSheetState extends State<GlassAppearanceSheet> {
                   ),
                   _AppearanceGroup(
                     title: '液态玻璃',
-                    child: prism.SegmentedControl<AppearanceGlass>(
+                    child: GlassChoices<AppearanceGlass>(
                       key: const ValueKey('appearance-glass'),
-                      segments: const [
+                      choices: const [
                         (AppearanceGlass.off, '关闭'),
                         (AppearanceGlass.standard, '标准'),
                         (AppearanceGlass.ultra, '高质量'),
@@ -130,9 +136,9 @@ class _GlassAppearanceSheetState extends State<GlassAppearanceSheet> {
                   ),
                   _AppearanceGroup(
                     title: '背景',
-                    child: prism.SegmentedControl<AppearanceBackground>(
+                    child: GlassChoices<AppearanceBackground>(
                       key: const ValueKey('appearance-background'),
-                      segments: const [
+                      choices: const [
                         (AppearanceBackground.ambient, '雾光'),
                         (AppearanceBackground.aurora, '极光'),
                         (AppearanceBackground.plain, '纯色'),
@@ -145,9 +151,9 @@ class _GlassAppearanceSheetState extends State<GlassAppearanceSheet> {
                   ),
                   _AppearanceGroup(
                     title: '字号',
-                    child: prism.SegmentedControl<AppearanceFont>(
+                    child: GlassChoices<AppearanceFont>(
                       key: const ValueKey('appearance-font'),
-                      segments: const [
+                      choices: const [
                         (AppearanceFont.compact, '小'),
                         (AppearanceFont.system, '系统'),
                         (AppearanceFont.large, '大'),
@@ -158,11 +164,31 @@ class _GlassAppearanceSheetState extends State<GlassAppearanceSheet> {
                           _set((value) => value.copyWith(font: font)),
                     ),
                   ),
+                  _TypographyGroup(
+                    settings: settings.copyWith(
+                      lineHeight: _lineHeightDraft,
+                      letterSpacing: _letterSpacingDraft,
+                    ),
+                    onFont: (font) =>
+                        _set((value) => value.copyWith(readingFont: font)),
+                    onLineHeight: (height) =>
+                        setState(() => _lineHeightDraft = height),
+                    commitLineHeight: (height) {
+                      setState(() => _lineHeightDraft = null);
+                      _set((value) => value.copyWith(lineHeight: height));
+                    },
+                    onSpacing: (spacing) =>
+                        setState(() => _letterSpacingDraft = spacing),
+                    commitSpacing: (spacing) {
+                      setState(() => _letterSpacingDraft = null);
+                      _set((value) => value.copyWith(letterSpacing: spacing));
+                    },
+                  ),
                   _AppearanceGroup(
                     title: '触觉反馈',
-                    child: prism.SegmentedControl<AppearanceHaptics>(
+                    child: GlassChoices<AppearanceHaptics>(
                       key: const ValueKey('appearance-haptic'),
-                      segments: const [
+                      choices: const [
                         (AppearanceHaptics.off, '关闭'),
                         (AppearanceHaptics.soft, '轻'),
                         (AppearanceHaptics.standard, '标准'),
@@ -187,9 +213,16 @@ class _GlassAppearanceSheetState extends State<GlassAppearanceSheet> {
                     ),
                   Align(
                     alignment: AlignmentDirectional.centerEnd,
-                    child: prism.TextButton(
-                      onPressed: () => _set((_) => const AppearanceSettings()),
-                      child: const Text('恢复默认'),
+                    child: GlassChip(
+                      label: '恢复默认',
+                      glass: prism.LiquidGlassStyle.pill(scheme),
+                      onTap: () {
+                        setState(() {
+                          _lineHeightDraft = null;
+                          _letterSpacingDraft = null;
+                        });
+                        _set((_) => const AppearanceSettings());
+                      },
                     ),
                   ),
                 ],
@@ -258,29 +291,173 @@ class _AccentTile extends StatelessWidget {
       label: accent.label,
       selected: selected,
       button: true,
-      child: prism.PressSurface(
-        key: ValueKey('accent-${accent.name}'),
-        shape: prism.AppShape.full,
-        fill: color,
-        side: selected
-            ? BorderSide(color: scheme.onSurface, width: 1.5)
-            : BorderSide.none,
-        selected: selected,
-        tapTarget: const Size.square(44),
-        minimum: const BoxConstraints.tightFor(width: 40, height: 40),
-        onPressed: onTap,
-        child: Center(
-          child: selected
-              ? GlyphIcon(
-                  Glyphs.check,
-                  size: 20,
-                  color: color.computeLuminance() < .36
-                      ? const Color(0xFFFFFFFF)
-                      : const Color(0xFF151419),
-                )
-              : const SizedBox.square(dimension: 20),
+      child: SizedBox.square(
+        dimension: 44,
+        child: prism.LiquidGlass(
+          style: prism.LiquidGlassStyle.tinted(scheme, color),
+          borderRadius: prism.AppRadius.full,
+          child: ElasticControl(
+            child: prism.PressSurface(
+              key: ValueKey('accent-${accent.name}'),
+              shape: prism.AppShape.full,
+              fill: color.withValues(alpha: .16),
+              side: selected
+                  ? BorderSide(color: scheme.onSurface, width: 1.3)
+                  : BorderSide(color: scheme.onSurface.withValues(alpha: .12)),
+              selected: selected,
+              tapTarget: const Size.square(44),
+              onPressed: onTap,
+              child: Center(
+                child: selected
+                    ? GlyphIcon(
+                        Glyphs.check,
+                        size: 20,
+                        color: color.computeLuminance() < .36
+                            ? const Color(0xFFFFFFFF)
+                            : const Color(0xFF151419),
+                      )
+                    : const SizedBox.square(dimension: 20),
+              ),
+            ),
+          ),
         ),
       ),
+    );
+  }
+}
+
+class _TypographyGroup extends StatelessWidget {
+  const _TypographyGroup({
+    required this.settings,
+    required this.onFont,
+    required this.onLineHeight,
+    required this.commitLineHeight,
+    required this.onSpacing,
+    required this.commitSpacing,
+  });
+
+  final AppearanceSettings settings;
+  final ValueChanged<AppearanceReadingFont> onFont;
+  final ValueChanged<double> onLineHeight;
+  final ValueChanged<double> commitLineHeight;
+  final ValueChanged<double> onSpacing;
+  final ValueChanged<double> commitSpacing;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = prism.Theme.of(context).colorScheme;
+    return _AppearanceGroup(
+      title: '正文排版',
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          GlassChoices<AppearanceReadingFont>(
+            key: const ValueKey('appearance-reading-font'),
+            choices: [
+              for (final font in AppearanceReadingFont.values)
+                (font, font.label),
+            ],
+            value: settings.readingFont,
+            onChanged: onFont,
+          ),
+          const SizedBox(height: 12),
+          _TypographySlider(
+            title: '行高',
+            display: '${settings.lineHeight.toStringAsFixed(2)}×',
+            slider: prism.Slider(
+              key: const ValueKey('appearance-line-height'),
+              value: settings.lineHeight,
+              min: AppearanceSettings.minLineHeight,
+              max: AppearanceSettings.maxLineHeight,
+              divisions: 20,
+              onChanged: onLineHeight,
+              onChangeEnd: commitLineHeight,
+            ),
+          ),
+          const SizedBox(height: 8),
+          _TypographySlider(
+            title: '字间距',
+            display: settings.letterSpacing.toStringAsFixed(1),
+            slider: prism.Slider(
+              key: const ValueKey('appearance-letter-spacing'),
+              value: settings.letterSpacing,
+              min: AppearanceSettings.minLetterSpacing,
+              max: AppearanceSettings.maxLetterSpacing,
+              divisions: 25,
+              onChanged: onSpacing,
+              onChangeEnd: commitSpacing,
+            ),
+          ),
+          const SizedBox(height: 10),
+          prism.LiquidGlass(
+            style: prism.LiquidGlassStyle.regular(scheme),
+            borderRadius: prism.AppRadius.md,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              child: Text(
+                '一段对话，一个新想法。\nGlassSeek · 0123456789',
+                key: const ValueKey('appearance-reading-preview'),
+                style: settings.applyReadingTypography(
+                  prism.AppTextStyle.body.of(context),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _TypographySlider extends StatelessWidget {
+  const _TypographySlider({
+    required this.title,
+    required this.display,
+    required this.slider,
+  });
+
+  final String title;
+  final String display;
+  final Widget slider;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = prism.Theme.of(context).colorScheme;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: Row(
+            children: [
+              Expanded(
+                child: Text(
+                  title,
+                  style: prism.AppTextStyle.footnote.of(context),
+                ),
+              ),
+              Text(
+                display,
+                style: prism.AppTextStyle.footnote
+                    .of(context)
+                    .copyWith(color: scheme.onSurfaceVariant),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 4),
+        Semantics(
+          label: title,
+          child: prism.LiquidGlass(
+            style: prism.LiquidGlassStyle.pill(scheme),
+            borderRadius: prism.AppRadius.full,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+              child: slider,
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

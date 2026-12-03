@@ -9,11 +9,12 @@ class GlassChip extends StatelessWidget {
     required this.glass,
   });
   final String label;
-  final VoidCallback onTap;
+  final VoidCallback? onTap;
   final prism.LiquidGlassStyle glass;
 
   @override
   Widget build(BuildContext context) => ElasticControl(
+    enabled: onTap != null,
     child: prism.TextButton(
       onPressed: onTap,
       style: prism.ButtonStyle.from(

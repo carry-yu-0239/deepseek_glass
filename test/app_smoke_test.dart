@@ -39,16 +39,9 @@ void main() {
       await tester.pump();
       expect(tester.widget<prism.TextField>(input).controller!.text, 'Hello');
 
-      final toggle = find
-          .ancestor(
-            of: find.text('联网搜索'),
-            matching: find.byType(prism.PressSurface),
-          )
-          .first;
-      expect(tester.widget<prism.PressSurface>(toggle).selected, isFalse);
-      await tester.tap(find.text('联网搜索'));
-      await tester.pumpAndSettle();
-      expect(tester.widget<prism.PressSurface>(toggle).selected, isTrue);
+      expect(find.text('深度思考'), findsNothing);
+      expect(find.text('联网搜索'), findsNothing);
+      expect(find.byKey(const ValueKey('send-stop')), findsOneWidget);
       expect(tester.takeException(), isNull);
 
       await tester.tap(find.byKey(const ValueKey('history')));

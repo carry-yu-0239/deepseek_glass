@@ -56,7 +56,7 @@ void main() {
       await tester.enterText(composer, '保留草稿');
       await tester.tap(history);
       await tester.pumpAndSettle();
-      expect(tester.widget<prism.NavigationDock>(dock).selectedIndex, 1);
+      expect(tester.widget<prism.NavigationDock>(dock).selectedIndex, 0);
       expect(find.text('植物观察'), findsOneWidget);
       final start = tester.getCenter(history);
       final finish = tester.getCenter(chats);
@@ -66,7 +66,7 @@ void main() {
       await drag.moveTo(finish);
       await drag.up();
       await tester.pumpAndSettle();
-      expect(tester.widget<prism.NavigationDock>(dock).selectedIndex, 0);
+      expect(tester.widget<prism.NavigationDock>(dock).selectedIndex, 1);
       expect(tester.widget<prism.TextField>(composer).controller!.text, '保留草稿');
       expect(tester.takeException(), isNull);
     },

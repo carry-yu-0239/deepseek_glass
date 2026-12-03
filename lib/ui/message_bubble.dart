@@ -6,6 +6,7 @@ import 'package:prism_ui/icons/icons.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/chat_message.dart';
+import 'appearance_scope.dart';
 import 'glass_chip.dart';
 import 'prism_motion.dart';
 import 'rich_reply.dart';
@@ -102,9 +103,12 @@ class MessageBubbleState extends State<MessageBubble> {
                       if (message.content.isNotEmpty)
                         Text(
                           message.content,
-                          style: prism.AppTextStyle.body
-                              .of(context)
-                              .copyWith(color: scheme.onSurface),
+                          style: GlassAppearanceScope.of(context)
+                              .applyReadingTypography(
+                                prism.AppTextStyle.body
+                                    .of(context)
+                                    .copyWith(color: scheme.onSurface),
+                              ),
                         ),
                     ],
                   ),
@@ -160,139 +164,243 @@ class MessageBubbleState extends State<MessageBubble> {
       if (block['type'] == 'web_fetch_tool_result') addSource(block['content']);
     }
     return Padding(
-      padding: const EdgeInsets.only(bottom: 20),
-      child: Row(
+      padding: const EdgeInsets.only(bottom: 23),
+      child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          Padding(
-            padding: const EdgeInsets.only(right: 10, top: 1),
-            child: prism.LiquidGlass(
-              style: glass,
-              borderRadius: prism.AppRadius.sm,
-              child: SizedBox(
-                width: 30,
-                height: 30,
-                child: Center(
-                  child: GlyphIcon(
-                    ChatGlyphs.sparkle,
-                    size: 17,
-                    color: scheme.primary,
+          Row(
+            children: [
+              prism.LiquidGlass(
+                style: glass,
+                borderRadius: prism.AppRadius.sm,
+                child: SizedBox.square(
+                  dimension: 29,
+                  child: Center(
+                    child: GlyphIcon(
+                      ChatGlyphs.sparkle,
+                      size: 16,
+                      color: scheme.primary,
+                    ),
                   ),
+                ),
+              ),
+              const SizedBox(width: 8),
+              Text(
+                'DeepSeek',
+                style: prism.AppTextStyle.subheadline
+                    .of(context, emphasized: true)
+                    .copyWith(color: scheme.onSurface),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (thought.isNotEmpty) ...[
+            _ReasoningPane(
+              text: thought,
+              expanded: _showThinking,
+              streaming: generating,
+              active: generating && message.content.isEmpty,
+              scheme: scheme,
+              onPressed: () {
+                playGlassFeedback(context);
+                setState(() => _showThinking = !_showThinking);
+              },
+            ),
+            const SizedBox(height: 11),
+          ],
+          if (message.content.isEmpty && generating)
+            const Padding(
+              padding: EdgeInsets.symmetric(vertical: 8),
+              child: prism.ActivityIndicator(size: 22, semanticLabel: '正在生成'),
+            )
+          else if (message.content.isNotEmpty)
+            RichReply(
+              text: message.content,
+              scheme: scheme,
+              streaming: generating,
+              onOpen: _open,
+            ),
+          if (sources.isNotEmpty) ...[
+            const SizedBox(height: 8),
+            GlassChip(
+              label: _showSources ? '收起来源' : '来源 ${sources.length}',
+              onTap: () => setState(() => _showSources = !_showSources),
+              glass: glass,
+            ),
+            if (_showSources)
+              for (final entry in sources.entries)
+                prism.TextButton(
+                  onPressed: () => _open(entry.key),
+                  child: Text(
+                    entry.value,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+          ],
+          if (!generating) ...[
+            if (message.status == MessageStatus.interrupted ||
+                message.status == MessageStatus.failed)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text(switch (message.stopReason) {
+                  'max_tokens' => '已达输出上限',
+                  'stopped' => '已停止',
+                  _ =>
+                    message.status == MessageStatus.interrupted
+                        ? '回复已中断'
+                        : '生成失败',
+                }, style: caption),
+              ),
+            Wrap(
+              spacing: 4,
+              runSpacing: 4,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (widget.onContinue != null)
+                  GlassChip(
+                    label: '继续生成',
+                    onTap: widget.onContinue!,
+                    glass: glass,
+                  ),
+                if (message.content.isNotEmpty)
+                  prism.IconButton(
+                    tooltip: _copied ? '已复制' : '复制回复',
+                    icon: GlyphIcon(_copied ? Glyphs.check : Glyphs.copy),
+                    onPressed: () => _copy(message.content),
+                  ),
+                if (widget.onSpeak != null && message.content.isNotEmpty)
+                  prism.IconButton(
+                    tooltip: widget.speaking ? '停止朗读' : '朗读',
+                    icon: GlyphIcon(
+                      widget.speaking ? ChatGlyphs.stop : _readGlyph,
+                    ),
+                    onPressed: widget.onSpeak,
+                  ),
+                if (widget.onRetry != null)
+                  prism.TextButton(
+                    onPressed: widget.onRetry,
+                    child: const Text('重新生成'),
+                  ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _ReasoningPane extends StatelessWidget {
+  const _ReasoningPane({
+    required this.text,
+    required this.expanded,
+    required this.streaming,
+    required this.active,
+    required this.scheme,
+    required this.onPressed,
+  });
+
+  final String text;
+  final bool expanded, streaming, active;
+  final prism.ColorScheme scheme;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    final motion = reduced ? Duration.zero : const Duration(milliseconds: 185);
+    final header = prism.AppTextStyle.footnote
+        .of(context, emphasized: true)
+        .copyWith(color: scheme.onSurface);
+    final hairline = scheme.onSurface.withValues(alpha: .10);
+    final style = prism.LiquidGlassStyle.lerp(
+      prism.LiquidGlassStyle.regular(scheme),
+      prism.LiquidGlassStyle.tinted(scheme, scheme.primary),
+      .08,
+    );
+    final content = Padding(
+      padding: const EdgeInsetsDirectional.fromSTEB(12, 10, 12, 12),
+      child: RichReply(
+        key: const ValueKey('reasoning-markdown'),
+        text: text,
+        streaming: streaming,
+        scheme: scheme,
+        reasoning: true,
+        onOpen: (_) {},
+      ),
+    );
+    final detail = expanded
+        ? Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ColoredBox(color: hairline, child: const SizedBox(height: .75)),
+              content,
+            ],
+          )
+        : const SizedBox(width: double.infinity);
+    return prism.LiquidGlass(
+      key: const ValueKey('reasoning-pane'),
+      style: style,
+      borderRadius: prism.AppRadius.lg,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Semantics(
+            expanded: expanded,
+            child: ElasticControl(
+              child: prism.PressSurface(
+                key: const ValueKey('toggle-reasoning'),
+                fill: const Color(0x00000000),
+                shape: prism.AppShape.lg,
+                onPressed: onPressed,
+                padding: const EdgeInsets.fromLTRB(11, 8, 11, 8),
+                tapTarget: const Size(44, 44),
+                child: Row(
+                  children: [
+                    if (active && !reduced)
+                      const prism.ActivityIndicator(size: 15)
+                    else
+                      GlyphIcon(
+                        ChatGlyphs.thinking,
+                        size: 16,
+                        color: scheme.primary,
+                      ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        active ? '正在思考' : '思考过程',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: header,
+                      ),
+                    ),
+                    AnimatedRotation(
+                      turns: expanded ? .5 : 0,
+                      duration: motion,
+                      curve: Curves.easeOutCubic,
+                      child: GlyphIcon(
+                        Glyphs.chevronDown,
+                        size: 15,
+                        color: scheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
                 ),
               ),
             ),
           ),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  'DeepSeek',
-                  style: prism.AppTextStyle.caption1
-                      .of(context, emphasized: true)
-                      .copyWith(color: scheme.onSurfaceVariant),
-                ),
-                const SizedBox(height: 5),
-                if (thought.isNotEmpty) ...[
-                  GlassChip(
-                    label: _showThinking
-                        ? '收起思考'
-                        : (generating ? '正在思考' : '查看思考'),
-                    onTap: () => setState(() => _showThinking = !_showThinking),
-                    glass: glass,
-                  ),
-                  if (_showThinking)
-                    Padding(
-                      padding: const EdgeInsets.symmetric(vertical: 8),
-                      child: Text(
-                        thought,
-                        style: prism.AppTextStyle.footnote.of(context),
-                      ),
-                    ),
-                ],
-                if (message.content.isEmpty && generating)
-                  const Padding(
-                    padding: EdgeInsets.symmetric(vertical: 8),
-                    child: prism.ActivityIndicator(
-                      size: 22,
-                      semanticLabel: '正在生成',
-                    ),
-                  )
-                else if (message.content.isNotEmpty)
-                  RichReply(
-                    text: message.content,
-                    scheme: scheme,
-                    streaming: generating,
-                    onOpen: _open,
-                  ),
-                if (sources.isNotEmpty) ...[
-                  const SizedBox(height: 8),
-                  GlassChip(
-                    label: _showSources ? '收起来源' : '来源 ${sources.length}',
-                    onTap: () => setState(() => _showSources = !_showSources),
-                    glass: glass,
-                  ),
-                  if (_showSources)
-                    for (final entry in sources.entries)
-                      prism.TextButton(
-                        onPressed: () => _open(entry.key),
-                        child: Text(
-                          entry.value,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                ],
-                if (!generating) ...[
-                  if (message.status == MessageStatus.interrupted ||
-                      message.status == MessageStatus.failed)
-                    Padding(
-                      padding: const EdgeInsets.only(top: 8),
-                      child: Text(switch (message.stopReason) {
-                        'max_tokens' => '已达输出上限',
-                        'stopped' => '已停止',
-                        _ =>
-                          message.status == MessageStatus.interrupted
-                              ? '回复已中断'
-                              : '生成失败',
-                      }, style: caption),
-                    ),
-                  Wrap(
-                    spacing: 4,
-                    runSpacing: 4,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    children: [
-                      if (widget.onContinue != null)
-                        GlassChip(
-                          label: '继续生成',
-                          onTap: widget.onContinue!,
-                          glass: glass,
-                        ),
-                      if (message.content.isNotEmpty)
-                        prism.IconButton(
-                          tooltip: _copied ? '已复制' : '复制回复',
-                          icon: GlyphIcon(_copied ? Glyphs.check : Glyphs.copy),
-                          onPressed: () => _copy(message.content),
-                        ),
-                      if (widget.onSpeak != null && message.content.isNotEmpty)
-                        prism.IconButton(
-                          tooltip: widget.speaking ? '停止朗读' : '朗读',
-                          icon: GlyphIcon(
-                            widget.speaking ? ChatGlyphs.stop : _readGlyph,
-                          ),
-                          onPressed: widget.onSpeak,
-                        ),
-                      if (widget.onRetry != null)
-                        prism.TextButton(
-                          onPressed: widget.onRetry,
-                          child: const Text('重新生成'),
-                        ),
-                    ],
-                  ),
-                ],
-              ],
+          // New streaming tokens should not put every intermediate pane
+          // height through its own size animation.
+          if (streaming || reduced)
+            detail
+          else
+            AnimatedSize(
+              duration: motion,
+              curve: Curves.easeOutCubic,
+              alignment: Alignment.topCenter,
+              child: detail,
             ),
-          ),
         ],
       ),
     );

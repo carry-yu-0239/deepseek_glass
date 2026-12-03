@@ -81,7 +81,6 @@ class _GlassSeekRootState extends State<_GlassSeekRoot>
       listenable: _appearance,
       builder: (context, _) {
         final settings = _appearance.value;
-        final (light, dark) = settings.accent.seeds;
         final quality = widget.liquidGlass == null
             ? null
             : switch (settings.glass) {
@@ -100,17 +99,10 @@ class _GlassSeekRootState extends State<_GlassSeekRoot>
             AppearanceTheme.dark => prism.ThemeMode.dark,
           },
           theme: prism.ThemeData(
-            colorScheme: prism.ColorScheme.fromSeed(
-              seedColor: light,
-              style: prism.ColorStyle.vivid,
-            ),
+            colorScheme: settings.accent.schemeOf(Brightness.light),
           ),
           darkTheme: prism.ThemeData(
-            colorScheme: prism.ColorScheme.fromSeed(
-              seedColor: dark,
-              brightness: Brightness.dark,
-              style: prism.ColorStyle.soft,
-            ),
+            colorScheme: settings.accent.schemeOf(Brightness.dark),
           ),
           textScale: multiplier == 1 ? null : platformScale * multiplier,
           liquidGlass: quality,
@@ -128,10 +120,19 @@ class _GlassSeekRootState extends State<_GlassSeekRoot>
               child: material.Theme(
                 data: material.ThemeData(
                   useMaterial3: true,
-                  colorScheme: material.ColorScheme.fromSeed(
-                    seedColor: scheme.primary,
-                    brightness: scheme.brightness,
-                  ),
+                  colorScheme:
+                      material.ColorScheme.fromSeed(
+                        seedColor: scheme.primary,
+                        brightness: scheme.brightness,
+                        dynamicSchemeVariant:
+                            settings.accent == AppearanceAccent.gray
+                            ? material.DynamicSchemeVariant.monochrome
+                            : material.DynamicSchemeVariant.tonalSpot,
+                      ).copyWith(
+                        primary: scheme.primary,
+                        onPrimary: scheme.onPrimary,
+                        surfaceTint: scheme.surfaceTint,
+                      ),
                 ),
                 child: child ?? const SizedBox.shrink(),
               ),

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
+import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../models/appearance_settings.dart';
 
@@ -81,7 +82,28 @@ class GlassAppearanceScope
 }
 
 extension GlassAccentColors on AppearanceAccent {
+  prism.ColorScheme schemeOf(Brightness brightness) {
+    final dark = brightness == Brightness.dark;
+    final seed = dark ? seeds.$2 : seeds.$1;
+    final gray = this == AppearanceAccent.gray;
+    final scheme = prism.ColorScheme.fromSeed(
+      seedColor: seed,
+      brightness: brightness,
+      style: gray
+          ? prism.ColorStyle.monochrome
+          : (dark ? prism.ColorStyle.soft : prism.ColorStyle.vivid),
+    );
+    if (!gray) return scheme;
+    return scheme.copyWith(
+      primary: seed,
+      surfaceTint: seed,
+      inversePrimary: dark ? seeds.$1 : seeds.$2,
+      onPrimary: dark ? const Color(0xFF171717) : const Color(0xFFFFFFFF),
+    );
+  }
+
   (Color light, Color dark) get seeds => switch (this) {
+    AppearanceAccent.gray => (const Color(0xFF595959), const Color(0xFFC4C4C4)),
     AppearanceAccent.ocean => (
       const Color(0xFF477DFF),
       const Color(0xFF8AA8FF),
@@ -99,6 +121,7 @@ extension GlassAccentColors on AppearanceAccent {
   };
 
   String get label => switch (this) {
+    AppearanceAccent.gray => '灰色',
     AppearanceAccent.ocean => '海蓝',
     AppearanceAccent.jade => '青绿',
     AppearanceAccent.violet => '暮紫',

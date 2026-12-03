@@ -200,8 +200,9 @@ class GlassPhoneDock extends StatelessWidget {
   final ValueChanged<int> onSelected;
 
   static const destinations = [
-    prism.NavigationDockDestination(glyph: ChatGlyphs.chat, label: '对话'),
     prism.NavigationDockDestination(glyph: ChatGlyphs.history, label: '历史'),
+    prism.NavigationDockDestination(glyph: ChatGlyphs.chat, label: '对话'),
+    prism.NavigationDockDestination(glyph: ChatGlyphs.settings, label: '设置'),
   ];
 
   @override
