@@ -12,8 +12,8 @@ void main() {
   runApp(buildGlassSeekApp());
 }
 
-// PrismApp uses WidgetsApp; the remaining Material controls need their own
-// localization delegates and theme, inside the existing Prism glass host.
+// PrismApp uses WidgetsApp; the Markdown renderer still needs Material localization and theme.
+// All application controls and routes are supplied by Prism.
 Widget buildGlassSeekApp({
   prism.LiquidGlassQuality? liquidGlass = prism.LiquidGlassQuality.ultra,
 }) {

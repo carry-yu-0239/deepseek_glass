@@ -1,0 +1,100 @@
+import 'package:flutter/widgets.dart';
+import 'package:prism_ui/prism_ui.dart' as prism;
+import 'package:prism_ui/icons/icons.dart';
+
+/// Keep the native Prism physics while respecting the system motion preference.
+class ElasticControl extends StatelessWidget {
+  const ElasticControl({super.key, this.enabled = true, required this.child});
+  final bool enabled;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => MediaQuery.disableAnimationsOf(context)
+      ? child
+      : prism.ElasticPress(enabled: enabled, child: child);
+}
+
+/// A Prism fade-through arrival with a single live child. Outgoing chat lists
+/// must not stay mounted: they would share the same ScrollController.
+class PrismPresence extends StatefulWidget {
+  const PrismPresence({super.key, required this.token, this.animateOnMount = false, required this.child});
+  final Object token;
+  final bool animateOnMount;
+  final Widget child;
+
+  @override
+  State<PrismPresence> createState() => _PrismPresenceState();
+}
+
+class _PrismPresenceState extends State<PrismPresence> with SingleTickerProviderStateMixin {
+  late final AnimationController _motion = AnimationController(
+    vsync: this,
+    duration: prism.fadeTabDuration,
+    value: widget.animateOnMount ? 0 : 1,
+  );
+
+  void _arrive() {
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _motion.value = 1;
+    } else {
+      _motion.forward(from: 0);
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (MediaQuery.disableAnimationsOf(context)) {
+      _motion.value = 1;
+    } else if (_motion.value == 0 && !_motion.isAnimating) {
+      _arrive();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant PrismPresence oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.token != widget.token) _arrive();
+  }
+
+  @override
+  void dispose() {
+    _motion.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => prism.FadeThroughTransition(
+    animation: _motion,
+    secondaryAnimation: kAlwaysDismissedAnimation,
+    child: widget.child,
+  );
+}
+
+/// Product-specific symbols on Prism's 24-unit stroke glyph engine.
+abstract final class ChatGlyphs {
+  static const add = Glyph([GlyphPath('M12 5 V19 M5 12 H19', role: GlyphRole.line)]);
+  static const send = Glyph([GlyphPath('M12 19 V5 M5 12 L12 5 L19 12', role: GlyphRole.line)]);
+  static const stop = Glyph([GlyphBox(6, 6, 18, 18, 3)]);
+  static const history = Glyph([
+    GlyphArc(12, 12, 8, -2.65, 5.8, role: GlyphRole.line),
+    GlyphPath('M3 5 V10 H8 M12 7 V12 L16 14', role: GlyphRole.line),
+  ]);
+  static const settings = Glyph([
+    GlyphPath('M4 7 H20 M4 12 H20 M4 17 H20', role: GlyphRole.line),
+    GlyphCircle(8, 7, 2, solid: true),
+    GlyphCircle(15, 12, 2, solid: true),
+    GlyphCircle(10, 17, 2, solid: true),
+  ]);
+  static const sparkle = Glyph([
+    GlyphPath('M12 2 L14.7 9.3 L22 12 L14.7 14.7 L12 22 L9.3 14.7 L2 12 L9.3 9.3 Z'),
+  ]);
+  static const thinking = Glyph([
+    GlyphPath('M9 18 H15 M10 21 H14', role: GlyphRole.line),
+    GlyphPath('M8 15 C8 12 5 11 5 7.5 C5 4 8 2 12 2 C16 2 19 4 19 7.5 C19 11 16 12 16 15 Z'),
+  ]);
+  static const globe = Glyph([
+    GlyphCircle(12, 12, 9),
+    GlyphPath('M3 12 H21 M12 3 C6 7 6 17 12 21 M12 3 C18 7 18 17 12 21', role: GlyphRole.detail),
+  ]);
+}

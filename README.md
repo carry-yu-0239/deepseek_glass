@@ -22,7 +22,7 @@ For Android release builds, confirm the generated `android/app/src/main/AndroidM
 
 ## Current implementation
 
-- Prism UI (`prism_ui`) app shell and ultra-quality liquid-glass rendering.
+- Prism UI (`prism_ui`) scaffold, native sheets and controls, elastic presses, glyphs, native loading and fade-through arrivals, and ultra-quality liquid-glass rendering.
 - DeepSeek official Anthropic-compatible Messages API: `POST https://api.deepseek.com/anthropic/v1/messages`.
 - `deepseek-flash`, SSE streaming with cancellation, interruption recovery, thinking toggle, web-search tools and persisted citation blocks.
 - API key in `flutter_secure_storage`; AES-256-GCM encrypted conversations in local SharedPreferences; the encryption key is stored in platform secure storage. Legacy histories migrate automatically.
