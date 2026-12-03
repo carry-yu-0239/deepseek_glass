@@ -229,37 +229,43 @@ class GlassPhoneDock extends StatelessWidget {
 
   Widget _plain(BuildContext context) {
     final scheme = prism.Theme.of(context).colorScheme;
+    final height = prism.NavigationDock.heightOf(context);
     return Center(
       child: Padding(
-        padding: const EdgeInsets.only(bottom: 8),
+        padding: EdgeInsets.only(
+          bottom: prism.NavigationDock.insetOf(context) - height,
+        ),
         child: prism.LiquidGlass(
           style: prism.LiquidGlassStyle.pill(scheme),
           borderRadius: prism.AppRadius.full,
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (var i = 0; i < destinations.length; i++)
-                prism.PressSurface(
-                  selected: i == index,
-                  shape: prism.AppShape.full,
-                  fill: i == index
-                      ? scheme.primary.withValues(alpha: .20)
-                      : prism.Colors.transparent,
-                  tapTarget: const Size(72, 44),
-                  onPressed: () => onSelected(i),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    child: Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        GlyphIcon(destinations[i].glyph, size: 20),
-                        const SizedBox(width: 6),
-                        Text(destinations[i].label),
-                      ],
+          child: SizedBox(
+            height: height,
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (var i = 0; i < destinations.length; i++)
+                  prism.PressSurface(
+                    selected: i == index,
+                    shape: prism.AppShape.full,
+                    fill: i == index
+                        ? scheme.primary.withValues(alpha: .20)
+                        : prism.Colors.transparent,
+                    tapTarget: const Size(72, 44),
+                    onPressed: () => onSelected(i),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 8),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          GlyphIcon(destinations[i].glyph, size: 20),
+                          const SizedBox(width: 6),
+                          Text(destinations[i].label),
+                        ],
+                      ),
                     ),
                   ),
-                ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

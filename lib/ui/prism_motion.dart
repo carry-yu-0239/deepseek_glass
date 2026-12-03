@@ -79,6 +79,18 @@ class _PrismPresenceState extends State<PrismPresence>
 
 /// Product-specific symbols on Prism's 24-unit stroke glyph engine.
 abstract final class ChatGlyphs {
+  static const folder = Glyph([
+    GlyphPath(
+      'M4 6 H9 L11 8 H20 A1 1 0 0 1 21 9 V18 A1 1 0 0 1 20 19 H4 A1 1 0 0 1 3 18 V7 A1 1 0 0 1 4 6 Z',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const reference = Glyph([
+    GlyphPath(
+      'M5 5 H11 V19 H5 Z M11 5 H17 V19 H11 M19 6 L22 18',
+      role: GlyphRole.line,
+    ),
+  ]);
   static const chat = Glyph([
     GlyphPath(
       'M5 5 H19 A2 2 0 0 1 21 7 V15 A2 2 0 0 1 19 17 H11 L6 20 V17 H5 A2 2 0 0 1 3 15 V7 A2 2 0 0 1 5 5 Z M8 10 H16 M8 13 H13',

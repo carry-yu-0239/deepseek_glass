@@ -11,6 +11,7 @@ import 'app.dart';
 import 'l10n.dart';
 import 'models/appearance_settings.dart';
 import 'storage/local_store.dart';
+import 'storage/workspace_store.dart';
 import 'ui/appearance_scope.dart';
 import 'ui/appearance_workspace.dart';
 
@@ -28,11 +29,16 @@ Widget buildGlassSeekApp({
   prism.LiquidGlassQuality? liquidGlass = prism.LiquidGlassQuality.ultra,
   DeepSeekClient Function()? clientFactory,
   LocalStore? store,
+  WorkspaceStore? workspaceStore,
   AppearanceStore? appearanceStore,
 }) => _GlassSeekRoot(
   liquidGlass: liquidGlass,
   appearanceStore: appearanceStore,
-  home: GlassSeekApp(clientFactory: clientFactory, store: store),
+  home: GlassSeekApp(
+    clientFactory: clientFactory,
+    store: store,
+    workspaceStore: workspaceStore,
+  ),
 );
 
 class _GlassSeekRoot extends StatefulWidget {

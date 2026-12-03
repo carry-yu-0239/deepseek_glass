@@ -12,6 +12,7 @@ class GenerationSettings {
     this.thinking = true,
     this.search = false,
     this.readLinks = true,
+    this.predictions = false,
   });
 
   final String model;
@@ -21,7 +22,7 @@ class GenerationSettings {
   final double temperature;
   final double topP;
   final String system;
-  final bool thinking, search, readLinks;
+  final bool thinking, search, readLinks, predictions;
 
   bool get isPro => model == 'deepseek-v4-pro';
 
@@ -36,6 +37,7 @@ class GenerationSettings {
     'thinking': thinking,
     'search': search,
     'readLinks': readLinks,
+    if (predictions) 'predictions': true,
   };
 
   factory GenerationSettings.fromJson(Map<String, dynamic> json) {
@@ -67,6 +69,7 @@ class GenerationSettings {
       thinking: json['thinking'] != false,
       search: json['search'] == true,
       readLinks: json['readLinks'] != false,
+      predictions: json['predictions'] == true,
     );
   }
 

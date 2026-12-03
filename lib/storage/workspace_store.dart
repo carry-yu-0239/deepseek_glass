@@ -1,0 +1,529 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:cryptography/cryptography.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:uuid/uuid.dart';
+
+import '../models/workspace.dart';
+
+class WorkspaceException implements Exception {
+  const WorkspaceException(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+/// Owns authenticated temporary copies for one explicit send. The sender must
+/// dispose these only after the upload and any local thumbnail creation finish.
+class StagedWorkspaceFiles {
+  StagedWorkspaceFiles._(this.files, this._directory);
+  final List<PlatformFile> files;
+  final Directory? _directory;
+
+  Future<void> dispose() async {
+    if (_directory case final directory?) {
+      try {
+        await directory.delete(recursive: true);
+      } on FileSystemException {
+        // It may already have been removed or retried after pruning.
+      }
+    }
+  }
+}
+
+class WorkspaceStore {
+  WorkspaceStore({
+    Future<Directory> Function()? supportDirectory,
+    Future<Directory> Function()? temporaryDirectory,
+    FlutterSecureStorage secureStorage = const FlutterSecureStorage(),
+  }) : _supportDirectory = supportDirectory ?? getApplicationSupportDirectory,
+       _temporaryDirectory = temporaryDirectory ?? getTemporaryDirectory,
+       _secureStorage = secureStorage;
+
+  final Future<Directory> Function() _supportDirectory;
+  final Future<Directory> Function() _temporaryDirectory;
+  final FlutterSecureStorage _secureStorage;
+  final _cipher = AesGcm.with256bits();
+  static const _uuid = Uuid();
+  static const _keyName = 'glassseek_workspace_aes_key_v1';
+  static const _dirName = 'glassseek-workspace-v1';
+  static const _stageName = 'glassseek-workspace-send-v1';
+  static const _indexName = 'workspace.index';
+  static const _blockSize = 128 * 1024;
+  static const _overhead = 28;
+  static const _maxIndexSize = 8 * 1024 * 1024;
+  static Future<void> _tail = Future.value();
+
+  static const maxProjectNameLength = 60;
+  static const maxProjectPromptLength = 10000;
+  static const maxProjects = 60;
+  static const maxFiles = 240;
+  static const maxTotalBytes = 512 * 1024 * 1024;
+  static const maxFilesPerSend = 5;
+
+  static const _images = {'jpg', 'jpeg', 'png', 'gif', 'webp'};
+  static const _rich = {'pdf', 'doc', 'docx', 'ppt', 'pptx'};
+  static const supportedExtensions = {
+    ..._images,
+    ..._rich,
+    'txt',
+    'md',
+    'csv',
+    'json',
+    'html',
+    'py',
+    'dart',
+    'js',
+  };
+
+  static final _validId = RegExp(
+    r'^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$',
+  );
+  static final _badNameChars = RegExp(r'[<>:"/\\|?*\x00-\x1f\x7f]');
+
+  static bool isSupported(PlatformFile file) =>
+      (file.path != null || file.bytes != null || file.readStream != null) &&
+      _validFile(file.name, file.size);
+
+  static String _extension(String name) {
+    final end = name.lastIndexOf('.');
+    return end < 0 ? '' : name.substring(end + 1).toLowerCase();
+  }
+
+  static bool _validFile(String name, int length) {
+    final extension = _extension(name);
+    final limit = _images.contains(extension) || _rich.contains(extension)
+        ? 64
+        : 32;
+    return supportedExtensions.contains(extension) &&
+        length > 0 &&
+        length <= limit * 1024 * 1024;
+  }
+
+  static String _safeName(String raw) {
+    final clean = raw.replaceAll(_badNameChars, '_').trim();
+    final dot = clean.lastIndexOf('.');
+    final basename = dot > 0 ? clean.substring(0, dot) : '附件';
+    final clipped = String.fromCharCodes(basename.runes.take(100)).trim();
+    return '${clipped.isEmpty ? '附件' : clipped}.${_extension(clean)}';
+  }
+
+  Future<T> _withLock<T>(Future<T> Function() run) {
+    final operation = _tail.then((_) => run());
+    _tail = operation.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return operation;
+  }
+
+  Future<Directory> _workspaceDirectory() async =>
+      Directory(_child((await _supportDirectory()).path, _dirName));
+  Future<Directory> _stageDirectory() async =>
+      Directory(_child((await _temporaryDirectory()).path, _stageName));
+
+  static String _child(String path, String name) =>
+      '$path${Platform.pathSeparator}$name';
+  File _index(Directory home) => File(_child(home.path, _indexName));
+  File _blob(Directory home, String id) => File(_child(home.path, '$id.bin'));
+
+  Future<SecretKey> _key({required bool create}) async {
+    final secret = await _secureStorage.read(key: _keyName);
+    if (secret != null) {
+      try {
+        final key = base64Decode(secret);
+        if (key.length == 32) return SecretKey(key);
+      } on FormatException {
+        // Never replace a key that could be needed by existing data.
+      }
+      throw const WorkspaceException('无法读取资料库密钥');
+    }
+    if (!create) throw const WorkspaceException('资料库密钥已丢失');
+    final key = await _cipher.newSecretKey();
+    await _secureStorage.write(
+      key: _keyName,
+      value: base64Encode(await key.extractBytes()),
+    );
+    return key;
+  }
+
+  Future<WorkspaceSnapshot> read() =>
+      _withLock(() async => _readIndex(await _workspaceDirectory()));
+
+  Future<WorkspaceSnapshot> _readIndex(Directory home) async {
+    final index = _index(home);
+    if (!await index.exists()) return const WorkspaceSnapshot();
+    try {
+      final size = await index.length();
+      if (size < _overhead || size > _maxIndexSize)
+        throw const FormatException();
+      final encrypted = await index.readAsBytes();
+      final contents = await _cipher.decrypt(
+        SecretBox.fromConcatenation(encrypted, nonceLength: 12, macLength: 16),
+        secretKey: await _key(create: false),
+        aad: utf8.encode(_indexName),
+      );
+      final value = jsonDecode(utf8.decode(contents)) as Map<String, dynamic>;
+      if (value['version'] != 1) throw const FormatException();
+      final projects = (value['projects'] as List)
+          .map(
+            (entry) =>
+                ChatProject.fromJson(Map<String, dynamic>.from(entry as Map)),
+          )
+          .toList();
+      final files = (value['files'] as List)
+          .map(
+            (entry) =>
+                WorkspaceFile.fromJson(Map<String, dynamic>.from(entry as Map)),
+          )
+          .toList();
+      final projectIds = {for (final project in projects) project.id};
+      final fileIds = {for (final file in files) file.id};
+      if (projectIds.length != projects.length ||
+          fileIds.length != files.length ||
+          projects.length > maxProjects ||
+          files.length > maxFiles ||
+          projects.any(
+            (project) =>
+                !_validId.hasMatch(project.id) ||
+                project.name.trim().isEmpty ||
+                project.name.runes.length > maxProjectNameLength ||
+                project.systemPrompt.runes.length > maxProjectPromptLength,
+          ) ||
+          files.any(
+            (file) =>
+                !_validId.hasMatch(file.id) ||
+                (file.projectId != null &&
+                    !projectIds.contains(file.projectId)) ||
+                !_validFile(file.name, file.size) ||
+                _badNameChars.hasMatch(file.name),
+          ) ||
+          files.fold<int>(0, (bytes, entry) => bytes + entry.size) >
+              maxTotalBytes) {
+        throw const FormatException();
+      }
+      return WorkspaceSnapshot(
+        projects: List.unmodifiable(projects),
+        files: List.unmodifiable(files),
+      );
+    } on WorkspaceException {
+      rethrow;
+    } on Object {
+      throw const WorkspaceException('无法读取资料库');
+    }
+  }
+
+  Future<void> _writeIndex(
+    Directory home,
+    List<ChatProject> projects,
+    List<WorkspaceFile> files,
+  ) async {
+    await home.create(recursive: true);
+    final contents = jsonEncode({
+      'version': 1,
+      'projects': [for (final project in projects) project.toJson()],
+      'files': [for (final file in files) file.toJson()],
+    });
+    final content = await _cipher.encrypt(
+      utf8.encode(contents),
+      secretKey: await _key(create: !await _index(home).exists()),
+      aad: utf8.encode(_indexName),
+    );
+    final temp = File(_child(home.path, '${_indexName}.${_uuid.v4()}.part'));
+    try {
+      await temp.writeAsBytes(content.concatenation(), flush: true);
+      await temp.rename(_index(home).path);
+    } finally {
+      if (await temp.exists()) await _deleteFile(temp);
+    }
+  }
+
+  Future<ChatProject> saveProject({
+    String? id,
+    required String name,
+    String systemPrompt = '',
+  }) => _withLock(() async {
+    final title = name.replaceAll(RegExp(r'[\r\n\x00-\x1f]+'), ' ').trim();
+    final prompt = systemPrompt.trim();
+    if (title.isEmpty ||
+        title.runes.length > maxProjectNameLength ||
+        prompt.runes.length > maxProjectPromptLength) {
+      throw const WorkspaceException('名称或项目提示词超出限制');
+    }
+    final home = await _workspaceDirectory();
+    final state = await _readIndex(home);
+    if (id != null && state.project(id) == null) {
+      throw const WorkspaceException('项目不存在');
+    }
+    if (id == null && state.projects.length >= maxProjects) {
+      throw const WorkspaceException('项目数量已达上限');
+    }
+    final project = ChatProject(
+      id: id ?? _uuid.v4(),
+      name: title,
+      systemPrompt: prompt,
+    );
+    await _writeIndex(home, [
+      if (id == null) project,
+      for (final prior in state.projects)
+        if (prior.id == project.id) project else prior,
+    ], state.files);
+    return project;
+  });
+
+  Future<void> deleteProject(String id) => _withLock(() async {
+    final home = await _workspaceDirectory();
+    final state = await _readIndex(home);
+    if (state.project(id) == null) return;
+    await _writeIndex(
+      home,
+      state.projects.where((entry) => entry.id != id).toList(),
+      state.files.where((entry) => entry.projectId != id).toList(),
+    );
+    for (final file in state.files.where((entry) => entry.projectId == id)) {
+      await _deleteFile(_blob(home, file.id));
+    }
+  });
+
+  Future<WorkspaceFile> importFile(PlatformFile source, {String? projectId}) =>
+      _withLock(() async {
+        if (!isSupported(source)) throw const WorkspaceException('不支持该文件格式或大小');
+        final home = await _workspaceDirectory();
+        final state = await _readIndex(home);
+        if (projectId != null && state.project(projectId) == null) {
+          throw const WorkspaceException('项目不存在');
+        }
+        if (state.files.length >= maxFiles ||
+            source.size +
+                    state.files.fold<int>(
+                      0,
+                      (sum, current) => sum + current.size,
+                    ) >
+                maxTotalBytes) {
+          throw const WorkspaceException('资料库容量已达上限');
+        }
+        final entry = WorkspaceFile(
+          id: _uuid.v4(),
+          name: _safeName(source.name),
+          projectId: projectId,
+          size: source.size,
+          addedAt: DateTime.now().toUtc(),
+        );
+        await home.create(recursive: true);
+        final temp = File(_child(home.path, '${entry.id}.part'));
+        final target = _blob(home, entry.id);
+        try {
+          final secret = await _key(create: !await _index(home).exists());
+          await _writeBlob(source, entry, secret, temp);
+          await temp.rename(target.path);
+          try {
+            await _writeIndex(home, state.projects, [entry, ...state.files]);
+          } catch (_) {
+            await _deleteFile(target);
+            rethrow;
+          }
+        } finally {
+          if (await temp.exists()) await _deleteFile(temp);
+        }
+        return entry;
+      });
+
+  Future<void> removeFile(String id, {required String? projectId}) =>
+      _withLock(() async {
+        final home = await _workspaceDirectory();
+        final state = await _readIndex(home);
+        final file = state.files.where((entry) => entry.id == id).firstOrNull;
+        if (file == null) return;
+        // This is the file's owning workspace, not the workspace viewing it.
+        if (file.projectId != projectId)
+          throw const WorkspaceException('该资料不在当前范围内');
+        await _writeIndex(
+          home,
+          state.projects,
+          state.files.where((entry) => entry.id != id).toList(),
+        );
+        await _deleteFile(_blob(home, id));
+      });
+
+  /// Materializes only explicitly selected files visible to this conversation.
+  /// Files entered from a picker or the library never upload on their own.
+  Future<StagedWorkspaceFiles> stageFiles(
+    Iterable<String> ids, {
+    required String? projectId,
+  }) => _withLock(() async {
+    final unique = ids.toSet();
+    if (unique.isEmpty) return StagedWorkspaceFiles._(const [], null);
+    if (unique.length > maxFilesPerSend) {
+      throw const WorkspaceException('每次最多发送 5 个附件');
+    }
+    final home = await _workspaceDirectory();
+    final state = await _readIndex(home);
+    if (projectId != null && state.project(projectId) == null) {
+      throw const WorkspaceException('项目不存在');
+    }
+    final scoped = {
+      for (final item in state.filesFor(projectId)) item.id: item,
+    };
+    final selected = [
+      for (final id in unique)
+        scoped[id] ?? (throw const WorkspaceException('有资料已移除或不在当前范围内')),
+    ];
+    final secret = await _key(create: false);
+    final stageRoot = await _stageDirectory();
+    await stageRoot.create(recursive: true);
+    await _pruneStage(stageRoot, const Duration(hours: 12));
+    final stage = await stageRoot.createTemp('send-');
+    try {
+      final files = <PlatformFile>[];
+      for (final entry in selected) {
+        final target = File(
+          _child(stage.path, '${entry.id}.${entry.extension}'),
+        );
+        await _readBlob(_blob(home, entry.id), entry, secret, target);
+        files.add(
+          PlatformFile(
+            path: target.path,
+            name: entry.name,
+            size: entry.size,
+            identifier: entry.id,
+          ),
+        );
+      }
+      return StagedWorkspaceFiles._(List.unmodifiable(files), stage);
+    } on Object {
+      await StagedWorkspaceFiles._(const [], stage).dispose();
+      rethrow;
+    }
+  });
+
+  /// Runs on the app's next open in case it was killed during a send.
+  Future<void> purgeStagedFiles({
+    Duration maxAge = const Duration(hours: 12),
+  }) => _withLock(() async => _pruneStage(await _stageDirectory(), maxAge));
+
+  static Future<void> _pruneStage(Directory parent, Duration maxAge) async {
+    try {
+      if (!await parent.exists()) return;
+      final cutoff = DateTime.now().subtract(maxAge);
+      await for (final child in parent.list(followLinks: false)) {
+        if (child is Directory &&
+            child.path.split(Platform.pathSeparator).last.startsWith('send-') &&
+            (await child.stat()).modified.isBefore(cutoff)) {
+          await StagedWorkspaceFiles._(const [], child).dispose();
+        }
+      }
+    } on FileSystemException {
+      // Cleaning up a previous crash must not prevent the next send.
+    }
+  }
+
+  static Stream<List<int>> _source(PlatformFile source) {
+    if (source.bytes case final bytes?) return Stream.value(bytes);
+    if (source.path case final path?) return File(path).openRead();
+    if (source.readStream case final stream?) return stream;
+    throw const WorkspaceException('无法读取附件');
+  }
+
+  static List<int> _aad(WorkspaceFile item, int chunk, int bytes) =>
+      utf8.encode(
+        'file-v1:${item.id}:${item.projectId ?? ''}:${item.size}:$chunk:$bytes',
+      );
+
+  Future<void> _writeBlob(
+    PlatformFile source,
+    WorkspaceFile item,
+    SecretKey key,
+    File file,
+  ) async {
+    final target = await file.open(mode: FileMode.write);
+    var position = 0, used = 0, index = 0;
+    final buffer = Uint8List(_blockSize);
+    Future<void> emit() async {
+      final box = await _cipher.encrypt(
+        Uint8List.sublistView(buffer, 0, used),
+        secretKey: key,
+        aad: _aad(item, index++, used),
+      );
+      await target.writeFrom(box.concatenation());
+      used = 0;
+    }
+
+    try {
+      await for (final data in _source(source)) {
+        if (data.length > item.size - position) {
+          throw const WorkspaceException('文件大小已变化，请重新选择');
+        }
+        position += data.length;
+        for (var offset = 0; offset < data.length;) {
+          final available = _blockSize - used;
+          final count = data.length - offset < available
+              ? data.length - offset
+              : available;
+          buffer.setRange(used, used + count, data, offset);
+          used += count;
+          offset += count;
+          if (used == _blockSize) await emit();
+        }
+      }
+      if (position != item.size)
+        throw const WorkspaceException('文件大小已变化，请重新选择');
+      if (used != 0) await emit();
+      await target.flush();
+    } finally {
+      await target.close();
+    }
+  }
+
+  Future<void> _readBlob(
+    File file,
+    WorkspaceFile item,
+    SecretKey key,
+    File plain,
+  ) async {
+    RandomAccessFile? target;
+    RandomAccessFile? source;
+    try {
+      final expected =
+          item.size + ((item.size + _blockSize - 1) ~/ _blockSize) * _overhead;
+      if (await file.length() != expected) throw const FormatException();
+      source = await file.open();
+      target = await plain.open(mode: FileMode.write);
+      var count = 0;
+      for (var offset = 0; offset < item.size; offset += _blockSize) {
+        final remaining = item.size - offset;
+        final bytes = remaining < _blockSize ? remaining : _blockSize;
+        final encrypted = await source.read(bytes + _overhead);
+        if (encrypted.length != bytes + _overhead)
+          throw const FormatException();
+        final chunk = await _cipher.decrypt(
+          SecretBox.fromConcatenation(
+            encrypted,
+            nonceLength: 12,
+            macLength: 16,
+          ),
+          secretKey: key,
+          aad: _aad(item, count++, bytes),
+        );
+        await target.writeFrom(chunk);
+      }
+      await target.flush();
+    } on Object {
+      throw const WorkspaceException('资料缺失或已损坏');
+    } finally {
+      try {
+        await target?.close();
+      } finally {
+        await source?.close();
+      }
+    }
+  }
+
+  static Future<void> _deleteFile(File file) async {
+    try {
+      await file.delete();
+    } on FileSystemException {
+      // A stale encrypted blob is not presented or referenced by the index.
+    }
+  }
+}

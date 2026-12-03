@@ -62,8 +62,9 @@ class _GlassAppearanceSheetState extends State<GlassAppearanceSheet> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          // Loosen the stretching column's horizontal constraint for the handle.
           if (prism.ScaffoldSurface.of(context).hasDragHandle)
-            const prism.SheetDragHandle(),
+            const Center(child: prism.SheetDragHandle()),
           Padding(
             padding: const EdgeInsets.fromLTRB(18, 10, 10, 6),
             child: Row(

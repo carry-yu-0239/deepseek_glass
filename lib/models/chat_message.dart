@@ -109,6 +109,7 @@ class ChatSession {
     List<ChatMessage>? messages,
     this.name,
     this.parentId,
+    this.projectId,
     this.pinned = false,
     this.favorite = false,
     this.archived = false,
@@ -118,6 +119,7 @@ class ChatSession {
   final List<ChatMessage> messages;
   String? name;
   final String? parentId;
+  String? projectId;
   bool pinned, favorite, archived;
   String get title {
     if (name case final title? when title.trim().isNotEmpty) return title;
@@ -132,6 +134,7 @@ class ChatSession {
     'id': id,
     if (name != null) 'name': name,
     if (parentId != null) 'parentId': parentId,
+    if (projectId != null) 'projectId': projectId,
     if (pinned) 'pinned': true,
     if (favorite) 'favorite': true,
     if (archived) 'archived': true,
@@ -141,6 +144,7 @@ class ChatSession {
     id: json['id'] as String,
     name: json['name'] as String?,
     parentId: json['parentId'] as String?,
+    projectId: json['projectId'] as String?,
     pinned: json['pinned'] == true,
     favorite: json['favorite'] == true,
     archived: json['archived'] == true,

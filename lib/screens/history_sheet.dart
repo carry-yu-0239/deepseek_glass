@@ -206,6 +206,7 @@ class HistorySheet extends StatefulWidget {
     this.onChanged,
     this.onSelect,
     this.inline = false,
+    this.showHeading = true,
     this.generatingSessionIds = const {},
   });
   final List<ChatSession> sessions;
@@ -213,7 +214,7 @@ class HistorySheet extends StatefulWidget {
   final Future<void> Function(ChatSession session) rename, remove;
   final Future<void> Function(ChatSession session)? onChanged;
   final ValueChanged<ChatSession>? onSelect;
-  final bool inline;
+  final bool inline, showHeading;
   final Set<String> generatingSessionIds;
 
   @override
@@ -363,25 +364,28 @@ class HistorySheetState extends State<HistorySheet> {
       children: [
         if (!widget.inline && prism.ScaffoldSurface.of(context).hasDragHandle)
           const prism.SheetDragHandle(),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
-          child: Row(
-            children: [
-              Expanded(
-                child: Text(
-                  '对话历史',
-                  style: prism.AppTextStyle.title2.of(context),
+        if (widget.showHeading)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 8, 8),
+            child: Row(
+              children: [
+                Expanded(
+                  child: Text(
+                    '对话历史',
+                    style: prism.AppTextStyle.title2.of(context),
+                  ),
                 ),
-              ),
-              if (!widget.inline)
-                prism.IconButton(
-                  tooltip: '关闭',
-                  icon: const GlyphIcon(Glyphs.close),
-                  onPressed: () => Navigator.pop(context),
-                ),
-            ],
-          ),
-        ),
+                if (!widget.inline)
+                  prism.IconButton(
+                    tooltip: '关闭',
+                    icon: const GlyphIcon(Glyphs.close),
+                    onPressed: () => Navigator.pop(context),
+                  ),
+              ],
+            ),
+          )
+        else
+          const SizedBox(height: 8),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),
           child: prism.SearchField(hintText: '搜索对话', onChanged: _search),

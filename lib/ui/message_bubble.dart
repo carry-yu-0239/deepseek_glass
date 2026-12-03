@@ -154,6 +154,8 @@ class MessageBubbleState extends State<MessageBubble> {
     final caption = prism.AppTextStyle.caption1
         .of(context)
         .copyWith(color: scheme.onSurfaceVariant);
+    if (message.isUser && message.content.isEmpty)
+      return const SizedBox.shrink();
     if (message.isUser)
       return Align(
         alignment: Alignment.centerRight,
@@ -187,12 +189,6 @@ class MessageBubbleState extends State<MessageBubble> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          for (final file in message.attachments)
-                            Text(
-                              file,
-                              style: caption,
-                              overflow: TextOverflow.ellipsis,
-                            ),
                           if (message.content.isNotEmpty)
                             Text(
                               message.content,

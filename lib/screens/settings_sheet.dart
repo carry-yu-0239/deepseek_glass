@@ -140,15 +140,18 @@ class _SettingsSheetState extends State<SettingsSheet> {
           padding: const EdgeInsets.fromLTRB(22, 6, 12, 8),
           child: Row(
             children: [
-              Expanded(
-                child: Text(
-                  '设置',
-                  style: prism.AppTextStyle.title2.of(
-                    context,
-                    emphasized: true,
+              if (widget.inline)
+                const Spacer()
+              else
+                Expanded(
+                  child: Text(
+                    '设置',
+                    style: prism.AppTextStyle.title2.of(
+                      context,
+                      emphasized: true,
+                    ),
                   ),
                 ),
-              ),
               GlassChip(
                 label: _busy ? '保存中…' : '保存',
                 onTap: _busy ? null : _save,
@@ -315,6 +318,11 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       '阅读链接',
                       _draft.readLinks,
                       (value) => _change('readLinks', value),
+                    ),
+                    _toggle(
+                      '提示词预测',
+                      _draft.predictions,
+                      (value) => _change('predictions', value),
                     ),
                   ]),
                   const SizedBox(height: 10),
