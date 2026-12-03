@@ -34,6 +34,11 @@ class MessageBubbleState extends State<MessageBubble> {
   bool _showSources = false;
   bool _copied = false;
   Timer? _copyTimer;
+  List<Map<String, dynamic>>? _cachedBlocks;
+  List<String> _thoughts = const [];
+  String? _joinedThought;
+  bool _hasThought = false;
+  final _sources = <String, String>{};
   static const _readGlyph = Glyph([
     GlyphPath('M4 9 H8 L12 5 V19 L8 15 H4 Z', role: GlyphRole.line),
     GlyphPath('M15 9 Q18 12 15 15 M18 6 Q23 12 18 18', role: GlyphRole.line),
@@ -57,6 +62,85 @@ class MessageBubbleState extends State<MessageBubble> {
     });
   }
 
+  void _updateMetadata(List<Map<String, dynamic>> blocks) {
+    if (identical(blocks, _cachedBlocks)) return;
+    _cachedBlocks = blocks;
+    final nextThoughts = <String>[];
+    for (final block in blocks) {
+      if (block['type'] != 'thinking') continue;
+      if (block['thinking'] case final String text
+          when text.trim().isNotEmpty) {
+        nextThoughts.add(text);
+      }
+    }
+    if (nextThoughts.length != _thoughts.length ||
+        Iterable<int>.generate(
+          nextThoughts.length,
+        ).any((i) => _thoughts[i] != nextThoughts[i])) {
+      _joinedThought = null;
+      _thoughts = nextThoughts;
+    }
+    _hasThought = _thoughts.isNotEmpty;
+    _sources.clear();
+    void addSource(Object? value) {
+      if (value is! Map) return;
+      final url = value['url'];
+      if (url is! String) return;
+      final uri = Uri.tryParse(url);
+      if (uri == null || !uri.hasAuthority || !_urlSchemes.contains(uri.scheme))
+        return;
+      final document = value['content'];
+      final title =
+          value['title'] ?? (document is Map ? document['title'] : null);
+      _sources.putIfAbsent(
+        url,
+        () => title is String && title.trim().isNotEmpty ? title : uri.host,
+      );
+    }
+
+    for (final block in blocks) {
+      if (block['type'] == 'text' && block['citations'] is List) {
+        for (final source in block['citations'] as List) {
+          addSource(source);
+        }
+      }
+      if (block['type'] == 'web_search_tool_result' &&
+          block['content'] is List) {
+        for (final source in block['content'] as List) {
+          addSource(source);
+        }
+      }
+      if (block['type'] == 'web_fetch_tool_result') addSource(block['content']);
+    }
+  }
+
+  Future<void> _userActions(ChatMessage message) async {
+    final selection = await prism.showFloatingDialog<String>(
+      context: context,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          prism.TextButton(
+            onPressed: () => Navigator.pop(context, 'copy'),
+            child: const Text('复制提问'),
+          ),
+          if (widget.onEdit != null)
+            prism.TextButton(
+              onPressed: () => Navigator.pop(context, 'edit'),
+              child: const Text('编辑提问'),
+            ),
+        ],
+      ),
+    );
+    if (!mounted) return;
+    if (selection == 'copy') {
+      await _copy(message.content);
+    } else if (selection == 'edit') {
+      widget.onEdit?.call();
+    }
+  }
+
   @override
   void dispose() {
     _copyTimer?.cancel();
@@ -78,42 +162,54 @@ class MessageBubbleState extends State<MessageBubble> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
-              prism.LiquidGlass(
-                style: prism.LiquidGlassStyle.lerp(
-                  prism.LiquidGlassStyle.regular(scheme),
-                  prism.LiquidGlassStyle.tinted(scheme, scheme.primary),
-                  .24,
-                ),
-                borderRadius: prism.AppRadius.lg,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 15,
-                    vertical: 11,
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      for (final file in message.attachments)
-                        Text(
-                          file,
-                          style: caption,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      if (message.content.isNotEmpty)
-                        Text(
-                          message.content,
-                          style: GlassAppearanceScope.of(context)
-                              .applyReadingTypography(
-                                prism.AppTextStyle.body
-                                    .of(context)
-                                    .copyWith(color: scheme.onSurface),
-                              ),
-                        ),
-                    ],
+              Semantics(
+                onLongPress: message.content.isEmpty
+                    ? null
+                    : () => _userActions(message),
+                child: GestureDetector(
+                  excludeFromSemantics: true,
+                  onLongPress: message.content.isEmpty
+                      ? null
+                      : () => _userActions(message),
+                  child: prism.LiquidGlass(
+                    style: prism.LiquidGlassStyle.lerp(
+                      prism.LiquidGlassStyle.regular(scheme),
+                      prism.LiquidGlassStyle.tinted(scheme, scheme.primary),
+                      .24,
+                    ),
+                    borderRadius: prism.AppRadius.lg,
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 15,
+                        vertical: 11,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          for (final file in message.attachments)
+                            Text(
+                              file,
+                              style: caption,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          if (message.content.isNotEmpty)
+                            Text(
+                              message.content,
+                              style: GlassAppearanceScope.of(context)
+                                  .applyReadingTypography(
+                                    prism.AppTextStyle.body
+                                        .of(context)
+                                        .copyWith(color: scheme.onSurface),
+                                  ),
+                            ),
+                        ],
+                      ),
+                    ),
                   ),
                 ),
               ),
+              if (_copied) Text('已复制', style: caption),
               if (widget.onEdit != null)
                 prism.IconButton(
                   tooltip: '编辑提问',
@@ -127,42 +223,12 @@ class MessageBubbleState extends State<MessageBubble> {
     final generating =
         message.status == MessageStatus.pending ||
         message.status == MessageStatus.streaming;
-    final thought = message.blocks
-        .where((b) => b['type'] == 'thinking')
-        .map((b) => b['thinking']?.toString() ?? '')
-        .where((text) => text.trim().isNotEmpty)
-        .join('\n\n');
-    final sources = <String, String>{};
-    void addSource(Object? value) {
-      if (value is! Map) return;
-      final url = value['url'];
-      if (url is! String) return;
-      final uri = Uri.tryParse(url);
-      if (uri == null || !uri.hasAuthority || !_urlSchemes.contains(uri.scheme))
-        return;
-      final document = value['content'];
-      final title =
-          value['title'] ?? (document is Map ? document['title'] : null);
-      sources.putIfAbsent(
-        url,
-        () => title is String && title.trim().isNotEmpty ? title : uri.host,
-      );
-    }
-
-    for (final block in message.blocks) {
-      if (block['type'] == 'text' && block['citations'] is List) {
-        for (final source in block['citations'] as List) {
-          addSource(source);
-        }
-      }
-      if (block['type'] == 'web_search_tool_result' &&
-          block['content'] is List) {
-        for (final source in block['content'] as List) {
-          addSource(source);
-        }
-      }
-      if (block['type'] == 'web_fetch_tool_result') addSource(block['content']);
-    }
+    _updateMetadata(message.blocks);
+    final hasThought = _hasThought;
+    final thought = _showThinking && hasThought
+        ? (_joinedThought ??= _thoughts.join('\n\n'))
+        : '';
+    final sources = _sources;
     return Padding(
       padding: const EdgeInsets.only(bottom: 23),
       child: Column(
@@ -194,7 +260,7 @@ class MessageBubbleState extends State<MessageBubble> {
             ],
           ),
           const SizedBox(height: 8),
-          if (thought.isNotEmpty) ...[
+          if (hasThought) ...[
             _ReasoningPane(
               text: thought,
               expanded: _showThinking,

@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/widgets.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
@@ -10,34 +12,189 @@ import '../ui/glass_controls.dart';
 
 enum HistoryFilter { chats, favorites, archive }
 
+enum HistoryDateGroup {
+  pinned('置顶'),
+  today('今天'),
+  yesterday('昨天'),
+  recent('近 7 天'),
+  earlier('更早');
+
+  const HistoryDateGroup(this.label);
+  final String label;
+}
+
+typedef HistoryGroup = ({HistoryDateGroup group, List<ChatSession> chats});
+
+/// Keeps an index local to the history view. Empty searches never normalize
+/// message bodies; later queries reuse lowercase text unless that message was
+/// edited or received more streaming text.
+class HistoryIndex {
+  final _messageText = Expando<({String raw, String normalized})>();
+  final _results = <(HistoryFilter, String), List<ChatSession>>{};
+  final _presentations = Expando<({Object signature, String preview})>();
+  var _sessions = <ChatSession>[];
+  var _revisions = <Object>[];
+  (HistoryFilter, String, int)? _sectionKey;
+  var _sections = <HistoryGroup>[];
+
+  void update(List<ChatSession> sessions) {
+    // Chat history edits create new branches. For a live transcript, only the
+    // last message can change in-place; appends/replacements change this stamp.
+    final stamps = [
+      for (final session in sessions)
+        (
+          session,
+          session.name,
+          session.pinned,
+          session.favorite,
+          session.archived,
+          session.messages.length,
+          session.messages.firstOrNull,
+          session.messages.lastOrNull,
+          session.messages.lastOrNull?.content,
+        ),
+    ];
+    if (stamps.length == _revisions.length &&
+        Iterable<int>.generate(
+          stamps.length,
+        ).every((i) => stamps[i] == _revisions[i])) {
+      return;
+    }
+    _sessions = List.of(sessions);
+    _revisions = stamps;
+    _results.clear();
+    _sectionKey = null;
+  }
+
+  List<ChatSession> matches(HistoryFilter filter, String search) {
+    final query = search.trim().toLowerCase();
+    final key = (filter, query);
+    final cached = _results.remove(key);
+    if (cached != null) {
+      _results[key] = cached;
+      return cached;
+    }
+    final included = _sessions.where((session) {
+      final visible = switch (filter) {
+        HistoryFilter.chats => !session.archived,
+        HistoryFilter.favorites => session.favorite && !session.archived,
+        HistoryFilter.archive => session.archived,
+      };
+      if (!visible) return false;
+      return query.isEmpty ||
+          session.title.toLowerCase().contains(query) ||
+          session.messages.any(
+            (message) =>
+                _normalized(message).contains(query) ||
+                message.attachments.any(
+                  (name) => name.toLowerCase().contains(query),
+                ),
+          );
+    });
+    final pinned = <ChatSession>[], other = <ChatSession>[];
+    for (final session in included) {
+      (session.pinned ? pinned : other).add(session);
+    }
+    final result = List<ChatSession>.unmodifiable([...pinned, ...other]);
+    // Bound retained result lists even when typing many distinct queries.
+    if (_results.length >= 8) _results.remove(_results.keys.first);
+    return _results[key] = result;
+  }
+
+  String _normalized(ChatMessage message) {
+    final content = message.content;
+    final cached = _messageText[message];
+    if (cached != null && cached.raw == content) return cached.normalized;
+    final normalized = content.toLowerCase();
+    _messageText[message] = (raw: content, normalized: normalized);
+    return normalized;
+  }
+
+  String preview(ChatSession session) {
+    final last = session.messages.lastOrNull;
+    final stamp = (session.messages.length, last, last?.content);
+    final cached = _presentations[session];
+    if (cached != null && cached.signature == stamp) return cached.preview;
+    var result = '';
+    for (final message in session.messages.reversed) {
+      final raw = message.content.trimLeft();
+      if (raw.isNotEmpty) {
+        result = String.fromCharCodes(
+          raw.runes.take(180),
+        ).replaceAll(_spacing, ' ').trim();
+        break;
+      }
+      if (message.attachments.isNotEmpty) {
+        result = '附件 · ${message.attachments.first}';
+        break;
+      }
+    }
+    _presentations[session] = (signature: stamp, preview: result);
+    return result;
+  }
+
+  List<HistoryGroup> sections(
+    HistoryFilter filter,
+    String search,
+    DateTime now,
+  ) {
+    final query = search.trim().toLowerCase();
+    final key = (filter, query, _day(now).millisecondsSinceEpoch);
+    if (_sectionKey == key) return _sections;
+    final buckets = <HistoryDateGroup, List<ChatSession>>{};
+    for (final session in matches(filter, query)) {
+      final date = session.messages.lastOrNull?.createdAt;
+      final elapsed = date == null ? 0 : _daysBetween(now, date);
+      final group = session.pinned
+          ? HistoryDateGroup.pinned
+          : switch (elapsed) {
+              <= 0 => HistoryDateGroup.today,
+              1 => HistoryDateGroup.yesterday,
+              <= 6 => HistoryDateGroup.recent,
+              _ => HistoryDateGroup.earlier,
+            };
+      (buckets[group] ??= []).add(session);
+    }
+    List<ChatSession> newestFirst(List<ChatSession> chats) {
+      final ordered = chats.indexed.toList();
+      ordered.sort((a, b) {
+        final aTime = a.$2.messages.lastOrNull?.createdAt;
+        final bTime = b.$2.messages.lastOrNull?.createdAt;
+        final order = switch ((aTime, bTime)) {
+          (null, null) => 0,
+          (null, _) => -1,
+          (_, null) => 1,
+          (final a?, final b?) => b.compareTo(a),
+        };
+        return order == 0 ? a.$1.compareTo(b.$1) : order;
+      });
+      return List.unmodifiable(ordered.map((entry) => entry.$2));
+    }
+
+    _sectionKey = key;
+    return _sections = List.unmodifiable([
+      for (final group in HistoryDateGroup.values)
+        if (buckets[group] case final chats?)
+          (group: group, chats: newestFirst(chats)),
+    ]);
+  }
+
+  static final _spacing = RegExp(r'\s+');
+
+  static DateTime _day(DateTime time) {
+    final local = time.toLocal();
+    return DateTime.utc(local.year, local.month, local.day);
+  }
+
+  static int _daysBetween(DateTime now, DateTime date) =>
+      _day(now).difference(_day(date)).inDays;
+}
+
 List<ChatSession> visibleHistory(
   List<ChatSession> sessions,
   HistoryFilter filter,
   String search,
-) {
-  final query = search.trim().toLowerCase();
-  final matches = sessions.where((session) {
-    final included = switch (filter) {
-      HistoryFilter.chats => !session.archived,
-      HistoryFilter.favorites => session.favorite && !session.archived,
-      HistoryFilter.archive => session.archived,
-    };
-    if (!included) return false;
-    return query.isEmpty ||
-        session.title.toLowerCase().contains(query) ||
-        session.messages.any(
-          (message) =>
-              message.content.toLowerCase().contains(query) ||
-              message.attachments.any(
-                (name) => name.toLowerCase().contains(query),
-              ),
-        );
-  }).toList();
-  return [
-    ...matches.where((chat) => chat.pinned),
-    ...matches.where((chat) => !chat.pinned),
-  ];
-}
+) => (HistoryIndex()..update(sessions)).matches(filter, search);
 
 class HistorySheet extends StatefulWidget {
   const HistorySheet({
@@ -64,10 +221,47 @@ class HistorySheet extends StatefulWidget {
 }
 
 class HistorySheetState extends State<HistorySheet> {
+  final _index = HistoryIndex();
+  List<HistoryGroup>? _lastSections;
+  var _rows = <Object>[];
+  static const _searchDelay = Duration(milliseconds: 220);
   String _query = '';
+  Timer? _searchTimer;
   String? _notice;
   String? _sharingId, _changingId;
   HistoryFilter _filter = HistoryFilter.chats;
+
+  @override
+  void dispose() {
+    _searchTimer?.cancel();
+    super.dispose();
+  }
+
+  void _search(String input) {
+    _searchTimer?.cancel();
+    final query = input.trim();
+    if (query.isEmpty) {
+      // Native clear should restore the list immediately.
+      if (_query.isNotEmpty) setState(() => _query = '');
+      return;
+    }
+    if (query == _query) return;
+    _searchTimer = Timer(_searchDelay, () {
+      if (mounted) setState(() => _query = query);
+    });
+  }
+
+  static String _timeLabel(DateTime now, DateTime value) {
+    final date = value.toLocal();
+    final current = now.toLocal();
+    if (HistoryIndex._daysBetween(now, date) == 0) {
+      final hour = date.hour.toString().padLeft(2, '0');
+      final minute = date.minute.toString().padLeft(2, '0');
+      return '$hour:$minute';
+    }
+    if (date.year == current.year) return '${date.month}月${date.day}日';
+    return '${date.year}/${date.month}/${date.day}';
+  }
 
   Future<void> _toggle(ChatSession session, VoidCallback action) async {
     if (_changingId != null) return;
@@ -154,7 +348,16 @@ class HistorySheetState extends State<HistorySheet> {
   @override
   Widget build(BuildContext context) {
     final scheme = prism.Theme.of(context).colorScheme;
-    final entries = visibleHistory(widget.sessions, _filter, _query);
+    final now = DateTime.now();
+    _index.update(widget.sessions);
+    final sections = _index.sections(_filter, _query, now);
+    if (!identical(_lastSections, sections)) {
+      _lastSections = sections;
+      _rows = [
+        for (final section in sections) ...[section.group, ...section.chats],
+      ];
+    }
+    final entries = _rows;
     return Column(
       mainAxisSize: widget.inline ? MainAxisSize.max : MainAxisSize.min,
       children: [
@@ -181,10 +384,7 @@ class HistorySheetState extends State<HistorySheet> {
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: prism.SearchField(
-            hintText: '搜索对话',
-            onChanged: (query) => setState(() => _query = query),
-          ),
+          child: prism.SearchField(hintText: '搜索对话', onChanged: _search),
         ),
         const SizedBox(height: 8),
         Padding(
@@ -211,89 +411,126 @@ class HistorySheetState extends State<HistorySheet> {
         Flexible(
           fit: widget.inline ? FlexFit.tight : FlexFit.loose,
           child: prism.PrismListView(
-            shrinkWrap: !widget.inline,
+            shrinkWrap: !widget.inline && entries.length <= 8,
             padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
             itemCount: entries.length,
             itemBuilder: (_, index) {
-              final session = entries[index];
+              final entry = entries[index];
+              if (entry is HistoryDateGroup) {
+                return Padding(
+                  key: ValueKey(entry),
+                  padding: const EdgeInsets.fromLTRB(12, 9, 12, 5),
+                  child: Semantics(
+                    header: true,
+                    child: Text(
+                      entry.label,
+                      style: prism.AppTextStyle.caption1
+                          .of(context, emphasized: true)
+                          .copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                  ),
+                );
+              }
+              final session = entry as ChatSession;
               final selected = session.id == widget.active.id;
-              return Column(
-                key: ValueKey(session.id),
-                children: [
-                  Row(
+              final preview = _index.preview(session);
+              final timestamp = session.messages.lastOrNull?.createdAt;
+              final generating = widget.generatingSessionIds.contains(
+                session.id,
+              );
+              final row = prism.PressSurface(
+                fill: selected
+                    ? scheme.primary.withValues(alpha: .12)
+                    : prism.Colors.transparent,
+                shape: prism.AppShape.md,
+                selected: selected,
+                onPressed: () {
+                  final select = widget.onSelect;
+                  if (select != null) {
+                    select(session);
+                  } else {
+                    Navigator.pop(context, session);
+                  }
+                },
+                child: prism.ListRow(
+                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  horizontalTitleGap: 8,
+                  title: Row(
                     children: [
+                      if (session.pinned) ...[
+                        GlyphIcon(
+                          _HistoryGlyphs.pin,
+                          size: 15,
+                          color: scheme.primary,
+                        ),
+                        const SizedBox(width: 5),
+                      ],
+                      if (session.favorite) ...[
+                        GlyphIcon(
+                          _HistoryGlyphs.star,
+                          size: 15,
+                          color: scheme.primary,
+                        ),
+                        const SizedBox(width: 5),
+                      ],
                       Expanded(
-                        child: prism.PressSurface(
-                          fill: selected
-                              ? scheme.primary.withValues(alpha: .12)
-                              : prism.Colors.transparent,
-                          shape: prism.AppShape.md,
-                          selected: selected,
-                          onPressed: () {
-                            final select = widget.onSelect;
-                            if (select != null) {
-                              select(session);
-                            } else {
-                              Navigator.pop(context, session);
-                            }
-                          },
-                          child: prism.ListRow(
-                            title: Row(
-                              children: [
-                                if (session.pinned) ...[
-                                  GlyphIcon(
-                                    _HistoryGlyphs.pin,
-                                    size: 16,
-                                    color: scheme.primary,
-                                  ),
-                                  const SizedBox(width: 6),
-                                ],
-                                if (session.favorite) ...[
-                                  GlyphIcon(
-                                    _HistoryGlyphs.star,
-                                    size: 16,
-                                    color: scheme.primary,
-                                  ),
-                                  const SizedBox(width: 6),
-                                ],
-                                Expanded(
-                                  child: Text(
-                                    session.title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                  ),
-                                ),
-                                if (widget.generatingSessionIds.contains(
-                                  session.id,
-                                )) ...[
-                                  const SizedBox(width: 6),
-                                  const prism.ActivityIndicator(
-                                    size: 16,
-                                    semanticLabel: '正在生成',
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
+                        child: Text(
+                          session.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                      if (_sharingId == session.id)
-                        const Padding(
-                          padding: EdgeInsets.all(12),
-                          child: prism.ActivityIndicator(
-                            size: 19,
-                            semanticLabel: '正在导出',
-                          ),
-                        )
-                      else
-                        GlassActionMenu(
-                          buttonKey: ValueKey('chat-options-${session.id}'),
-                          tooltip: '对话选项',
-                          items: _actions(session),
+                      if (generating) ...[
+                        const SizedBox(width: 6),
+                        const prism.ActivityIndicator(
+                          size: 16,
+                          semanticLabel: '正在生成',
                         ),
+                      ],
                     ],
                   ),
-                ],
+                  subtitle: preview.isEmpty
+                      ? null
+                      : Text(
+                          preview,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                  trailing: timestamp == null
+                      ? null
+                      : Text(_timeLabel(now, timestamp)),
+                ),
+              );
+              return Padding(
+                key: ValueKey(session.id),
+                padding: const EdgeInsets.only(bottom: 3),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: selected
+                          ? prism.LiquidGlass(
+                              style: prism.LiquidGlassStyle.regular(scheme),
+                              borderRadius: prism.AppRadius.md,
+                              child: row,
+                            )
+                          : row,
+                    ),
+                    if (_sharingId == session.id)
+                      const Padding(
+                        padding: EdgeInsets.all(12),
+                        child: prism.ActivityIndicator(
+                          size: 19,
+                          semanticLabel: '正在导出',
+                        ),
+                      )
+                    else
+                      GlassActionMenu(
+                        buttonKey: ValueKey('chat-options-${session.id}'),
+                        tooltip: '对话选项',
+                        items: _actions(session),
+                      ),
+                  ],
+                ),
               );
             },
           ),
@@ -335,7 +572,12 @@ class HistorySheetState extends State<HistorySheet> {
       prism.PopupMenuItem(
         label: '重命名',
         glyph: ChatGlyphs.edit,
-        onPressed: enabled ? () => widget.rename(session) : null,
+        onPressed: enabled
+            ? () async {
+                await widget.rename(session);
+                if (mounted) setState(() {});
+              }
+            : null,
       ),
       prism.PopupMenuItem(
         label: '导出',
@@ -354,7 +596,10 @@ class HistorySheetState extends State<HistorySheet> {
         danger: true,
         section: const prism.PopupMenuSection(),
         onPressed: enabled && !widget.generatingSessionIds.contains(session.id)
-            ? () => widget.remove(session)
+            ? () async {
+                await widget.remove(session);
+                if (mounted) setState(() {});
+              }
             : null,
       ),
     ];

@@ -1,11 +1,22 @@
+import 'package:deepseek_glass/l10n.dart';
 import 'package:deepseek_glass/ui/composer_send_control.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:prism_ui/l10n.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 const _button = ValueKey('compose-control');
+
+class _TestLocalizationsDelegate extends GlassLocalizationsDelegate {
+  const _TestLocalizationsDelegate();
+
+  @override
+  Future<UiLocalizations> load(Locale locale) =>
+      SynchronousFuture(GlassLocalizations());
+}
 
 Widget stage({
   required ValueChanged<ComposerSendMode> send,
@@ -14,13 +25,25 @@ Widget stage({
   bool enabled = true,
   bool recording = false,
   bool reducedMotion = false,
+  double textScale = 1,
   VoidCallback? stop,
 }) {
   return prism.PrismApp(
-    builder: (context, child) => MediaQuery(
-      data: MediaQuery.of(context).copyWith(disableAnimations: reducedMotion),
-      child: child!,
-    ),
+    localizationsDelegates: const [_TestLocalizationsDelegate()],
+    builder: (context, child) {
+      final media = MediaQuery.of(context);
+      return prism.ViewScope(
+        size: media.size,
+        isMobile: media.size.width < 760,
+        child: MediaQuery(
+          data: media.copyWith(
+            disableAnimations: reducedMotion,
+            textScaler: TextScaler.linear(textScale),
+          ),
+          child: child!,
+        ),
+      );
+    },
     home: ColoredBox(
       color: const Color(0xFFF3F5FE),
       child: Align(
@@ -183,6 +206,93 @@ void main() {
     await tester.pumpAndSettle();
     expect(sent, [ComposerSendMode.webOnly]);
   });
+
+  for (final textScale in [1.0, 1.8]) {
+    testWidgets(
+      'short viewport at $textScale uses 48dp tap rows without sending on release',
+      (tester) async {
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = const Size(360, 244);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final sent = <ComposerSendMode>[];
+        await tester.pumpWidget(
+          stage(
+            send: sent.add,
+            voice: () {},
+            textScale: textScale,
+            reducedMotion: textScale > 1,
+          ),
+        );
+        final gesture = await tester.startGesture(
+          tester.getCenter(find.byKey(_button)),
+        );
+        await tester.pump(kLongPressTimeout + const Duration(milliseconds: 10));
+        // The opening touch does not meet an actionable row on release.
+        expect(
+          find.byKey(const ValueKey('compose-mode-selector')),
+          findsNothing,
+        );
+        expect(sent, isEmpty);
+        await gesture.moveTo(const Offset(120, 95));
+        await gesture.up();
+        await tester.pumpAndSettle();
+        final selector = find.byKey(const ValueKey('compose-mode-selector'));
+        expect(selector, findsOneWidget);
+        expect(sent, isEmpty);
+        for (var index = 0; index < 4; index++) {
+          final row = find.byKey(ValueKey('compose-mode-row-$index'));
+          expect(tester.getSize(row).height, greaterThanOrEqualTo(48));
+        }
+        final economy = find.text('节省');
+        await tester.ensureVisible(economy);
+        await tester.pumpAndSettle();
+        await tester.tap(economy);
+        await tester.pumpAndSettle();
+        expect(sent, [ComposerSendMode.economy]);
+        expect(selector, findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets(
+    'compact chooser cancel, and input becoming unavailable never sends',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(360, 244);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final sent = <ComposerSendMode>[];
+      await tester.pumpWidget(stage(send: sent.add, voice: () {}));
+
+      Future<void> open() async {
+        await tester.longPress(find.byKey(_button));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('compose-mode-selector')),
+          findsOneWidget,
+        );
+      }
+
+      await open();
+      final cancel = find.text('取消发送');
+      await tester.ensureVisible(cancel);
+      await tester.pumpAndSettle();
+      await tester.tap(cancel);
+      await tester.pumpAndSettle();
+      expect(sent, isEmpty);
+
+      await open();
+      await tester.pumpWidget(
+        stage(send: sent.add, voice: () {}, enabled: false),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('compose-mode-selector')), findsNothing);
+      expect(sent, isEmpty);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('a mode menu is removed when no longer ready or disposed', (
     tester,

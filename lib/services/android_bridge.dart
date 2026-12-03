@@ -43,12 +43,50 @@ class AndroidIncomingShare {
   }
 }
 
+/// One local microphone measurement. This contains no reconstructible audio.
+class AndroidRecordingFrame {
+  const AndroidRecordingFrame({
+    required this.elapsed,
+    required this.level,
+    required this.ended,
+  });
+
+  /// Time represented by complete PCM samples actually captured.
+  final Duration elapsed;
+
+  /// RMS energy mapped from -60...0 dBFS to 0...1.
+  final double level;
+
+  /// The microphone stopped (e.g. activity backgrounded or duration limit).
+  /// A completed WAV is still local until the user chooses to finish or cancel.
+  final bool ended;
+
+  static AndroidRecordingFrame? fromPlatform(Object? payload) {
+    if (payload is! Map) return null;
+    final milliseconds = payload['elapsedMs'];
+    final level = payload['level'];
+    if (milliseconds is! int ||
+        milliseconds < 0 ||
+        level is! num ||
+        !level.isFinite) {
+      return null;
+    }
+    return AndroidRecordingFrame(
+      elapsed: Duration(milliseconds: milliseconds),
+      level: level.clamp(0.0, 1.0).toDouble(),
+      ended: payload['ended'] == true,
+    );
+  }
+}
+
 class AndroidBridge {
   AndroidBridge._();
 
   static const _channel = MethodChannel('glassseek/android');
   static final _shares = StreamController<AndroidIncomingShare>.broadcast();
   static final _sessions = StreamController<String>.broadcast();
+  static final _recordingFrames =
+      StreamController<AndroidRecordingFrame>.broadcast();
   static final _lastProgress = <String, DateTime>{};
   static bool _listening = false;
   static bool _reading = false;
@@ -67,6 +105,11 @@ class AndroidBridge {
     return _sessions.stream;
   }
 
+  static Stream<AndroidRecordingFrame> get recordingFrames {
+    if (available) _listen();
+    return _recordingFrames.stream;
+  }
+
   static void _listen() {
     if (_listening) return;
     _listening = true;
@@ -78,6 +121,10 @@ class AndroidBridge {
           final session = await takeOpenSession();
           if (session != null) _sessions.add(session);
         }
+      } else if (call.method == 'recordingFrame' &&
+          _recordingFrames.hasListener) {
+        final frame = AndroidRecordingFrame.fromPlatform(call.arguments);
+        if (frame != null) _recordingFrames.add(frame);
       }
     });
   }
@@ -181,7 +228,10 @@ class AndroidBridge {
     }
   }
 
-  static Future<void> startRecording() => _audio('startRecording');
+  static Future<void> startRecording() {
+    if (available) _listen();
+    return _audio('startRecording');
+  }
 
   static Future<String?> finishRecording() async {
     if (!available) return null;

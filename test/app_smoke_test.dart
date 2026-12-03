@@ -44,9 +44,14 @@ void main() {
       expect(find.byKey(const ValueKey('send-stop')), findsOneWidget);
       expect(tester.takeException(), isNull);
 
-      await tester.tap(find.byKey(const ValueKey('history')));
+      final dock = find.byKey(const ValueKey('native-chat-dock'));
+      FocusManager.instance.primaryFocus?.unfocus();
       await tester.pumpAndSettle();
-      expect(find.text('对话历史'), findsOneWidget);
+      await tester.tap(
+        find.descendant(of: dock, matching: find.text('历史')).first,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('对话历史'), findsWidgets);
       expect(find.byType(prism.ListRow), findsWidgets);
       await tester.tap(
         find.descendant(
@@ -57,7 +62,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
 
-      await tester.tap(find.byKey(const ValueKey('settings')));
+      await tester.tap(
+        find.descendant(of: dock, matching: find.text('设置')).first,
+      );
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(find.text('生成'), findsOneWidget);

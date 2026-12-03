@@ -27,6 +27,7 @@ Widget _host(
   String text, {
   bool streaming = false,
   bool reducedMotion = false,
+  bool tickerEnabled = true,
   WidgetBuilder? content,
   GlassAppearanceController? appearance,
 }) {
@@ -45,15 +46,18 @@ Widget _host(
         data: MediaQuery.of(context).copyWith(disableAnimations: reducedMotion),
         child: material.Theme(
           data: material.ThemeData(),
-          child: SingleChildScrollView(
-            child:
-                content?.call(context) ??
-                RichReply(
-                  text: text,
-                  scheme: prism.Theme.of(context).colorScheme,
-                  streaming: streaming,
-                  onOpen: (_) {},
-                ),
+          child: TickerMode(
+            enabled: tickerEnabled,
+            child: SingleChildScrollView(
+              child:
+                  content?.call(context) ??
+                  RichReply(
+                    text: text,
+                    scheme: prism.Theme.of(context).colorScheme,
+                    streaming: streaming,
+                    onOpen: (_) {},
+                  ),
+            ),
           ),
         ),
       ),
@@ -212,7 +216,7 @@ A[开始] --> B{判断}
       expect(rendered(), [start]);
       await tester.pumpWidget(_host(full, streaming: true));
       expect(rendered(), [start]);
-      await tester.pump(const Duration(milliseconds: 25));
+      await tester.pump(const Duration(milliseconds: 33));
       final partial = rendered().single;
       expect(partial.length, greaterThan(start.length));
       expect(partial, isNot(full));
@@ -343,4 +347,123 @@ A[开始] --> B{判断}
       expect(tester.takeException(), isNull);
     },
   );
+  test(
+    'Streaming parser freezes old blocks and bounds the parsed append tail',
+    () {
+      final parser = StreamingReplyParts();
+      final source = List.generate(
+        500,
+        (i) => 'Paragraph $i: Mandarin 中文。',
+      ).join('\n\n');
+      final before = parser.update(source);
+      final after = parser.update('$source\n\nA new packet.');
+      expect(after.first, same(before.first));
+      expect(after.last.text, 'A new packet.');
+      expect(
+        parser.parsedUnits,
+        lessThanOrEqualTo(StreamingReplyParts.maxParseUnits),
+      );
+      expect(
+        parser.update('A replaced draft.').single.text,
+        'A replaced draft.',
+      );
+    },
+  );
+
+  test(
+    'An oversized literal preview is safe and the final code is fully parsed',
+    () {
+      final parser = StreamingReplyParts();
+      final code = List.generate(1100, (i) => 'line $i with 😀').join('\n');
+      final stream = '\`\`\`dart\n$code';
+      final parts = parser.update(stream);
+      expect(parts.every((part) => part.kind == ReplyPartKind.literal), isTrue);
+      expect(parts.map((part) => part.text).join(), stream);
+      expect(
+        parts.every(
+          (part) => part.text.length <= StreamingReplyParts.maxParseUnits,
+        ),
+        isTrue,
+      );
+      final completed = '$stream\n\`\`\`';
+      final preview = parser.update(completed);
+      expect(parser.parsedUnits, 0);
+      expect(preview.first, same(parts.first));
+      final parsed = splitRichReply(completed).single;
+      expect(parsed.kind, ReplyPartKind.code);
+      expect(parsed.text, code);
+      expect(parsed.closed, isTrue);
+    },
+  );
+
+  testWidgets('Hidden reply stops frame reveals and catches up on return', (
+    tester,
+  ) async {
+    const early = 'Brief first paragraph';
+    const full =
+        '$early and a newer unrendered packet reaches the hidden pane.';
+    MarkdownBody body() =>
+        tester.widget<MarkdownBody>(find.byType(MarkdownBody));
+
+    await tester.pumpWidget(_host(early, streaming: true, reducedMotion: true));
+    await tester.pumpAndSettle();
+    expect(body().data, early);
+    await tester.pumpWidget(_host(full, streaming: true, tickerEnabled: false));
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(body().data, early);
+    await tester.pumpWidget(_host(full, streaming: true));
+    await tester.pumpAndSettle();
+    expect(body().data, full);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('Huge code uses a bounded lazy viewport and copies every line', (
+    tester,
+  ) async {
+    String? copied;
+    tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+      SystemChannels.platform,
+      (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copied = (call.arguments as Map)['text'] as String?;
+        }
+        return null;
+      },
+    );
+    addTearDown(
+      () => tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        null,
+      ),
+    );
+    final source = List.generate(
+      450,
+      (index) => 'final value$index = $index;',
+    ).join('\n');
+    await tester.pumpWidget(
+      _host('\`\`\`dart\n$source\n\`\`\`', reducedMotion: true),
+    );
+    await tester.pumpAndSettle();
+    final viewport = find.byKey(const ValueKey('lazy-code-viewport'));
+    expect(viewport, findsOneWidget);
+    expect(tester.getSize(viewport).height, lessThanOrEqualTo(340));
+    expect(find.text('final value449 = 449;'), findsNothing);
+    final first = tester.widget<Text>(find.text('final value0 = 0;'));
+    final spans = (first.textSpan! as TextSpan).children!;
+    expect(
+      spans.whereType<TextSpan>().any(
+        (span) =>
+            span.text == 'final' && span.style?.fontWeight == FontWeight.w600,
+      ),
+      isTrue,
+    );
+    final list = tester.widget<ListView>(viewport);
+    list.controller!.jumpTo(list.controller!.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(find.text('final value449 = 449;'), findsOneWidget);
+    await tester.tap(find.text('复制代码'));
+    await tester.pump(const Duration(milliseconds: 1100));
+    expect(copied, source);
+    expect(tester.takeException(), isNull);
+  });
 }

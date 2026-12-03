@@ -108,6 +108,7 @@ class ChatSession {
     String? id,
     List<ChatMessage>? messages,
     this.name,
+    this.parentId,
     this.pinned = false,
     this.favorite = false,
     this.archived = false,
@@ -116,6 +117,7 @@ class ChatSession {
   final String id;
   final List<ChatMessage> messages;
   String? name;
+  final String? parentId;
   bool pinned, favorite, archived;
   String get title {
     if (name case final title? when title.trim().isNotEmpty) return title;
@@ -129,6 +131,7 @@ class ChatSession {
   Map<String, dynamic> toJson() => {
     'id': id,
     if (name != null) 'name': name,
+    if (parentId != null) 'parentId': parentId,
     if (pinned) 'pinned': true,
     if (favorite) 'favorite': true,
     if (archived) 'archived': true,
@@ -137,6 +140,7 @@ class ChatSession {
   factory ChatSession.fromJson(Map<String, dynamic> json) => ChatSession(
     id: json['id'] as String,
     name: json['name'] as String?,
+    parentId: json['parentId'] as String?,
     pinned: json['pinned'] == true,
     favorite: json['favorite'] == true,
     archived: json['archived'] == true,

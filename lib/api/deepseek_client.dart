@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
@@ -20,6 +21,9 @@ class DeepSeekClient {
   bool generateTitle = false;
   void Function(String title)? onTitle;
   void Function(DeepSeekUsage latest)? onUsage;
+
+  /// Fast path for UI state. Text fragments come from [streamReply] itself.
+  void Function(DeepSeekBlockUpdate update)? onBlockUpdate;
 
   // The high-safety / web / title extension ignores custom sampling. The
   // document path retains its existing compatibility envelope without web tools.
@@ -117,6 +121,7 @@ class DeepSeekClient {
         generateTitle && prefix == null && sampling == SamplingMode.automatic;
     final titleObserver = onTitle;
     final usageObserver = onUsage;
+    final blockObserver = onBlockUpdate;
     final startedAt = DateTime.now().toUtc();
     var usage = DeepSeekUsageRecord(
       id: const Uuid().v4(),
@@ -185,13 +190,22 @@ class DeepSeekClient {
           })
           ..body = jsonEncode(payload);
 
-    final blocks = <int, Map<String, dynamic>>{};
-    List<Map<String, dynamic>> snapshot() {
-      final indices = blocks.keys.toList()..sort();
-      return [
-        for (final i in indices)
-          Map<String, dynamic>.of(blocks[i]!)..remove('_partial_json'),
-      ];
+    final blocks = SplayTreeMap<int, _StreamBlock>();
+    List<Map<String, dynamic>> snapshot({bool includeText = true}) => [
+      for (final block in blocks.values)
+        block.snapshot(includeText: includeText),
+    ];
+    void announce(_StreamBlock block, {bool legacy = true, bool live = true}) {
+      if (legacy) onProgress?.call(snapshot());
+      if (live && blockObserver != null) {
+        blockObserver(
+          block.update ??= DeepSeekBlockUpdate._(
+            block.type,
+            block.toolName,
+            snapshot,
+          ),
+        );
+      }
     }
 
     final data = <String>[];
@@ -253,11 +267,13 @@ class DeepSeekClient {
             if (index is! int || value is! Map) {
               throw const FormatException('无效的内容块。');
             }
-            final block = Map<String, dynamic>.from(value);
+            final block = _StreamBlock(Map<String, dynamic>.from(value));
             blocks[index] = block;
-            onProgress?.call(snapshot());
-            final text = block['text'] as String? ?? '';
-            if (block['type'] == 'text' && text.isNotEmpty) yield text;
+            announce(block);
+            final text = value['text'];
+            if (block.type == 'text' && text is String && text.isNotEmpty) {
+              yield text;
+            }
             break;
           case 'content_block_delta':
             final delta = event['delta'];
@@ -268,43 +284,37 @@ class DeepSeekClient {
             switch (delta['type']) {
               case 'text_delta':
                 final text = delta['text']?.toString() ?? '';
-                block['text'] = (block['text']?.toString() ?? '') + text;
-                onProgress?.call(snapshot());
+                block.append('text', text);
+                announce(block, live: false);
                 if (text.isNotEmpty) yield text;
                 break;
               case 'thinking_delta':
-                block['thinking'] =
-                    (block['thinking']?.toString() ?? '') +
-                    (delta['thinking']?.toString() ?? '');
-                onProgress?.call(snapshot());
+                block.append('thinking', delta['thinking']?.toString() ?? '');
+                announce(block);
                 break;
               case 'signature_delta':
-                block['signature'] =
-                    (block['signature']?.toString() ?? '') +
-                    (delta['signature']?.toString() ?? '');
+                block.append('signature', delta['signature']?.toString() ?? '');
                 break;
               case 'citations_delta':
                 final citation = delta['citation'];
                 if (citation is Map) {
-                  block['citations'] = [
-                    ...?(block['citations'] as List?),
-                    Map<String, dynamic>.from(citation),
-                  ];
+                  block.addCitation(Map<String, dynamic>.from(citation));
+                  announce(block, legacy: false);
                 }
                 break;
               case 'input_json_delta':
-                block['_partial_json'] =
-                    (block['_partial_json']?.toString() ?? '') +
-                    (delta['partial_json']?.toString() ?? '');
+                block.addPartialJson(delta['partial_json']?.toString() ?? '');
                 break;
             }
             break;
           case 'content_block_stop':
             final block = blocks[index];
-            final partial = block?.remove('_partial_json');
-            if (block != null && partial is String)
-              block['input'] = jsonDecode(partial);
-            onProgress?.call(snapshot());
+            if (block != null) {
+              block.finish();
+              announce(block);
+            } else {
+              onProgress?.call(snapshot());
+            }
             break;
           case 'message_delta':
             final delta = event['delta'];
@@ -425,6 +435,86 @@ class DeepSeekClient {
   }
 
   void close() => _client.close();
+}
+
+/// A lightweight notification that the latest reply's block structure,
+/// reasoning, or sources changed. This is a live view of the request, not a
+/// frozen timestamped event. Call [snapshot] at paint/checkpoint cadence only.
+class DeepSeekBlockUpdate {
+  const DeepSeekBlockUpdate._(this.blockType, this.toolName, this._snapshot);
+
+  final String? blockType;
+  final String? toolName;
+  final List<Map<String, dynamic>> Function({bool includeText}) _snapshot;
+
+  /// Set [includeText] to false if the visible reply already comes from the
+  /// Stream<String>. All fields are included by default for durable history.
+  List<Map<String, dynamic>> snapshot({bool includeText = true}) =>
+      _snapshot(includeText: includeText);
+}
+
+class _StreamBlock {
+  _StreamBlock(this._base);
+
+  final Map<String, dynamic> _base;
+  final Map<String, _FragmentBuffer> _fields = {};
+  List<Object?>? _citations, _cachedCitations;
+  StringBuffer? _partialJson;
+  DeepSeekBlockUpdate? update;
+
+  String? get type => _base['type']?.toString();
+  String? get toolName => _base['name']?.toString();
+
+  void append(String field, String fragment) => _fields
+      .putIfAbsent(field, () => _FragmentBuffer(_base[field]?.toString() ?? ''))
+      .add(fragment);
+
+  void addCitation(Map<String, dynamic> citation) {
+    (_citations ??= List<Object?>.of(
+      _base['citations'] as List? ?? const [],
+    )).add(citation);
+    _cachedCitations = null;
+  }
+
+  void addPartialJson(String fragment) =>
+      (_partialJson ??= StringBuffer()).write(fragment);
+
+  void finish() {
+    final partial = _partialJson;
+    if (partial != null) {
+      _partialJson = null;
+      _base['input'] = jsonDecode(partial.toString());
+    }
+  }
+
+  Map<String, dynamic> snapshot({required bool includeText}) {
+    final view = Map<String, dynamic>.of(_base)..remove('_partial_json');
+    for (final entry in _fields.entries) {
+      if (!includeText && entry.key == 'text') continue;
+      view[entry.key] = entry.value.read();
+    }
+    if (!includeText) view.remove('text');
+    if (_citations case final citations?) {
+      view['citations'] = _cachedCitations ??= List<Object?>.of(citations);
+    }
+    return view;
+  }
+}
+
+class _FragmentBuffer {
+  _FragmentBuffer(String initial)
+    : _buffer = StringBuffer(initial),
+      _cached = initial;
+
+  final StringBuffer _buffer;
+  String? _cached;
+  void add(String fragment) {
+    if (fragment.isEmpty) return;
+    _buffer.write(fragment);
+    _cached = null;
+  }
+
+  String read() => _cached ??= _buffer.toString();
 }
 
 class DeepSeekFailure implements Exception {

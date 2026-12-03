@@ -25,6 +25,8 @@ class MainActivity : FlutterActivity() {
     private var sessionToOpen: String? = null
     private var awaitingMic: MethodChannel.Result? = null
     private var capture: WavCapture? = null
+    private var finishingCapture: WavCapture? = null
+    private var captureEpoch = 0L
     private val player = SpeechPlayer()
 
     override fun onCreate(state: Bundle?) {
@@ -65,8 +67,7 @@ class MainActivity : FlutterActivity() {
     override fun onDestroy() {
         awaitingMic?.error("MIC_PERMISSION", "录音已取消", null)
         awaitingMic = null
-        capture?.discard()
-        capture = null
+        discardRecording()
         player.close()
         imports.shutdown()
         audioJobs.shutdown()
@@ -118,16 +119,28 @@ class MainActivity : FlutterActivity() {
                 }
             }
             "finishRecording" -> {
-                val current = capture
+                val current = capture ?: return result.success(null)
+                ++captureEpoch
                 capture = null
-                current?.requestStop()
-                audioWork(result) { current?.finish()?.absolutePath }
+                finishingCapture = current
+                current.requestStop()
+                audioJobs.execute {
+                    val file = try { current.finish() } catch (_: Exception) { current.discard(); null }
+                    runOnUiThread {
+                        if (finishingCapture !== current) {
+                            file?.delete()
+                            result.success(null)
+                        } else {
+                            finishingCapture = null
+                            result.success(file?.absolutePath)
+                        }
+                    }
+                }
             }
             "cancelRecording" -> {
                 awaitingMic?.error("MIC_CANCELLED", "录音已取消", null)
                 awaitingMic = null
-                capture?.discard()
-                capture = null
+                discardRecording()
                 result.success(null)
             }
             "openAudioOutput" -> {
@@ -189,19 +202,42 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun startCapture(result: MethodChannel.Result) {
-        if (capture != null) {
+        if (!GenerationService.appVisible) {
+            result.error("AUDIO", "请在前台开始录音", null)
+            return
+        }
+        if (capture != null || finishingCapture != null) {
             result.error("AUDIO", "已有录音", null)
             return
         }
         try {
             val dir = File(cacheDir, RECORDINGS_DIR).apply { mkdirs() }
-            capture = WavCapture.start(dir)
+            val epoch = ++captureEpoch
+            capture = WavCapture.start(dir) { frame ->
+                runOnUiThread {
+                    if (captureEpoch == epoch && capture != null) {
+                        channel?.invokeMethod("recordingFrame", mapOf(
+                            "elapsedMs" to frame.elapsedMs,
+                            "level" to frame.level,
+                            "ended" to frame.ended,
+                        ))
+                    }
+                }
+            }
             result.success(null)
         } catch (_: RuntimeException) {
             result.error("AUDIO", "无法打开麦克风", null)
         } catch (_: IOException) {
             result.error("AUDIO", "无法开始录音", null)
         }
+    }
+
+    private fun discardRecording() {
+        ++captureEpoch
+        capture?.discard()
+        capture = null
+        finishingCapture?.discard()
+        finishingCapture = null
     }
 
     private fun audioWork(result: MethodChannel.Result, work: () -> Any?) {
