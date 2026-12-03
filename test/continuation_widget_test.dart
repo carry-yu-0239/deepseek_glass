@@ -11,6 +11,8 @@ import 'package:http/testing.dart';
 
 class _MemoryStore extends LocalStore {
   List<ChatSession> saved = [];
+  MessageStatus? rawStatus;
+  int savedFinished = 0;
   @override
   Future<String?> readApiKey() async => 'sk-fake';
   @override
@@ -21,6 +23,11 @@ class _MemoryStore extends LocalStore {
   readSessions() async => (sessions: <ChatSession>[], activeId: null);
   @override
   Future<void> saveSessions(List<ChatSession> sessions, String activeId) async {
+    rawStatus = sessions.first.messages.last.status;
+    if (rawStatus == MessageStatus.interrupted ||
+        rawStatus == MessageStatus.completed) {
+      savedFinished++;
+    }
     saved = sessions.map((s) => ChatSession.fromJson(s.toJson())).toList();
   }
 }
@@ -80,13 +87,29 @@ void main() {
       find.byKey(const ValueKey('composer-input')),
       '写完整的 HTML',
     );
+    Future<void> settleAfter(int savedCount) async {
+      for (var i = 0; i < 20 && storage.savedFinished < savedCount; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+      await tester.pumpAndSettle();
+      expect(
+        storage.savedFinished,
+        savedCount,
+        reason:
+            'API calls: $calls, last status: ${storage.rawStatus}, '
+            'display: ${tester.widgetList<Text>(find.byType(Text)).map((w) => w.data).toList()}',
+      );
+    }
+
     await tester.tap(find.byKey(const ValueKey('send-stop')));
-    await tester.pumpAndSettle();
+    await settleAfter(1);
+    expect(storage.saved.single.messages.last.stopReason, 'max_tokens');
     expect(find.text('已达输出上限'), findsOneWidget);
     expect(find.byKey(const ValueKey('chat-error')), findsNothing);
     expect(find.text('继续生成'), findsOneWidget);
+    await tester.ensureVisible(find.text('继续生成'));
     await tester.tap(find.text('继续生成'));
-    await tester.pumpAndSettle();
+    await settleAfter(2);
     expect(calls, 2);
     expect(find.text('继续生成'), findsNothing);
     expect(storage.saved.single.messages, hasLength(2));
