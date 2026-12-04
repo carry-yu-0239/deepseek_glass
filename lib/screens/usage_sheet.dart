@@ -4,6 +4,8 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../api/deepseek_client.dart';
 import '../models/usage.dart';
+import '../ui/glass_controls.dart';
+import '../ui/prism_motion.dart';
 
 Future<void> showUsageSheet(
   BuildContext context, {
@@ -87,6 +89,7 @@ class _UsageSheetState extends State<UsageSheet> {
     final style = prism.LiquidGlassStyle.menu(theme);
     final titleStyle = prism.AppTextStyle.title2.of(context, emphasized: true);
     final error = _balanceError;
+    final canRefresh = !_loading && widget.apiKey.trim().isNotEmpty;
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -97,7 +100,7 @@ class _UsageSheetState extends State<UsageSheet> {
           child: Row(
             children: [
               Expanded(child: Text('用量与余额', style: titleStyle)),
-              prism.IconButton(
+              GlassIconAction(
                 tooltip: '关闭',
                 icon: const GlyphIcon(Glyphs.close),
                 onPressed: () => Navigator.pop(context),
@@ -114,11 +117,12 @@ class _UsageSheetState extends State<UsageSheet> {
                   context,
                   style,
                   headline: 'API 余额',
-                  action: prism.TextButton(
-                    onPressed: _loading || widget.apiKey.trim().isEmpty
-                        ? null
-                        : _refresh,
-                    child: const Text('刷新'),
+                  action: ElasticControl(
+                    enabled: canRefresh,
+                    child: prism.TextButton(
+                      onPressed: canRefresh ? _refresh : null,
+                      child: const Text('刷新'),
+                    ),
                   ),
                   children: [
                     if (widget.apiKey.trim().isEmpty) const Text('未设置 API Key'),

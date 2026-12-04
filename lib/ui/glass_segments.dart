@@ -17,7 +17,6 @@ class GlassChoices<T> extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = prism.Theme.of(context).colorScheme;
     final normalText = prism.AppTextStyle.footnote.of(context);
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -36,53 +35,84 @@ class GlassChoices<T> extends StatelessWidget {
             for (final (option, title) in choices)
               SizedBox(
                 width: width,
-                child: prism.LiquidGlass(
-                  style: option == value
-                      ? prism.LiquidGlassStyle.tinted(scheme, scheme.primary)
-                      : prism.LiquidGlassStyle.pill(scheme),
-                  borderRadius: prism.AppRadius.full,
-                  child: ElasticControl(
-                    child: prism.PressSurface(
-                      shape: prism.AppShape.full,
-                      fill: scheme.surface.withValues(alpha: .03),
-                      side: BorderSide(
-                        color:
-                            (option == value
-                                    ? scheme.onPrimary
-                                    : scheme.outline)
-                                .withValues(alpha: .20),
-                      ),
-                      selected: option == value,
-                      tapTarget: const Size(44, 44),
-                      minimum: const BoxConstraints(minHeight: 44),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 5,
-                        vertical: 8,
-                      ),
-                      onPressed: () => onChanged(option),
-                      child: Center(
-                        child: Text(
-                          title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          textAlign: TextAlign.center,
-                          style: normalText.copyWith(
-                            color: option == value
-                                ? scheme.onPrimary
-                                : scheme.onSurface,
-                            fontWeight: option == value
-                                ? FontWeight.w600
-                                : null,
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
+                child: _GlassChoice(
+                  key: ValueKey(option),
+                  title: title,
+                  normalText: normalText,
+                  selected: option == value,
+                  onPressed: () => onChanged(option),
                 ),
               ),
           ],
         );
       },
+    );
+  }
+}
+
+class _GlassChoice extends StatelessWidget {
+  const _GlassChoice({
+    super.key,
+    required this.title,
+    required this.normalText,
+    required this.selected,
+    required this.onPressed,
+  });
+
+  final String title;
+  final TextStyle normalText;
+  final bool selected;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = prism.Theme.of(context).colorScheme;
+    final reduced = MediaQuery.disableAnimationsOf(context);
+    final plain = prism.LiquidGlassStyle.pill(scheme);
+    final tinted = prism.LiquidGlassStyle.tinted(scheme, scheme.primary);
+    return TweenAnimationBuilder<double>(
+      tween: Tween(end: selected ? 1.0 : 0.0),
+      duration: reduced ? Duration.zero : prism.fadeTabDuration,
+      curve: prism.fadeTabCurve,
+      child: Center(
+        child: AnimatedDefaultTextStyle(
+          duration: reduced ? Duration.zero : prism.fadeTabDuration,
+          curve: prism.fadeTabCurve,
+          style: normalText.copyWith(
+            color: selected ? scheme.onPrimary : scheme.onSurface,
+            fontWeight: selected ? FontWeight.w600 : null,
+          ),
+          child: Text(
+            title,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            textAlign: TextAlign.center,
+          ),
+        ),
+      ),
+      builder: (context, selection, child) => prism.LiquidGlass(
+        style: prism.LiquidGlassStyle.lerp(plain, tinted, selection),
+        borderRadius: prism.AppRadius.full,
+        child: ElasticControl(
+          child: prism.PressSurface(
+            shape: prism.AppShape.full,
+            fill: scheme.surface.withValues(alpha: .03),
+            side: BorderSide(
+              color: Color.lerp(
+                scheme.outline,
+                scheme.onPrimary,
+                selection,
+              )!.withValues(alpha: .20),
+            ),
+            selected: selected,
+            tapTarget: const Size(44, 44),
+            minimum: const BoxConstraints(minHeight: 44),
+            padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 8),
+            onPressed: onPressed,
+            child: child!,
+          ),
+        ),
+      ),
     );
   }
 }

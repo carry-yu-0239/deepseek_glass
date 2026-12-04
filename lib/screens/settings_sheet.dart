@@ -384,16 +384,22 @@ class _SettingsSheetState extends State<SettingsSheet> {
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
                 if (widget.onAppearance case final open?)
-                  prism.TextButton(
-                    key: const ValueKey('settings-appearance'),
-                    onPressed: _busy ? null : () => _openShortcut(open),
-                    child: const Text('外观'),
+                  ElasticControl(
+                    enabled: !_busy,
+                    child: prism.TextButton(
+                      key: const ValueKey('settings-appearance'),
+                      onPressed: _busy ? null : () => _openShortcut(open),
+                      child: const Text('外观'),
+                    ),
                   ),
                 if (widget.onUsage case final open?)
-                  prism.TextButton(
-                    key: const ValueKey('settings-usage'),
-                    onPressed: _busy ? null : () => _openShortcut(open),
-                    child: const Text('余额与用量'),
+                  ElasticControl(
+                    enabled: !_busy,
+                    child: prism.TextButton(
+                      key: const ValueKey('settings-usage'),
+                      onPressed: _busy ? null : () => _openShortcut(open),
+                      child: const Text('余额与用量'),
+                    ),
                   ),
                 ElasticControl(
                   enabled: !_busy,

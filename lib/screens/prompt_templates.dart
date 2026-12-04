@@ -7,6 +7,8 @@ import 'package:prism_ui/icons/icons.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 import 'package:uuid/uuid.dart';
 
+import '../ui/glass_controls.dart';
+import '../ui/glass_segments.dart';
 import '../ui/prism_motion.dart';
 
 class PromptTemplate {
@@ -94,6 +96,11 @@ class PromptTemplatesSheet extends StatefulWidget {
 }
 
 class _PromptTemplatesSheetState extends State<PromptTemplatesSheet> {
+  static const _sources = [
+    (_TemplateSource.presets, '推荐'),
+    (_TemplateSource.saved, '我的模板'),
+  ];
+
   var _entries = <PromptTemplate>[];
   var _source = _TemplateSource.presets;
   var _query = '';
@@ -213,12 +220,12 @@ class _PromptTemplatesSheetState extends State<PromptTemplatesSheet> {
                   style: prism.AppTextStyle.title2.of(context),
                 ),
               ),
-              prism.IconButton(
+              GlassIconAction(
                 tooltip: '新增模板',
                 icon: const GlyphIcon(ChatGlyphs.add),
                 onPressed: editable ? () => _edit(null) : null,
               ),
-              prism.IconButton(
+              GlassIconAction(
                 tooltip: '关闭',
                 icon: const GlyphIcon(Glyphs.close),
                 onPressed: () => Navigator.pop(context),
@@ -228,14 +235,19 @@ class _PromptTemplatesSheetState extends State<PromptTemplatesSheet> {
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: prism.SegmentedControl<_TemplateSource>(
-            segments: const [
-              (_TemplateSource.presets, '推荐'),
-              (_TemplateSource.saved, '我的模板'),
-            ],
-            value: _source,
-            onChanged: (value) => setState(() => _source = value),
-          ),
+          child: MediaQuery.disableAnimationsOf(context)
+              ? GlassChoices<_TemplateSource>(
+                  choices: _sources,
+                  value: _source,
+                  onChanged: (value) => setState(() => _source = value),
+                )
+              : ElasticControl(
+                  child: prism.SegmentedControl<_TemplateSource>(
+                    segments: _sources,
+                    value: _source,
+                    onChanged: (value) => setState(() => _source = value),
+                  ),
+                ),
         ),
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 8, 12, 6),
@@ -252,7 +264,7 @@ class _PromptTemplatesSheetState extends State<PromptTemplatesSheet> {
             children: [
               Text(notice, style: prism.AppTextStyle.footnote.of(context)),
               if (_loadFailed && !_loading)
-                prism.TextButton(onPressed: _read, child: const Text('重试')),
+                _TemplateAction(onPressed: _read, child: const Text('重试')),
             ],
           ),
         if (_loading || _saving)
@@ -302,19 +314,19 @@ class _PromptTemplatesSheetState extends State<PromptTemplatesSheet> {
                         Wrap(
                           spacing: 4,
                           children: [
-                            prism.TextButton(
+                            _TemplateAction(
                               onPressed: () =>
                                   Navigator.pop(context, entry.text),
                               child: const Text('使用'),
                             ),
-                            prism.TextButton(
+                            _TemplateAction(
                               onPressed: editable
                                   ? () => _edit(entry, copy: !saved)
                                   : null,
                               child: Text(saved ? '编辑' : '另存'),
                             ),
                             if (saved)
-                              prism.TextButton(
+                              _TemplateAction(
                                 onPressed: editable
                                     ? () => _delete(entry)
                                     : null,
@@ -407,13 +419,14 @@ class _TemplateEditorState extends State<_TemplateEditor> {
           alignment: WrapAlignment.end,
           spacing: 6,
           children: [
-            prism.TextButton(
+            _TemplateAction(
               onPressed: () => Navigator.pop(context),
               child: const Text('取消'),
             ),
             ListenableBuilder(
               listenable: _fields,
-              builder: (_, _) => prism.FilledButton(
+              builder: (_, _) => _TemplateAction(
+                filled: true,
                 onPressed:
                     _name.text.trim().isEmpty || _text.text.trim().isEmpty
                     ? null
@@ -462,11 +475,12 @@ class _DeletePrompt extends StatelessWidget {
                 Wrap(
                   alignment: WrapAlignment.end,
                   children: [
-                    prism.TextButton(
+                    _TemplateAction(
                       onPressed: () => Navigator.pop(context),
                       child: const Text('取消'),
                     ),
-                    prism.FilledButton(
+                    _TemplateAction(
+                      filled: true,
                       onPressed: () => Navigator.pop(context, true),
                       child: const Text('删除'),
                     ),
@@ -478,5 +492,25 @@ class _DeletePrompt extends StatelessWidget {
         ),
       ),
     ),
+  );
+}
+
+class _TemplateAction extends StatelessWidget {
+  const _TemplateAction({
+    this.filled = false,
+    required this.onPressed,
+    required this.child,
+  });
+
+  final bool filled;
+  final VoidCallback? onPressed;
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) => ElasticControl(
+    enabled: onPressed != null,
+    child: filled
+        ? prism.FilledButton(onPressed: onPressed, child: child)
+        : prism.TextButton(onPressed: onPressed, child: child),
   );
 }

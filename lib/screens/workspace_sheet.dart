@@ -8,7 +8,6 @@ import '../models/workspace.dart';
 import '../storage/workspace_store.dart';
 import '../ui/glass_chip.dart';
 import '../ui/glass_controls.dart';
-import '../ui/glass_segments.dart';
 import '../ui/prism_motion.dart';
 
 class WorkspaceSelection {
@@ -263,13 +262,9 @@ class _WorkspacesSheetState extends State<WorkspacesSheet> {
       children: [
         Padding(
           padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
-          child: GlassChoices<_WorkspaceTab>(
-            choices: const [
-              (_WorkspaceTab.projects, '项目'),
-              (_WorkspaceTab.library, '资料库'),
-            ],
+          child: _WorkspaceTabs(
             value: _tab,
-            onChanged: _working ? (_) {} : _changeTab,
+            onChanged: _working ? null : _changeTab,
           ),
         ),
         if (isLibrary)
@@ -587,6 +582,74 @@ class _WorkspaceSearch extends StatelessWidget {
   );
 }
 
+class _WorkspaceTabs extends StatelessWidget {
+  const _WorkspaceTabs({required this.value, required this.onChanged});
+
+  static const _tabs = [
+    (_WorkspaceTab.projects, '项目'),
+    (_WorkspaceTab.library, '资料库'),
+  ];
+
+  final _WorkspaceTab value;
+  final ValueChanged<_WorkspaceTab>? onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    final change = onChanged;
+    if (change != null && !MediaQuery.disableAnimationsOf(context)) {
+      return ElasticControl(
+        child: prism.SegmentedControl<_WorkspaceTab>(
+          segments: _tabs,
+          value: value,
+          onChanged: change,
+        ),
+      );
+    }
+
+    // Prism 0.1.3's selector always animates and has no disabled state.
+    final scheme = prism.Theme.of(context).colorScheme;
+    return DecoratedBox(
+      decoration: ShapeDecoration(
+        color: scheme.surfaceContainerHighest,
+        shape: prism.AppShape.full,
+      ),
+      child: Padding(
+        padding: const EdgeInsets.all(4),
+        child: Row(
+          children: [
+            for (final (option, label) in _tabs)
+              Expanded(
+                child: prism.PressSurface(
+                  shape: prism.AppShape.full,
+                  fill: value == option ? scheme.primary : const Color(0),
+                  look: prism.PressLook.none,
+                  selected: value == option,
+                  minimum: const BoxConstraints(minHeight: 36),
+                  childFills: true,
+                  onPressed: change == null ? null : () => change(option),
+                  child: Center(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: prism.AppTextStyle.subheadline
+                          .of(context, emphasized: value == option)
+                          .copyWith(
+                            color: value == option
+                                ? scheme.onPrimary
+                                : scheme.onSurfaceVariant,
+                          ),
+                    ),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
 class _WorkspaceTile extends StatelessWidget {
   const _WorkspaceTile({
     super.key,
@@ -608,65 +671,76 @@ class _WorkspaceTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final scheme = prism.Theme.of(context).colorScheme;
+    final target = prism.PressSurface(
+      fill: selected
+          ? scheme.primary.withValues(alpha: .11)
+          : prism.Colors.transparent,
+      shape: prism.AppShape.lg,
+      selected: selected,
+      onPressed: onTap,
+      minimum: const BoxConstraints(minHeight: 48),
+      tapTarget: const Size(48, 48),
+      padding: const EdgeInsets.fromLTRB(11, 8, 6, 8),
+      child: Row(
+        children: [
+          GlyphIcon(icon, size: 20, color: scheme.primary),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  title,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: prism.AppTextStyle.body
+                      .of(context, emphasized: selected)
+                      .copyWith(color: scheme.onSurface),
+                ),
+                if (subtitle case final detail?)
+                  Text(
+                    detail,
+                    style: prism.AppTextStyle.footnote
+                        .of(context)
+                        .copyWith(color: scheme.onSurfaceVariant),
+                  ),
+              ],
+            ),
+          ),
+          if (selected)
+            GlyphIcon(Glyphs.check, size: 17, color: scheme.primary),
+        ],
+      ),
+    );
+
+    Widget glass(Widget child) => prism.LiquidGlass(
+      style: prism.LiquidGlassStyle.regular(scheme),
+      borderRadius: prism.AppRadius.lg,
+      child: child,
+    );
+
     return Padding(
       padding: const EdgeInsets.only(bottom: 5),
-      child: prism.LiquidGlass(
-        style: prism.LiquidGlassStyle.regular(scheme),
-        borderRadius: prism.AppRadius.lg,
-        child: Row(
-          children: [
-            Expanded(
-              child: prism.PressSurface(
-                fill: selected
-                    ? scheme.primary.withValues(alpha: .11)
-                    : prism.Colors.transparent,
-                shape: prism.AppShape.lg,
-                selected: selected,
-                onPressed: onTap,
-                minimum: const BoxConstraints(minHeight: 48),
-                tapTarget: const Size(48, 48),
-                padding: const EdgeInsets.fromLTRB(11, 8, 6, 8),
-                child: Row(
-                  children: [
-                    GlyphIcon(icon, size: 20, color: scheme.primary),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(
-                            title,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: prism.AppTextStyle.body
-                                .of(context, emphasized: selected)
-                                .copyWith(color: scheme.onSurface),
-                          ),
-                          if (subtitle case final detail?)
-                            Text(
-                              detail,
-                              style: prism.AppTextStyle.footnote
-                                  .of(context)
-                                  .copyWith(color: scheme.onSurfaceVariant),
-                            ),
-                        ],
-                      ),
+      child: trailing == null
+          ? ElasticControl(enabled: onTap != null, child: glass(target))
+          : glass(
+              Row(
+                children: [
+                  // The adjacent overflow action owns its own spring.
+                  Expanded(
+                    child: ElasticControl(
+                      enabled: onTap != null,
+                      child: target,
                     ),
-                    if (selected)
-                      GlyphIcon(Glyphs.check, size: 17, color: scheme.primary),
-                  ],
-                ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: trailing!,
+                  ),
+                ],
               ),
             ),
-            if (trailing != null)
-              Padding(
-                padding: const EdgeInsets.only(right: 4),
-                child: trailing!,
-              ),
-          ],
-        ),
-      ),
     );
   }
 }
@@ -785,10 +859,16 @@ class _ProjectEditorState extends State<_ProjectEditor> {
             ),
             ListenableBuilder(
               listenable: _name,
-              builder: (context, _) => prism.FilledButton(
-                onPressed: _name.text.trim().isEmpty ? null : _submit,
-                child: const Text('保存'),
-              ),
+              builder: (context, _) {
+                final enabled = _name.text.trim().isNotEmpty;
+                return ElasticControl(
+                  enabled: enabled,
+                  child: prism.FilledButton(
+                    onPressed: enabled ? _submit : null,
+                    child: const Text('保存'),
+                  ),
+                );
+              },
             ),
           ],
         ),
@@ -834,13 +914,17 @@ class _WorkspaceConfirm extends StatelessWidget {
                   alignment: WrapAlignment.end,
                   spacing: 6,
                   children: [
-                    prism.TextButton(
-                      onPressed: () => Navigator.pop(context, false),
-                      child: const Text('取消'),
+                    ElasticControl(
+                      child: prism.TextButton(
+                        onPressed: () => Navigator.pop(context, false),
+                        child: const Text('取消'),
+                      ),
                     ),
-                    prism.FilledButton(
-                      onPressed: () => Navigator.pop(context, true),
-                      child: Text(title.startsWith('移除') ? '移除' : '删除'),
+                    ElasticControl(
+                      child: prism.FilledButton(
+                        onPressed: () => Navigator.pop(context, true),
+                        child: Text(title.startsWith('移除') ? '移除' : '删除'),
+                      ),
                     ),
                   ],
                 ),

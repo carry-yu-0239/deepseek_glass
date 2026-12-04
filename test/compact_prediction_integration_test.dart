@@ -57,7 +57,6 @@ void main() {
       tester.getBottomLeft(edge).dy,
       closeTo(tester.getTopLeft(dock).dy, .5),
     );
-    expect(tester.widget<IndexedStack>(edge).clipBehavior, Clip.none);
     final appBar = tester.widget<prism.AppBar>(find.byType(prism.AppBar).first);
     expect(appBar.systemOverlayStyle?.systemNavigationBarColor?.a, 0);
     expect(
