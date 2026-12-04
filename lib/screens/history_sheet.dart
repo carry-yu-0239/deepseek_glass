@@ -5,6 +5,7 @@ import 'package:flutter/widgets.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 import 'package:prism_ui/icons/icons.dart';
 import 'package:share_plus/share_plus.dart';
+
 import '../models/chat_message.dart';
 import '../services/chat_export.dart';
 import '../ui/prism_motion.dart';
@@ -376,10 +377,12 @@ class HistorySheetState extends State<HistorySheet> {
                   ),
                 ),
                 if (!widget.inline)
-                  prism.IconButton(
-                    tooltip: '关闭',
-                    icon: const GlyphIcon(Glyphs.close),
-                    onPressed: () => Navigator.pop(context),
+                  ElasticControl(
+                    child: prism.IconButton(
+                      tooltip: '关闭',
+                      icon: const GlyphIcon(Glyphs.close),
+                      onPressed: () => Navigator.pop(context),
+                    ),
                   ),
               ],
             ),
@@ -443,6 +446,7 @@ class HistorySheetState extends State<HistorySheet> {
                 session.id,
               );
               final row = prism.PressSurface(
+                key: ValueKey(('history-row', session.id)),
                 fill: selected
                     ? scheme.primary.withValues(alpha: .12)
                     : prism.Colors.transparent,
@@ -511,13 +515,28 @@ class HistorySheetState extends State<HistorySheet> {
                 child: Row(
                   children: [
                     Expanded(
-                      child: selected
-                          ? prism.LiquidGlass(
-                              style: prism.LiquidGlassStyle.regular(scheme),
-                              borderRadius: prism.AppRadius.md,
-                              child: row,
-                            )
-                          : row,
+                      // Keep the pressed row mounted across selection updates
+                      // so Prism's release spring can finish.
+                      child: ElasticControl(
+                        child: Stack(
+                          fit: StackFit.passthrough,
+                          children: [
+                            if (selected)
+                              Positioned.fill(
+                                child: IgnorePointer(
+                                  child: prism.LiquidGlass(
+                                    style: prism.LiquidGlassStyle.regular(
+                                      scheme,
+                                    ),
+                                    borderRadius: prism.AppRadius.md,
+                                    child: const SizedBox.expand(),
+                                  ),
+                                ),
+                              ),
+                            row,
+                          ],
+                        ),
+                      ),
                     ),
                     if (_sharingId == session.id)
                       const Padding(
@@ -664,11 +683,18 @@ class TextDialogState extends State<TextDialog> {
       Row(
         mainAxisAlignment: MainAxisAlignment.end,
         children: [
-          prism.TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('取消'),
+          ElasticControl(
+            child: prism.TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
           ),
-          prism.FilledButton(onPressed: _submit, child: const Text('确定')),
+          ElasticControl(
+            child: prism.FilledButton(
+              onPressed: _submit,
+              child: const Text('确定'),
+            ),
+          ),
         ],
       ),
     ],
@@ -684,13 +710,17 @@ class ConfirmDelete extends StatelessWidget {
       Row(
         mainAxisAlignment: MainAxisAlignment.end,
         children: [
-          prism.TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('取消'),
+          ElasticControl(
+            child: prism.TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('取消'),
+            ),
           ),
-          prism.FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('删除'),
+          ElasticControl(
+            child: prism.FilledButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: const Text('删除'),
+            ),
           ),
         ],
       ),

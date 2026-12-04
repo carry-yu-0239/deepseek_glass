@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:collection';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/gestures.dart' show kPrimaryButton;
@@ -8,8 +9,12 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart'
     show TextCapitalization, SystemUiOverlayStyle;
 import 'package:prism_ui/icons/icons.dart';
+
 import 'ui/prism_motion.dart';
+import 'ui/phone_workspace_pager.dart';
+
 import 'package:prism_ui/prism_ui.dart' as prism;
+
 import 'api/deepseek_client.dart';
 import 'api/request_history.dart';
 import 'models/chat_message.dart';
@@ -296,9 +301,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       return null;
     final end = selection.extentOffset.clamp(0, value.text.length);
     final before = value.text.substring(0, end);
-    final match = RegExp(
-      r'(?:^|[\s（(【])[@＠]([^@＠\n]{0,40})$',
-    ).firstMatch(before);
+    final match = RegExp(r'(?:^|[\s（(【])[@＠]([^@＠\n]{0,40})$')
+        .firstMatch(before);
     if (match == null) return null;
     final query = match[1]!;
     return (start: end - query.length - 1, end: end, query: query);
@@ -1223,13 +1227,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     if (_canNavigate && origin != null) _activate(origin);
   }
 
+  bool _canSelectPhoneTab(int index) =>
+      !_restoring &&
+      !_uploading &&
+      (index == 1 || !(_recording || _startingRecording || _transcribing)) &&
+      (index != 0 || !_storageUnavailable);
+
   void _selectPhoneTab(int index) {
-    if (_phoneTab == index ||
-        _restoring ||
-        _uploading ||
-        ((index != 1) && (_recording || _startingRecording || _transcribing)) ||
-        (index == 0 && _storageUnavailable))
-      return;
+    if (_phoneTab == index || !_canSelectPhoneTab(index)) return;
     FocusManager.instance.primaryFocus?.unfocus();
     setState(() => _phoneTab = index);
   }
@@ -1641,7 +1646,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                     toolbarHeight: toolbarHeight,
                     systemOverlayStyle: overlay,
                     titleSpacing: 12,
-                    title: _headerTitle(context, phone, scheme),
+                    title: PrismPresence(
+                      token: phone ? _phoneTab : 1,
+                      child: _headerTitle(context, phone, scheme),
+                    ),
                     actions: [
                       Padding(
                         padding: const EdgeInsets.only(right: 6),
@@ -1703,332 +1711,297 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                       children: [
                         Positioned.fill(
                           bottom: inset,
-                          child: IndexedStack(
+                          child: PhoneWorkspacePager(
                             key: const ValueKey('dock-content-edge'),
-                            clipBehavior: Clip.none,
-                            index: phone
-                                ? switch (_phoneTab) {
-                                    0 => 1,
-                                    1 => 0,
-                                    _ => 2,
-                                  }
-                                : 0,
-                            sizing: StackFit.expand,
-                            children: [
-                              TickerMode(
-                                enabled: !phone || _phoneTab == 1,
-                                child: GlassWorkspaceLayout(
-                                  history: _history(inline: true),
-                                  conversation: Stack(
-                                    children: [
-                                      Positioned.fill(
-                                        child: NotificationListener<ScrollMetricsNotification>(
-                                          onNotification: (event) {
-                                            if (event.depth == 0)
-                                              _scheduleFollow();
+                            phone: phone,
+                            index: _phoneTab,
+                            canSwipe: showDock && _canNavigate,
+                            canSelect: _canSelectPhoneTab,
+                            onSelected: _selectPhoneTab,
+                            chat: GlassWorkspaceLayout(
+                              history: _history(inline: true),
+                              conversation: Stack(
+                                children: [
+                                  Positioned.fill(
+                                    child: NotificationListener<ScrollMetricsNotification>(
+                                      onNotification: (event) {
+                                        if (event.depth == 0) _scheduleFollow();
+                                        return false;
+                                      },
+                                      child: NotificationListener<ScrollNotification>(
+                                        onNotification: _observeScroll,
+                                        child: NotificationListener<SizeChangedLayoutNotification>(
+                                          onNotification: (_) {
+                                            _scheduleFollow();
                                             return false;
                                           },
-                                          child: NotificationListener<ScrollNotification>(
-                                            onNotification: _observeScroll,
-                                            child: NotificationListener<SizeChangedLayoutNotification>(
-                                              onNotification: (_) {
-                                                _scheduleFollow();
-                                                return false;
-                                              },
-                                              child: PrismPresence(
-                                                token: (
-                                                  _activeSession.id,
-                                                  _messages.isEmpty,
-                                                ),
-                                                child: _messages.isEmpty
-                                                    ? Padding(
-                                                        padding: EdgeInsets.only(
-                                                          top: compact ? 2 : 12,
-                                                          bottom:
-                                                              _composerHeight +
-                                                              (compact
-                                                                  ? 6
-                                                                  : 12),
+                                          child: PrismPresence(
+                                            token: (
+                                              _activeSession.id,
+                                              _messages.isEmpty,
+                                            ),
+                                            child: _messages.isEmpty
+                                                ? Padding(
+                                                    padding: EdgeInsets.only(
+                                                      top: compact ? 2 : 12,
+                                                      bottom:
+                                                          _composerHeight +
+                                                          (compact ? 6 : 12),
+                                                    ),
+                                                    child: _welcome(
+                                                      context,
+                                                      scheme,
+                                                      glass,
+                                                    ),
+                                                  )
+                                                : ListView.builder(
+                                                    key: ValueKey((
+                                                      'chat-scroll',
+                                                      _activeSession.id,
+                                                    )),
+                                                    controller: _scroll,
+                                                    keyboardDismissBehavior:
+                                                        ScrollViewKeyboardDismissBehavior
+                                                            .onDrag,
+                                                    padding:
+                                                        EdgeInsets.fromLTRB(
+                                                          18,
+                                                          12,
+                                                          18,
+                                                          _composerHeight + 24,
                                                         ),
-                                                        child: _welcome(
-                                                          context,
-                                                          scheme,
-                                                          glass,
-                                                        ),
-                                                      )
-                                                    : ListView.builder(
-                                                        key: ValueKey((
-                                                          'chat-scroll',
-                                                          _activeSession.id,
-                                                        )),
-                                                        controller: _scroll,
-                                                        keyboardDismissBehavior:
-                                                            ScrollViewKeyboardDismissBehavior
-                                                                .onDrag,
-                                                        padding:
-                                                            EdgeInsets.fromLTRB(
-                                                              18,
-                                                              12,
-                                                              18,
-                                                              _composerHeight +
-                                                                  24,
-                                                            ),
-                                                        itemCount:
-                                                            _messages.length,
-                                                        itemBuilder: (_, i) {
-                                                          final message =
-                                                              _messages[i];
-                                                          final run =
-                                                              _activeRun;
-                                                          final lastReply =
-                                                              i ==
-                                                                  _messages
-                                                                          .length -
-                                                                      1 &&
-                                                              !message.isUser &&
-                                                              _ready;
-                                                          Widget bubble() {
-                                                            final active =
-                                                                run != null &&
-                                                                identical(
-                                                                  run.reply,
-                                                                  message,
-                                                                );
-                                                            return Column(
-                                                              crossAxisAlignment:
-                                                                  CrossAxisAlignment
-                                                                      .stretch,
-                                                              children: [
-                                                                if (active)
-                                                                  ValueListenableBuilder<
-                                                                    int
-                                                                  >(
-                                                                    valueListenable:
-                                                                        run.statusRevision,
-                                                                    builder:
-                                                                        (
-                                                                          context,
-                                                                          _,
-                                                                          _,
-                                                                        ) => _liveStatus(
-                                                                          context,
-                                                                          run,
-                                                                        ),
-                                                                  ),
-                                                                MessageBubble(
-                                                                  message:
-                                                                      message,
-                                                                  scheme:
-                                                                      scheme,
-                                                                  onRetry:
-                                                                      lastReply
-                                                                      ? _retry
-                                                                      : null,
-                                                                  onContinue:
-                                                                      lastReply &&
-                                                                          message
-                                                                              .canContinue
-                                                                      ? _continue
-                                                                      : null,
-                                                                  onEdit:
-                                                                      message.isUser &&
-                                                                          _ready
-                                                                      ? () =>
-                                                                            _edit(
-                                                                              i,
-                                                                            )
-                                                                      : null,
-                                                                  onSpeak:
-                                                                      _speech.available &&
-                                                                          !message
-                                                                              .isUser &&
-                                                                          message
-                                                                              .content
-                                                                              .isNotEmpty &&
-                                                                          !active
-                                                                      ? () => _readAloud(
-                                                                          message,
-                                                                        )
-                                                                      : null,
-                                                                  speaking:
-                                                                      identical(
-                                                                        _speaking,
-                                                                        message,
-                                                                      ),
-                                                                ),
-                                                                if (message
-                                                                        .attachments
-                                                                        .isNotEmpty ||
-                                                                    message
-                                                                        .attachmentImages
-                                                                        .isNotEmpty)
-                                                                  Padding(
-                                                                    padding:
-                                                                        const EdgeInsets.only(
-                                                                          left:
-                                                                              36,
-                                                                          bottom:
-                                                                              10,
-                                                                        ),
-                                                                    child: AttachmentStrip(
-                                                                      alignEnd:
-                                                                          true,
-                                                                      items: [
-                                                                        for (final name in {
-                                                                          ...message
-                                                                              .attachments,
-                                                                          ...message
-                                                                              .attachmentImages
-                                                                              .keys,
-                                                                        })
-                                                                          (
-                                                                            name:
-                                                                                name,
-                                                                            draft:
-                                                                                null,
-                                                                            saved:
-                                                                                message.attachmentImages[name],
-                                                                          ),
-                                                                      ],
-                                                                    ),
-                                                                  ),
-                                                              ],
+                                                    itemCount: _messages.length,
+                                                    itemBuilder: (_, i) {
+                                                      final message =
+                                                          _messages[i];
+                                                      final run = _activeRun;
+                                                      final lastReply =
+                                                          i ==
+                                                              _messages.length -
+                                                                  1 &&
+                                                          !message.isUser &&
+                                                          _ready;
+                                                      Widget bubble() {
+                                                        final active =
+                                                            run != null &&
+                                                            identical(
+                                                              run.reply,
+                                                              message,
                                                             );
-                                                          }
+                                                        return Column(
+                                                          crossAxisAlignment:
+                                                              CrossAxisAlignment
+                                                                  .stretch,
+                                                          children: [
+                                                            if (active)
+                                                              ValueListenableBuilder<
+                                                                int
+                                                              >(
+                                                                valueListenable:
+                                                                    run.statusRevision,
+                                                                builder:
+                                                                    (
+                                                                      context,
+                                                                      _,
+                                                                      _,
+                                                                    ) => _liveStatus(
+                                                                      context,
+                                                                      run,
+                                                                    ),
+                                                              ),
+                                                            MessageBubble(
+                                                              message: message,
+                                                              scheme: scheme,
+                                                              onRetry: lastReply
+                                                                  ? _retry
+                                                                  : null,
+                                                              onContinue:
+                                                                  lastReply &&
+                                                                      message
+                                                                          .canContinue
+                                                                  ? _continue
+                                                                  : null,
+                                                              onEdit:
+                                                                  message.isUser &&
+                                                                      _ready
+                                                                  ? () =>
+                                                                        _edit(i)
+                                                                  : null,
+                                                              onSpeak:
+                                                                  _speech.available &&
+                                                                      !message
+                                                                          .isUser &&
+                                                                      message
+                                                                          .content
+                                                                          .isNotEmpty &&
+                                                                      !active
+                                                                  ? () => _readAloud(
+                                                                      message,
+                                                                    )
+                                                                  : null,
+                                                              speaking:
+                                                                  identical(
+                                                                    _speaking,
+                                                                    message,
+                                                                  ),
+                                                            ),
+                                                            if (message
+                                                                    .attachments
+                                                                    .isNotEmpty ||
+                                                                message
+                                                                    .attachmentImages
+                                                                    .isNotEmpty)
+                                                              Padding(
+                                                                padding:
+                                                                    const EdgeInsets.only(
+                                                                      left: 36,
+                                                                      bottom:
+                                                                          10,
+                                                                    ),
+                                                                child: AttachmentStrip(
+                                                                  alignEnd:
+                                                                      true,
+                                                                  items: [
+                                                                    for (final name in {
+                                                                      ...message
+                                                                          .attachments,
+                                                                      ...message
+                                                                          .attachmentImages
+                                                                          .keys,
+                                                                    })
+                                                                      (
+                                                                        name:
+                                                                            name,
+                                                                        draft:
+                                                                            null,
+                                                                        saved: message
+                                                                            .attachmentImages[name],
+                                                                      ),
+                                                                  ],
+                                                                ),
+                                                              ),
+                                                          ],
+                                                        );
+                                                      }
 
-                                                          return PrismPresence(
-                                                            key: ObjectKey(
+                                                      return PrismPresence(
+                                                        key: ObjectKey(message),
+                                                        token: message,
+                                                        animateOnMount:
+                                                            _entering.remove(
                                                               message,
                                                             ),
-                                                            token: message,
-                                                            animateOnMount:
-                                                                _entering
-                                                                    .remove(
-                                                                      message,
-                                                                    ),
-                                                            child: SizeChangedLayoutNotifier(
-                                                              child:
-                                                                  identical(
-                                                                    message,
-                                                                    run?.reply,
-                                                                  )
-                                                                  ? ValueListenableBuilder<
-                                                                      int
-                                                                    >(
-                                                                      valueListenable:
-                                                                          _revision,
-                                                                      builder:
-                                                                          (
-                                                                            _,
-                                                                            _,
-                                                                            _,
-                                                                          ) =>
-                                                                              bubble(),
-                                                                    )
-                                                                  : bubble(),
-                                                            ),
-                                                          );
-                                                        },
-                                                      ),
-                                              ),
-                                            ),
+                                                        child: SizeChangedLayoutNotifier(
+                                                          child:
+                                                              identical(
+                                                                message,
+                                                                run?.reply,
+                                                              )
+                                                              ? ValueListenableBuilder<
+                                                                  int
+                                                                >(
+                                                                  valueListenable:
+                                                                      _revision,
+                                                                  builder: (
+                                                                    _,
+                                                                    _,
+                                                                    _,
+                                                                  ) => bubble(),
+                                                                )
+                                                              : bubble(),
+                                                        ),
+                                                      );
+                                                    },
+                                                  ),
                                           ),
                                         ),
                                       ),
-                                      Positioned(
-                                        bottom: _composerHeight + 16,
-                                        right: 18,
-                                        child: ValueListenableBuilder<bool>(
-                                          valueListenable: _showLatest,
-                                          builder: (context, show, _) =>
-                                              !show || _messages.isEmpty
-                                              ? const SizedBox.shrink()
-                                              : _FrostedLatestButton(
-                                                  onPressed: _followLatest,
-                                                  scheme: scheme,
-                                                ),
-                                        ),
-                                      ),
-                                      Positioned(
-                                        bottom: 8,
-                                        left: 0,
-                                        right: 0,
-                                        child:
-                                            NotificationListener<
-                                              SizeChangedLayoutNotification
-                                            >(
-                                              onNotification: (_) {
-                                                _measureComposer();
-                                                return false;
-                                              },
-                                              child: SizeChangedLayoutNotifier(
-                                                child: Column(
-                                                  key: _composerKey,
-                                                  mainAxisSize:
-                                                      MainAxisSize.min,
+                                    ),
+                                  ),
+                                  Positioned(
+                                    bottom: _composerHeight + 16,
+                                    right: 18,
+                                    child: ValueListenableBuilder<bool>(
+                                      valueListenable: _showLatest,
+                                      builder: (context, show, _) =>
+                                          !show || _messages.isEmpty
+                                          ? const SizedBox.shrink()
+                                          : _FrostedLatestButton(
+                                              onPressed: _followLatest,
+                                              scheme: scheme,
+                                            ),
+                                    ),
+                                  ),
+                                  Positioned(
+                                    bottom: 8,
+                                    left: 0,
+                                    right: 0,
+                                    child:
+                                        NotificationListener<
+                                          SizeChangedLayoutNotification
+                                        >(
+                                          onNotification: (_) {
+                                            _measureComposer();
+                                            return false;
+                                          },
+                                          child: SizeChangedLayoutNotifier(
+                                            child: Column(
+                                              key: _composerKey,
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                prism.AnimatedEntries(
                                                   children: [
-                                                    prism.AnimatedEntries(
-                                                      children: [
-                                                        if (_error != null)
-                                                          Padding(
-                                                            key: const ValueKey(
-                                                              'chat-error',
+                                                    if (_error != null)
+                                                      Padding(
+                                                        key: const ValueKey(
+                                                          'chat-error',
+                                                        ),
+                                                        padding:
+                                                            const EdgeInsets.fromLTRB(
+                                                              18,
+                                                              0,
+                                                              18,
+                                                              8,
                                                             ),
-                                                            padding:
-                                                                const EdgeInsets.fromLTRB(
-                                                                  18,
-                                                                  0,
-                                                                  18,
-                                                                  8,
-                                                                ),
-                                                            child: Text(
-                                                              _error!,
-                                                              style: prism
-                                                                  .AppTextStyle
-                                                                  .footnote
-                                                                  .of(context)
-                                                                  .copyWith(
-                                                                    color: scheme
-                                                                        .error,
-                                                                  ),
-                                                            ),
-                                                          ),
-                                                      ],
-                                                    ),
-                                                    _composer(
-                                                      context,
-                                                      glass,
-                                                      scheme,
-                                                    ),
+                                                        child: Text(
+                                                          _error!,
+                                                          style: prism
+                                                              .AppTextStyle
+                                                              .footnote
+                                                              .of(context)
+                                                              .copyWith(
+                                                                color: scheme
+                                                                    .error,
+                                                              ),
+                                                        ),
+                                                      ),
                                                   ],
                                                 ),
-                                              ),
+                                                _composer(
+                                                  context,
+                                                  glass,
+                                                  scheme,
+                                                ),
+                                              ],
                                             ),
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                              if (phone)
-                                TickerMode(
-                                  enabled: _phoneTab == 0,
-                                  child: _history(
-                                    inline: true,
-                                    showHeading: false,
-                                  ),
-                                ),
-                              if (phone)
-                                TickerMode(
-                                  enabled: _phoneTab == 2,
-                                  child: _restoring
-                                      ? const Center(
-                                          child: prism.ActivityIndicator(
-                                            semanticLabel: '正在读取设置',
                                           ),
-                                        )
-                                      : _settingsPanel(inline: true),
-                                ),
-                            ],
+                                        ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            history: phone
+                                ? _history(inline: true, showHeading: false)
+                                : const SizedBox.shrink(),
+                            settings: !phone
+                                ? const SizedBox.shrink()
+                                : _restoring
+                                ? const Center(
+                                    child: prism.ActivityIndicator(
+                                      semanticLabel: '正在读取设置',
+                                    ),
+                                  )
+                                : _settingsPanel(inline: true),
                           ),
                         ),
                         if (phone)

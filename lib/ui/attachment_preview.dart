@@ -334,10 +334,12 @@ class _AttachmentTileState extends State<_AttachmentTile> {
                 ),
               ),
               if (widget.remove != null)
-                prism.IconButton(
-                  tooltip: '移除附件',
-                  onPressed: widget.remove,
-                  icon: const GlyphIcon(Glyphs.close),
+                ElasticControl(
+                  child: prism.IconButton(
+                    tooltip: '移除附件',
+                    onPressed: widget.remove,
+                    icon: const GlyphIcon(Glyphs.close),
+                  ),
                 ),
             ],
           ),
@@ -578,16 +580,18 @@ class _CinemaImageState extends State<_CinemaImage> {
                 alignment: AlignmentDirectional.centerEnd,
                 child: Padding(
                   padding: const EdgeInsetsDirectional.fromSTEB(12, 6, 12, 4),
-                  child: prism.LiquidGlass(
-                    style: prism.LiquidGlassStyle.pill(scheme),
-                    borderRadius: prism.AppRadius.full,
-                    child: prism.IconButton(
-                      key: const ValueKey('attachment-preview-close'),
-                      tooltip: '关闭图片',
-                      onPressed: () => Navigator.of(context).maybePop(),
-                      icon: const GlyphIcon(
-                        Glyphs.close,
-                        color: Color(0xfff2f4f8),
+                  child: ElasticControl(
+                    child: prism.LiquidGlass(
+                      style: prism.LiquidGlassStyle.pill(scheme),
+                      borderRadius: prism.AppRadius.full,
+                      child: prism.IconButton(
+                        key: const ValueKey('attachment-preview-close'),
+                        tooltip: '关闭图片',
+                        onPressed: () => Navigator.of(context).maybePop(),
+                        icon: const GlyphIcon(
+                          Glyphs.close,
+                          color: Color(0xfff2f4f8),
+                        ),
                       ),
                     ),
                   ),
@@ -780,10 +784,12 @@ class _FileSheetState extends State<_FileSheet> {
                     ],
                   ),
                 ),
-                prism.IconButton(
-                  tooltip: '关闭附件',
-                  icon: const GlyphIcon(Glyphs.close),
-                  onPressed: () => Navigator.of(context).maybePop(),
+                ElasticControl(
+                  child: prism.IconButton(
+                    tooltip: '关闭附件',
+                    icon: const GlyphIcon(Glyphs.close),
+                    onPressed: () => Navigator.of(context).maybePop(),
+                  ),
                 ),
               ],
             ),
@@ -843,9 +849,12 @@ class _FileSheetState extends State<_FileSheet> {
                     .copyWith(color: scheme.error),
               ),
             Builder(
-              builder: (button) => prism.TextButton(
-                onPressed: _sharing ? null : () => unawaited(_share(button)),
-                child: const Text('分享文件'),
+              builder: (button) => ElasticControl(
+                enabled: !_sharing,
+                child: prism.TextButton(
+                  onPressed: _sharing ? null : () => unawaited(_share(button)),
+                  child: const Text('分享文件'),
+                ),
               ),
             ),
           ],
