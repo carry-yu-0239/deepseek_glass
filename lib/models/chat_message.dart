@@ -1,4 +1,5 @@
 import 'package:uuid/uuid.dart';
+
 import 'generation_settings.dart';
 import 'usage.dart';
 
@@ -14,6 +15,7 @@ class ChatMessage {
     this.stopReason,
     this.generation,
     this.usage,
+    this.classroomEvidence,
     Map<String, String>? attachmentImages,
     List<String>? attachments,
   }) : createdAt = createdAt ?? DateTime.now(),
@@ -30,6 +32,7 @@ class ChatMessage {
   final List<String> attachments;
   final Map<String, String> attachmentImages;
   DeepSeekUsage? usage;
+  final String? classroomEvidence;
   bool get canContinue =>
       status == MessageStatus.interrupted &&
       (stopReason == 'max_tokens' || stopReason == 'stopped') &&
@@ -63,6 +66,7 @@ class ChatMessage {
     if (attachments.isNotEmpty) 'attachments': attachments,
     if (attachmentImages.isNotEmpty) 'attachmentImages': attachmentImages,
     if (usage != null) 'usage': usage!.toJson(),
+    if (classroomEvidence != null) 'classroomEvidence': classroomEvidence,
   };
   factory ChatMessage.fromJson(Map<String, dynamic> json) {
     final role = json['role'] as String;
@@ -79,6 +83,7 @@ class ChatMessage {
     return ChatMessage(
       role: role,
       content: content,
+      classroomEvidence: json['classroomEvidence'] as String?,
       status: status,
       stopReason: json['stopReason'] as String?,
       generation: json['generation'] is Map<String, dynamic>
@@ -113,6 +118,8 @@ class ChatSession {
     this.pinned = false,
     this.favorite = false,
     this.archived = false,
+    this.classroomMode = false,
+    this.hasClassroomRecord = false,
   }) : id = id ?? const Uuid().v4(),
        messages = messages ?? [];
   final String id;
@@ -120,7 +127,7 @@ class ChatSession {
   String? name;
   final String? parentId;
   String? projectId;
-  bool pinned, favorite, archived;
+  bool pinned, favorite, archived, classroomMode, hasClassroomRecord;
   String get title {
     if (name case final title? when title.trim().isNotEmpty) return title;
     for (final m in messages) {
@@ -138,6 +145,8 @@ class ChatSession {
     if (pinned) 'pinned': true,
     if (favorite) 'favorite': true,
     if (archived) 'archived': true,
+    if (classroomMode) 'classroomMode': true,
+    if (hasClassroomRecord) 'hasClassroomRecord': true,
     'messages': messages.map((m) => m.toJson()).toList(),
   };
   factory ChatSession.fromJson(Map<String, dynamic> json) => ChatSession(
@@ -148,6 +157,8 @@ class ChatSession {
     pinned: json['pinned'] == true,
     favorite: json['favorite'] == true,
     archived: json['archived'] == true,
+    classroomMode: json['classroomMode'] == true,
+    hasClassroomRecord: json['hasClassroomRecord'] == true,
     messages: (json['messages'] as List)
         .map((e) => ChatMessage.fromJson(Map<String, dynamic>.from(e as Map)))
         .toList(),

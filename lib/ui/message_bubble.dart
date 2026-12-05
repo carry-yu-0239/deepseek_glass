@@ -1,4 +1,5 @@
 import 'dart:async';
+
 import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
@@ -7,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../models/chat_message.dart';
 import 'appearance_scope.dart';
+import 'attachment_preview.dart';
 import 'glass_chip.dart';
 import 'prism_motion.dart';
 import 'rich_reply.dart';
@@ -20,11 +22,14 @@ class MessageBubble extends StatefulWidget {
     this.onEdit,
     this.onSpeak,
     this.speaking = false,
+    this.liveStatus,
   });
   final ChatMessage message;
   final prism.ColorScheme scheme;
   final VoidCallback? onRetry, onContinue, onEdit, onSpeak;
   final bool speaking;
+  // Optional independently updated phase and timing, shown by the badge.
+  final Widget? liveStatus;
   @override
   State<MessageBubble> createState() => MessageBubbleState();
 }
@@ -74,9 +79,8 @@ class MessageBubbleState extends State<MessageBubble> {
       }
     }
     if (nextThoughts.length != _thoughts.length ||
-        Iterable<int>.generate(
-          nextThoughts.length,
-        ).any((i) => _thoughts[i] != nextThoughts[i])) {
+        Iterable<int>.generate(nextThoughts.length)
+            .any((i) => _thoughts[i] != nextThoughts[i])) {
       _joinedThought = null;
       _thoughts = nextThoughts;
     }
@@ -154,68 +158,77 @@ class MessageBubbleState extends State<MessageBubble> {
     final caption = prism.AppTextStyle.caption1
         .of(context)
         .copyWith(color: scheme.onSurfaceVariant);
-    if (message.isUser && message.content.isEmpty)
-      return const SizedBox.shrink();
-    if (message.isUser)
+    if (message.isUser) {
+      final names = {...message.attachments, ...message.attachmentImages.keys};
+      if (message.content.isEmpty && names.isEmpty) {
+        return const SizedBox.shrink();
+      }
       return Align(
-        alignment: Alignment.centerRight,
+        alignment: AlignmentDirectional.centerEnd,
         child: Padding(
-          padding: const EdgeInsets.only(bottom: 12, left: 36),
+          padding: const EdgeInsetsDirectional.only(bottom: 12, start: 36),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
-              Semantics(
-                onLongPress: message.content.isEmpty
-                    ? null
-                    : () => _userActions(message),
-                child: GestureDetector(
-                  excludeFromSemantics: true,
-                  onLongPress: message.content.isEmpty
-                      ? null
-                      : () => _userActions(message),
-                  child: prism.LiquidGlass(
-                    style: prism.LiquidGlassStyle.lerp(
-                      prism.LiquidGlassStyle.regular(scheme),
-                      prism.LiquidGlassStyle.tinted(scheme, scheme.primary),
-                      .24,
-                    ),
-                    borderRadius: prism.AppRadius.lg,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 15,
-                        vertical: 11,
+              if (message.content.isNotEmpty)
+                Semantics(
+                  onLongPress: () => _userActions(message),
+                  child: GestureDetector(
+                    excludeFromSemantics: true,
+                    onLongPress: () => _userActions(message),
+                    child: prism.LiquidGlass(
+                      style: prism.LiquidGlassStyle.lerp(
+                        prism.LiquidGlassStyle.regular(scheme),
+                        prism.LiquidGlassStyle.tinted(scheme, scheme.primary),
+                        .24,
                       ),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (message.content.isNotEmpty)
-                            Text(
-                              message.content,
-                              style: GlassAppearanceScope.of(context)
-                                  .applyReadingTypography(
-                                    prism.AppTextStyle.body
-                                        .of(context)
-                                        .copyWith(color: scheme.onSurface),
-                                  ),
-                            ),
-                        ],
+                      borderRadius: prism.AppRadius.lg,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 15,
+                          vertical: 11,
+                        ),
+                        child: Text(
+                          message.content,
+                          style: GlassAppearanceScope.of(context)
+                              .applyReadingTypography(
+                                prism.AppTextStyle.body
+                                    .of(context)
+                                    .copyWith(color: scheme.onSurface),
+                              ),
+                        ),
                       ),
                     ),
                   ),
                 ),
-              ),
+              if (names.isNotEmpty)
+                AttachmentStrip(
+                  alignEnd: true,
+                  items: [
+                    for (final name in names)
+                      (
+                        name: name,
+                        draft: null,
+                        saved: message.attachmentImages[name],
+                      ),
+                  ],
+                ),
               if (_copied) Text('已复制', style: caption),
               if (widget.onEdit != null)
                 prism.IconButton(
                   tooltip: '编辑提问',
                   onPressed: widget.onEdit,
-                  icon: const GlyphIcon(ChatGlyphs.edit),
+                  icon: GlyphIcon(
+                    ChatGlyphs.edit,
+                    size: 17,
+                    color: scheme.onSurfaceVariant,
+                  ),
                 ),
             ],
           ),
         ),
       );
+    }
     final generating =
         message.status == MessageStatus.pending ||
         message.status == MessageStatus.streaming;
@@ -231,6 +244,7 @@ class MessageBubbleState extends State<MessageBubble> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
+            key: const ValueKey('assistant-badge'),
             children: [
               prism.LiquidGlass(
                 style: glass,
@@ -247,12 +261,43 @@ class MessageBubbleState extends State<MessageBubble> {
                 ),
               ),
               const SizedBox(width: 8),
-              Text(
-                'DeepSeek',
-                style: prism.AppTextStyle.subheadline
-                    .of(context, emphasized: true)
-                    .copyWith(color: scheme.onSurface),
+              Flexible(
+                child: Text(
+                  'DeepSeek',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: prism.AppTextStyle.subheadline
+                      .of(context, emphasized: true)
+                      .copyWith(color: scheme.onSurface),
+                ),
               ),
+              if (generating) ...[
+                const SizedBox(width: 10),
+                if (!MediaQuery.disableAnimationsOf(context)) ...[
+                  ExcludeSemantics(
+                    child: prism.ActivityIndicator(
+                      size: 12,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(width: 5),
+                ],
+                Flexible(
+                  flex: 2,
+                  child: DefaultTextStyle.merge(
+                    style: caption,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    child:
+                        widget.liveStatus ??
+                        Text(
+                          hasThought && message.content.isEmpty
+                              ? '正在思考'
+                              : '正在生成',
+                        ),
+                  ),
+                ),
+              ],
             ],
           ),
           const SizedBox(height: 8),
@@ -261,7 +306,6 @@ class MessageBubbleState extends State<MessageBubble> {
               text: thought,
               expanded: _showThinking,
               streaming: generating,
-              active: generating && message.content.isEmpty,
               scheme: scheme,
               onPressed: () {
                 playGlassFeedback(context);
@@ -270,12 +314,7 @@ class MessageBubbleState extends State<MessageBubble> {
             ),
             const SizedBox(height: 11),
           ],
-          if (message.content.isEmpty && generating)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 8),
-              child: prism.ActivityIndicator(size: 22, semanticLabel: '正在生成'),
-            )
-          else if (message.content.isNotEmpty)
+          if (message.content.isNotEmpty)
             RichReply(
               text: message.content,
               scheme: scheme,
@@ -358,13 +397,12 @@ class _ReasoningPane extends StatelessWidget {
     required this.text,
     required this.expanded,
     required this.streaming,
-    required this.active,
     required this.scheme,
     required this.onPressed,
   });
 
   final String text;
-  final bool expanded, streaming, active;
+  final bool expanded, streaming;
   final prism.ColorScheme scheme;
   final VoidCallback onPressed;
 
@@ -420,18 +458,15 @@ class _ReasoningPane extends StatelessWidget {
                 tapTarget: const Size(44, 44),
                 child: Row(
                   children: [
-                    if (active && !reduced)
-                      const prism.ActivityIndicator(size: 15)
-                    else
-                      GlyphIcon(
-                        ChatGlyphs.thinking,
-                        size: 16,
-                        color: scheme.primary,
-                      ),
+                    GlyphIcon(
+                      ChatGlyphs.thinking,
+                      size: 16,
+                      color: scheme.primary,
+                    ),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        active ? '正在思考' : '思考过程',
+                        '思考过程',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: header,

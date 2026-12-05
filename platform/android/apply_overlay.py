@@ -41,6 +41,12 @@ def main():
         if not any(node.get(a("name")) == permission for node in root.findall("uses-permission")):
             root.insert(0, ET.Element("uses-permission", {a("name"): permission}))
 
+    if not any(node.get(a("name")) == "android.hardware.camera.any" for node in root.findall("uses-feature")):
+        root.insert(0, ET.Element("uses-feature", {
+            a("name"): "android.hardware.camera.any",
+            a("required"): "false",
+        }))
+
     app = root.find("application")
     if app is None:
         raise RuntimeError("Android runner application is missing")
@@ -63,6 +69,18 @@ def main():
             a("stopWithTask"): "true",
         })
 
+    if not any(node.get(a("name")) == ".GlassSeekCameraProvider" for node in app.findall("provider")):
+        provider = ET.SubElement(app, "provider", {
+            a("name"): ".GlassSeekCameraProvider",
+            a("authorities"): "${applicationId}.glassseek.camera",
+            a("exported"): "false",
+            a("grantUriPermissions"): "true",
+        })
+        ET.SubElement(provider, "meta-data", {
+            a("name"): "android.support.FILE_PROVIDER_PATHS",
+            a("resource"): "@xml/glassseek_camera_paths",
+        })
+
     ET.indent(tree)
     tree.write(manifest, encoding="utf-8", xml_declaration=True)
 
@@ -71,6 +89,34 @@ def main():
         raise RuntimeError(f"Unexpected generated Kotlin package: {kotlin}")
     for source in (src / "kotlin").glob("*.kt"):
         shutil.copy2(source, kotlin / source.name)
+    gradle = repo / "android" / "app" / "build.gradle.kts"
+    dependencies = (
+        'implementation("androidx.core:core:1.13.1")',
+        'implementation("com.tom-roush:pdfbox-android:2.0.27.0")',
+    )
+    gradle_source = gradle.read_text(encoding="utf-8")
+    missing = [line for line in dependencies if line not in gradle_source]
+    if missing:
+        with gradle.open("a", encoding="utf-8") as file:
+            file.write("\ndependencies {\n" + "\n".join(f"    {line}" for line in missing) + "\n}\n")
+
+    rules = "glassseek-proguard-rules.pro"
+    shutil.copy2(src / rules, gradle.parent / rules)
+    rule_entry = f'proguardFiles("{rules}")'
+    if rule_entry not in gradle_source:
+        with gradle.open("a", encoding="utf-8") as file:
+            file.write(
+                '\nandroid {\n    buildTypes {\n        getByName("release") {\n'
+                f"            {rule_entry}\n"
+                "        }\n    }\n}\n"
+            )
+
+    resources = src / "res"
+    for source in resources.rglob("*"):
+        if source.is_file():
+            destination = android / "res" / source.relative_to(resources)
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, destination)
 
 
 if __name__ == "__main__":

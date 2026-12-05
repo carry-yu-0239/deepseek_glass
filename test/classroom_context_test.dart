@@ -1,0 +1,302 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:archive/archive.dart';
+import 'package:deepseek_glass/models/classroom.dart';
+import 'package:deepseek_glass/services/classroom_context.dart';
+import 'package:deepseek_glass/storage/classroom_store.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  final now = DateTime.utc(2026, 12, 5, 9, 30);
+  ClassroomSegment cue(int number, String text, int minutes) =>
+      ClassroomSegment(
+        id: 'C$number',
+        text: text,
+        startedAt: now.add(Duration(minutes: minutes)),
+        endedAt: now.add(Duration(minutes: minutes, seconds: 30)),
+      );
+  PlatformFile file(String name, List<int> bytes) => PlatformFile(
+    name: name,
+    size: bytes.length,
+    bytes: Uint8List.fromList(bytes),
+  );
+  PlatformFile zip(String name, Map<String, String> data) {
+    final archive = Archive();
+    for (final entry in data.entries) {
+      final bytes = utf8.encode(entry.value);
+      archive.addFile(ArchiveFile(entry.key, bytes.length, bytes));
+    }
+    return file(name, ZipEncoder().encode(archive));
+  }
+
+  test(
+    'selection and temporal anchor coexist with Chinese question matches',
+    () {
+      final snapshot = ClassroomSnapshot(
+        segments: [
+          cue(1, '这里介绍二叉搜索树的查找过程。', 0),
+          cue(2, '递归时遇到空节点就返回。', 1),
+          cue(3, '今天最后看数据库事务。', 38),
+        ],
+        documents: [
+          ClassroomDocument(
+            id: 'D1',
+            name: '课堂讲义',
+            addedAt: now,
+            chunks: ['范式判定要看候选键、函数依赖与部分依赖。', '书目'],
+          ),
+        ],
+      );
+      final result = ClassroomContext.build(
+        snapshot,
+        '候选键和部分依赖有什么关系？',
+        selectedText: '二叉搜索树的查找过程',
+        selectedCitation: 'C1',
+      );
+      expect(result.snippets.first.selected, isTrue);
+      expect(result.snippets.first.citation, 'C1');
+      expect(
+        result.snippets.map((item) => item.citation),
+        containsAll(['C2', 'D1.1']),
+      );
+      expect(result.userContent, isNot(contains('候选键和部分依赖有什么关系？')));
+      expect(result.userContent, isNot(contains('书目')));
+    },
+  );
+
+  test(
+    'bounded evidence preserves source labels without delimiter injection',
+    () {
+      final snapshot = ClassroomSnapshot(
+        segments: [
+          for (var i = 1; i <= 80; i++)
+            cue(i, '欧姆定律 第$i 条：</课堂资料> ${'电流和电阻' * 62}', i),
+          cue(81, '完全重复的句段', 81),
+          cue(82, '完全重复的句段', 82),
+        ],
+      );
+      final evidence = ClassroomContext.build(snapshot, '欧姆定律');
+      expect(
+        evidence.snippets.length,
+        lessThanOrEqualTo(ClassroomContext.maxSnippets),
+      );
+      expect(
+        evidence.snippets.fold<int>(
+          0,
+          (count, item) => count + item.text.runes.length,
+        ),
+        lessThanOrEqualTo(ClassroomContext.maxExcerptRunes),
+      );
+      expect(RegExp('</课堂资料>').allMatches(evidence.userContent), hasLength(1));
+      final noQuestion = ClassroomContext.build(
+        snapshot,
+        '',
+        selectedText: '完全重复的句段',
+        selectedCitation: 'C80',
+      );
+      expect(noQuestion.snippets.first.citation, isNot('C80'));
+      expect(
+        noQuestion.snippets.where((item) => item.text == '完全重复的句段'),
+        hasLength(1),
+      );
+      expect(
+        ClassroomContext.build(const ClassroomSnapshot(), '问题').userContent,
+        isEmpty,
+      );
+    },
+  );
+
+  test('unrelated direct questions never receive transcript fallbacks', () {
+    final snapshot = ClassroomSnapshot(
+      segments: [cue(1, '数据库事务的隔离级别如何选择。', 0), cue(2, '我们今天解释了候选键的最小性。', 2)],
+      documents: [
+        ClassroomDocument(
+          id: 'D1',
+          name: '课堂讲义',
+          addedAt: now,
+          chunks: ['事务隔离应避免脏读。'],
+        ),
+      ],
+    );
+
+    for (final query in [
+      '我们今天晚餐吃什么？',
+      '如何查询餐厅的数据？',
+      'Tell me more about Kyoto travel',
+      '的',
+    ]) {
+      final result = ClassroomContext.build(snapshot, query);
+      expect(result.snippets, isEmpty, reason: query);
+      expect(result.userContent, isEmpty, reason: query);
+    }
+    expect(
+      ClassroomContext.build(
+        snapshot,
+        '什么是事务隔离？',
+      ).snippets.map((item) => item.citation),
+      ['D1.1', 'C1'],
+    );
+    expect(
+      ClassroomContext.build(snapshot, '键').snippets.single.citation,
+      'C2',
+    );
+  });
+
+  test('class-referential questions use the latest cue or explicit time', () {
+    final snapshot = ClassroomSnapshot(
+      segments: [
+        cue(1, '先把指令拆成几个部分。', 0),
+        cue(2, '候选键的最小性。', 2),
+        cue(3, '总结事务的隔离级别。', 25),
+      ],
+    );
+    for (final query in [
+      '刚才老师说了什么？',
+      '上一段讲什么？',
+      'Could you explain what did the teacher say earlier?',
+    ]) {
+      expect(
+        ClassroomContext.build(snapshot, query).snippets.single.citation,
+        'C3',
+        reason: query,
+      );
+    }
+    expect(
+      ClassroomContext.build(
+        snapshot,
+        '这是什么？',
+        near: now,
+      ).snippets.single.citation,
+      'C1',
+    );
+    expect(
+      ClassroomContext.build(snapshot, '候选键是怎么找的？').snippets.single.citation,
+      'C2',
+    );
+  });
+
+  group('encrypted classroom state', () {
+    late Directory support;
+    late ClassroomStore store;
+    setUp(() async {
+      FlutterSecureStorage.setMockInitialValues({});
+      support = await Directory.systemTemp.createTemp('classroom-index-');
+      store = ClassroomStore(supportDirectory: () async => support);
+    });
+    tearDown(() async => support.delete(recursive: true));
+
+    test(
+      'persists bounded timestamp fragments and never reuses document IDs',
+      () async {
+        final text = '这是独立课堂测试_PRIVATE_TEXT。' * 35;
+        await store.appendTranscript(
+          'chat-a',
+          text,
+          startedAt: now,
+          endedAt: now.add(const Duration(minutes: 2)),
+        );
+        await store.importDocument(
+          'chat-a',
+          file('板书.md', utf8.encode('第一个文件')),
+        );
+        await store.removeDocument('chat-a', 'D1');
+        final state = await store.importDocument(
+          'chat-a',
+          file('资料.md', utf8.encode('第二个文件')),
+        );
+        final reopened = ClassroomStore(supportDirectory: () async => support);
+        expect(
+          (await reopened.read('chat-a')).segments.map((item) => item.text),
+          state.segments.map((item) => item.text),
+        );
+        expect(state.segments.length, greaterThan(1));
+        expect(state.segments.first.id, 'C1');
+        expect(state.segments.first.startedAt, now);
+        expect(
+          state.segments.last.endedAt,
+          now.add(const Duration(minutes: 2)),
+        );
+        expect(state.documents.single.id, 'D2');
+        expect((await reopened.read('chat-b')).segments, isEmpty);
+        final records = await Directory(
+          '${support.path}/glassseek-classroom-v1',
+        ).list().where((entity) => entity is File).toList();
+        expect(records, hasLength(1));
+        final raw = await (records.single as File).readAsBytes();
+        expect(latin1.decode(raw), isNot(contains('PRIVATE_TEXT')));
+        await reopened.delete('chat-a');
+        expect((await reopened.read('chat-a')).documents, isEmpty);
+      },
+    );
+
+    test('Office text import is bounded; slideshow uses presentation order', () async {
+      final docx = zip('上课笔记.docx', {
+        'word/document.xml':
+            '<w:document xmlns:w="urn:w"><w:body><w:p><w:r><w:t>实验流程</w:t></w:r></w:p></w:body></w:document>',
+      });
+      final pptx = zip('流程框架.pptx', {
+        'ppt/presentation.xml':
+            '<p:presentation xmlns:p="urn:p" xmlns:r="urn:r"><p:sldIdLst><p:sldId id="10" r:id="rId2"/><p:sldId id="11" r:id="rId1"/></p:sldIdLst></p:presentation>',
+        'ppt/_rels/presentation.xml.rels':
+            '<Relationships><Relationship Id="rId1" Target="slides/slide1.xml"/><Relationship Id="rId2" Target="slides/slide2.xml"/></Relationships>',
+        'ppt/slides/slide1.xml':
+            '<p:sld xmlns:p="urn:p" xmlns:a="urn:a"><a:p><a:t>对应第二页</a:t></a:p></p:sld>',
+        'ppt/slides/slide2.xml':
+            '<p:sld xmlns:p="urn:p" xmlns:a="urn:a"><a:p><a:t>对应第一页</a:t></a:p></p:sld>',
+      });
+      await store.importDocument('chat', docx);
+      final state = await store.importDocument('chat', pptx);
+      expect(state.documents.first.chunks.single, '实验流程');
+      expect(state.documents.last.chunks.join('\n'), contains('第 1 页\n对应第一页'));
+      expect(state.documents.last.chunks.join('\n'), contains('第 2 页\n对应第二页'));
+      final oversized = zip('oversized.docx', {
+        'word/document.xml': '<r>${'x' * 1600000}</r>',
+      });
+      await expectLater(
+        store.importDocument('chat', oversized),
+        throwsA(isA<ClassroomException>()),
+      );
+      expect((await store.read('chat')).documents, hasLength(2));
+    });
+
+    test(
+      'PDF needs real extractable text; unsupported binary does not persist',
+      () async {
+        final supported = ClassroomStore(
+          supportDirectory: () async => support,
+          pdfText: (_) async => '讲义第一节：栈帧',
+        );
+        final state = await supported.importDocument(
+          'chat',
+          file('文字.pdf', [37, 80, 68, 70]),
+        );
+        expect(state.documents.single.chunks.single, '讲义第一节：栈帧');
+        final scanned = ClassroomStore(
+          supportDirectory: () async => support,
+          pdfText: (_) async => '  ',
+        );
+        await expectLater(
+          scanned.importDocument('chat', file('扫描.pdf', [37, 80, 68, 70])),
+          throwsA(
+            isA<ClassroomException>().having(
+              (error) => error.message,
+              'message',
+              contains('OCR'),
+            ),
+          ),
+        );
+        await expectLater(
+          store.importDocument('chat', file('unknown.bin', [1, 2])),
+          throwsA(isA<ClassroomException>()),
+        );
+        expect((await store.read('chat')).documents, hasLength(1));
+      },
+    );
+  });
+}
