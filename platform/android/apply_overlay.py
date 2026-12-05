@@ -100,6 +100,17 @@ def main():
         with gradle.open("a", encoding="utf-8") as file:
             file.write("\ndependencies {\n" + "\n".join(f"    {line}" for line in missing) + "\n}\n")
 
+    rules = "glassseek-proguard-rules.pro"
+    shutil.copy2(src / rules, gradle.parent / rules)
+    rule_entry = f'proguardFiles("{rules}")'
+    if rule_entry not in gradle_source:
+        with gradle.open("a", encoding="utf-8") as file:
+            file.write(
+                '\nandroid {\n    buildTypes {\n        getByName("release") {\n'
+                f"            {rule_entry}\n"
+                "        }\n    }\n}\n"
+            )
+
     resources = src / "res"
     for source in resources.rglob("*"):
         if source.is_file():

@@ -18,3 +18,12 @@
 GlassSeek's Messages API history, file handling and continuation behavior are
 adapted from [DeepSeek Chat Demo](https://github.com/deepseek-ai/chat-demo)
 (MIT). The original notice is included in `licenses/deepseek-chat-demo.txt`.
+
+
+## PDFBox Android
+
+- Source: https://github.com/TomRoush/PdfBox-Android
+- Version: 2.0.27.0
+- License: [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
+- GlassSeek uses it to read the text layer of local Android PDFs. The optional
+  JPX image decoder is not distributed with GlassSeek.
