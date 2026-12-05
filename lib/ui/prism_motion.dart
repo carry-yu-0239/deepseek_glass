@@ -112,6 +112,13 @@ abstract final class ChatGlyphs {
       role: GlyphRole.line,
     ),
   ]);
+  static const camera = Glyph([
+    GlyphPath(
+      'M4 7 H8 L10 4 H14 L16 7 H20 A1 1 0 0 1 21 8 V18 A1 1 0 0 1 20 19 H4 A1 1 0 0 1 3 18 V8 A1 1 0 0 1 4 7 Z',
+      role: GlyphRole.line,
+    ),
+    GlyphCircle(12, 13, 3.5),
+  ]);
   static const send = Glyph([
     GlyphPath('M12 19 V5 M5 12 L12 5 L19 12', role: GlyphRole.line),
   ]);

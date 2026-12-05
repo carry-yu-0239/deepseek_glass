@@ -3,6 +3,7 @@ package com.carryyu.glassseek.deepseek_glass
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Resources
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -19,10 +20,15 @@ import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
     private var channel: MethodChannel? = null
+    private var appearanceChannel: MethodChannel? = null
+    private val camera by lazy { CameraCapture(this) }
     private val imports = Executors.newSingleThreadExecutor()
     private val audioJobs = Executors.newSingleThreadExecutor()
     private val incoming = ArrayDeque<Map<String, Any>>()
     private var sessionToOpen: String? = null
+    private var classroom: ClassroomCapture? = null
+    private var awaitingClassroom: MethodChannel.Result? = null
+    private val classroomJobs = Executors.newSingleThreadExecutor()
     private var awaitingMic: MethodChannel.Result? = null
     private var capture: WavCapture? = null
     private var finishingCapture: WavCapture? = null
@@ -43,6 +49,9 @@ class MainActivity : FlutterActivity() {
     override fun onStop() {
         GenerationService.appVisible = false
         capture?.requestStop()
+        classroom?.stop()
+        awaitingClassroom?.error("MIC_CANCELLED", "转录已取消", null)
+        awaitingClassroom = null
         super.onStop()
     }
 
@@ -56,11 +65,35 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         channel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "glassseek/android")
         channel?.setMethodCallHandler(::handle)
+        appearanceChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "glassseek/appearance")
+        appearanceChannel?.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getSystemAccent" -> result.success(systemAccent())
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun systemAccent(): Long? {
+        if (Build.VERSION.SDK_INT < 31) return null
+        return try {
+            getColor(android.R.color.system_accent1_500).toLong() and 0xffffffffL
+        } catch (_: Resources.NotFoundException) {
+            null
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        camera.onActivityResult(requestCode, resultCode)
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         channel?.setMethodCallHandler(null)
         channel = null
+        appearanceChannel?.setMethodCallHandler(null)
+        appearanceChannel = null
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
@@ -68,6 +101,12 @@ class MainActivity : FlutterActivity() {
         awaitingMic?.error("MIC_PERMISSION", "录音已取消", null)
         awaitingMic = null
         discardRecording()
+        awaitingClassroom?.error("MIC_CANCELLED", "转录已取消", null)
+        awaitingClassroom = null
+        classroom?.discard()
+        classroom = null
+        classroomJobs.shutdown()
+        camera.close()
         player.close()
         imports.shutdown()
         audioJobs.shutdown()
@@ -85,6 +124,53 @@ class MainActivity : FlutterActivity() {
                 val session = sessionToOpen
                 sessionToOpen = null
                 result.success(session)
+            }
+            "capturePhoto" -> camera.start(result)
+            "classroomStart" -> {
+                if (awaitingClassroom != null || awaitingMic != null || capture != null || finishingCapture != null || classroom != null) {
+                    result.error("MIC_BUSY", "麦克风正在使用", null)
+                } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    awaitingClassroom = result
+                    requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_CLASSROOM_MIC)
+                } else startClassroom(result)
+            }
+            "classroomTake" -> result.success(classroom?.take() ?: mapOf("ended" to true))
+            "classroomFlush" -> {
+                val current = classroom ?: return result.success(mapOf("ended" to true))
+                classroomJobs.execute {
+                    val value = try { current.flush() } catch (_: Exception) { mapOf("error" to true) }
+                    runOnUiThread { result.success(value) }
+                }
+            }
+            "classroomStop" -> {
+                awaitingClassroom?.error("MIC_CANCELLED", "转录已取消", null)
+                awaitingClassroom = null
+                val current = classroom ?: return result.success(mapOf("ended" to true))
+                current.stop()
+                classroomJobs.execute {
+                    val value = try { current.finish() } catch (_: Exception) {
+                        current.discard()
+                        mapOf("ended" to true, "error" to true)
+                    }
+                    runOnUiThread {
+                        if (classroom === current) classroom = null
+                        result.success(value)
+                    }
+                }
+            }
+            "classroomReadPdf" -> {
+                val path = call.argument<String>("path") ?: return result.error("PDF", "无法读取 PDF", null)
+                imports.execute {
+                    try {
+                        val file = File(path).canonicalFile
+                        if (!file.path.startsWith(cacheDir.canonicalPath + File.separator) &&
+                            !file.path.startsWith(filesDir.canonicalPath + File.separator)) throw IOException("Not app-local")
+                        val text = ClassroomPdf.read(this, file)
+                        runOnUiThread { result.success(text) }
+                    } catch (_: Exception) {
+                        runOnUiThread { result.error("PDF", "无法读取 PDF 文本", null) }
+                    }
+                }
             }
             "generationStarted" -> {
                 val command = generationCommand(call, GenerationService.START)
@@ -109,7 +195,7 @@ class MainActivity : FlutterActivity() {
                 result.success(null)
             }
             "startRecording" -> {
-                if (awaitingMic != null) {
+                if (awaitingMic != null || awaitingClassroom != null || classroom != null) {
                     result.error("MIC_PERMISSION", "正在等待麦克风授权", null)
                 } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                     awaitingMic = result
@@ -182,7 +268,7 @@ class MainActivity : FlutterActivity() {
     private fun requestNotificationPermissionOnce() {
         if (Build.VERSION.SDK_INT < 33 ||
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED ||
-            awaitingMic != null) return
+            awaitingMic != null || awaitingClassroom != null) return
         val state = getSharedPreferences("glassseek_notifications", MODE_PRIVATE)
         if (state.getBoolean("requested", false)) return
         state.edit().putBoolean("requested", true).apply()
@@ -191,6 +277,13 @@ class MainActivity : FlutterActivity() {
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
+        if (requestCode == REQUEST_CLASSROOM_MIC) {
+            val pending = awaitingClassroom ?: return
+            awaitingClassroom = null
+            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startClassroom(pending)
+            else pending.error("MIC_PERMISSION", "未授予麦克风权限", null)
+            return
+        }
         if (requestCode != REQUEST_MIC) return
         val pending = awaitingMic ?: return
         awaitingMic = null
@@ -198,6 +291,20 @@ class MainActivity : FlutterActivity() {
             startCapture(pending)
         } else {
             pending.error("MIC_PERMISSION", "未授予麦克风权限", null)
+        }
+    }
+
+    private fun startClassroom(result: MethodChannel.Result) {
+        if (!GenerationService.appVisible || capture != null || finishingCapture != null || classroom != null) {
+            result.error("MIC_BUSY", "请在前台启动转录", null)
+            return
+        }
+        try {
+            val dir = File(cacheDir, CLASSROOM_DIR).apply { mkdirs() }
+            classroom = ClassroomCapture.start(dir)
+            result.success(null)
+        } catch (_: Exception) {
+            result.error("AUDIO", "无法打开麦克风", null)
         }
     }
 
@@ -370,7 +477,7 @@ class MainActivity : FlutterActivity() {
 
     private fun pruneCache() {
         val cutoff = System.currentTimeMillis() - 86_400_000L
-        for (folder in listOf(SHARE_DIR, RECORDINGS_DIR)) {
+        for (folder in listOf(SHARE_DIR, RECORDINGS_DIR, CLASSROOM_DIR, CameraCapture.CACHE_DIRECTORY)) {
             File(cacheDir, folder).listFiles()?.forEach { it.takeIf { item -> item.lastModified() < cutoff }?.delete() }
         }
     }
@@ -378,6 +485,8 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val REQUEST_MIC = 409
         private const val REQUEST_NOTIFICATIONS = 410
+        private const val REQUEST_CLASSROOM_MIC = 411
+        private const val CLASSROOM_DIR = "glassseek-classroom-audio"
         private const val MAX_FILES = 5
         private const val MB = 1024L * 1024L
         private const val IMPORT_TOTAL = 100L * MB

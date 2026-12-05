@@ -228,6 +228,29 @@ class AndroidBridge {
     }
   }
 
+  /// Launch the installed Android camera; never sends the photo itself.
+  /// The returned temporary file fits the same attachment flow as the picker.
+  static Future<PlatformFile?> capturePhoto() async {
+    if (!available) return null;
+    final shot = await _channel.invokeMapMethod<String, Object?>(
+      'capturePhoto',
+    );
+    if (shot == null) return null;
+    final name = shot['name'];
+    final path = shot['path'];
+    final size = shot['size'];
+    if (name is! String ||
+        !name.toLowerCase().endsWith('.jpg') ||
+        path is! String ||
+        path.isEmpty ||
+        size is! int ||
+        size <= 0 ||
+        size > 64 * 1024 * 1024) {
+      throw PlatformException(code: 'CAMERA_ERROR', message: '无法使用这张照片');
+    }
+    return PlatformFile(name: name, path: path, size: size);
+  }
+
   static Future<void> startRecording() {
     if (available) _listen();
     return _audio('startRecording');

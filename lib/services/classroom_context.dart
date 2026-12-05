@@ -1,0 +1,431 @@
+import 'dart:collection';
+import 'dart:convert';
+
+import '../models/classroom.dart';
+
+class ClassroomEvidenceSnippet {
+  const ClassroomEvidenceSnippet({
+    required this.citation,
+    required this.label,
+    required this.text,
+    this.selected = false,
+  });
+  final String citation, label, text;
+  final bool selected;
+}
+
+class ClassroomContextResult {
+  const ClassroomContextResult({
+    required this.userContent,
+    required this.snippets,
+  });
+  final String userContent;
+  final List<ClassroomEvidenceSnippet> snippets;
+}
+
+class ClassroomContext {
+  ClassroomContext._();
+
+  static const maxSnippetRunes = 380;
+  static const maxExcerptRunes = 2050;
+  static const maxSnippets = 7;
+  static const _maxCachedTerms = 1800;
+  static final _terms = LinkedHashMap<String, Set<String>>();
+  static final _canonicalSpacing = RegExp(
+    r'[^\p{Letter}\p{Number}]+',
+    unicode: true,
+  );
+  static final _white = RegExp(r'\s+');
+  static final _hasLatin = RegExp(r'[a-z]');
+  static final _classReference = RegExp(
+    r'刚才|方才|老师(?:说|讲|提(?:到|及))|上一段|前一段|课上|课堂上|这[一]?段|'
+    r'\b(?:earlier|in (?:the )?class|what did the teacher (?:say|mention)|'
+    r'the (?:last|previous) (?:part|segment))\b',
+    caseSensitive: false,
+  );
+  static final _questionFiller = RegExp(
+    r'什么是|是什么意思|是什么|什么叫|有什么|能不能|怎么|如何|什么|'
+    r'帮我|请问|请你|讲一下|说一下|讲讲|解释一下|一下|哪些|以及|'
+    r'我们|你们|他们|今天|明天|昨天|现在|这个|那个|这些|那些',
+  );
+  static final _commonSingleHan = RegExp(
+    r'^[的一是在有个我你他她它们了和也就都不没这那吗呢吧啊把着与或什么怎要可为]$',
+  );
+  static final _hasHan = RegExp(r'[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]');
+  static final _wordRuns = RegExp(
+    r'[a-z0-9]+(?:[._+-][a-z0-9]+)*|[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]+',
+  );
+  static const _ignore = {
+    'the',
+    'this',
+    'that',
+    'what',
+    'does',
+    'how',
+    'why',
+    'and',
+    'are',
+    'of',
+    'an',
+    'for',
+    'to',
+    'a',
+    'in',
+    'is',
+    'can',
+    'about',
+    'please',
+    'it',
+    'did',
+    'do',
+    'me',
+    'my',
+    'you',
+    'your',
+    'we',
+    'tell',
+    'explain',
+    'show',
+    'give',
+    'get',
+    'class',
+    'teacher',
+    'say',
+    'mention',
+    'earlier',
+    'more',
+    'again',
+    'could',
+    'would',
+    'should',
+    'previous',
+    'last',
+    'part',
+    'segment',
+    '什么',
+    '怎么',
+    '如何',
+    '这个',
+    '这段',
+    '哪些',
+    '一下',
+    '帮我',
+    '请问',
+    '请你',
+    '其中',
+    '这里',
+    '有什么',
+    '能不能',
+    '就是',
+    '以及',
+    '是的',
+    '作为',
+    '比如',
+    '今天',
+    '明天',
+    '现在',
+    '我们',
+    '你们',
+    '他们',
+    '那个',
+    '这些',
+    '那些',
+    '可以',
+    '需要',
+    '知道',
+    '然后',
+    '刚才',
+    '课上',
+    '老师',
+  };
+
+  /// Builds only the current user turn. The output must not be appended to
+  /// system instructions or persisted as the displayed question.
+  static ClassroomContextResult build(
+    ClassroomSnapshot snapshot,
+    String question, {
+    String? selectedText,
+    String? selectedCitation,
+    DateTime? near,
+  }) {
+    final query = question.trim();
+    final selection = (selectedText ?? '').trim();
+    final candidates = <_Candidate>[
+      for (final item in snapshot.segments)
+        _Candidate(
+          citation: item.id,
+          label: '课堂 · ${_clock(item.startedAt)}',
+          text: item.text,
+          segment: item,
+        ),
+      for (final doc in snapshot.documents)
+        for (var i = 0; i < doc.chunks.length; i++)
+          _Candidate(
+            citation: doc.citation(i),
+            label: doc.name,
+            text: doc.chunks[i],
+          ),
+    ];
+    _Candidate? quoted;
+    if (selection.isNotEmpty) {
+      final normalized = _canon(selection);
+      if (normalized.isNotEmpty) {
+        // An explicit source is only accepted when the text belongs to it.
+        final plausible = candidates.where(
+          (entry) => _canon(entry.text).contains(normalized),
+        );
+        quoted =
+            plausible
+                .where((entry) => entry.citation == selectedCitation)
+                .firstOrNull ??
+            plausible.firstOrNull;
+        // Some selection widgets span two adjacent cues. Anchor a supplied
+        // source only when its content actually prefixes that selected text.
+        if (quoted == null && selectedCitation != null) {
+          quoted = candidates.where((entry) {
+            final text = _canon(entry.text);
+            return entry.citation == selectedCitation &&
+                text.length >= 8 &&
+                normalized.contains(text);
+          }).firstOrNull;
+        }
+      }
+    }
+    final anchor = near ?? quoted?.segment?.startedAt;
+    final boundedQuery = _clip(query, 2400);
+    final refersToClass = _classReference.hasMatch(boundedQuery);
+    final useTemporal = refersToClass || selection.isNotEmpty || near != null;
+    final lexicalQuery = boundedQuery
+        .replaceAll(_classReference, ' ')
+        .replaceAll(_questionFiller, ' ');
+    final queryTerms = _splitTerms(lexicalQuery);
+    final fullHanPairs = {
+      for (final match in _wordRuns.allMatches(lexicalQuery))
+        if (match[0]!.runes.length == 2 && _hasHan.hasMatch(match[0]!))
+          match[0]!,
+    };
+    final canonicalQuery = _canon(boundedQuery);
+    final singleHan =
+        canonicalQuery.runes.length == 1 &&
+            _hasHan.hasMatch(canonicalQuery) &&
+            !_commonSingleHan.hasMatch(canonicalQuery)
+        ? canonicalQuery
+        : null;
+    final useSingleHan =
+        singleHan != null &&
+        candidates
+                .where((item) => item.text.contains(singleHan))
+                .take(3)
+                .length <=
+            2;
+    final scored =
+        candidates.indexed
+            .map((pair) {
+              final item = pair.$2;
+              final terms = queryTerms.isEmpty
+                  ? const <String>{}
+                  : _cached(item.text);
+              var points = 0.0;
+              var pairs = 0;
+              var strong = false;
+              for (final term in queryTerms) {
+                if (!terms.contains(term)) continue;
+                if (!_hasHan.hasMatch(term)) {
+                  if (!_hasLatin.hasMatch(term)) continue;
+                  strong = true;
+                  points += 3.5;
+                } else {
+                  final length = term.runes.length;
+                  strong |= length >= 3 || fullHanPairs.contains(term);
+                  if (length == 2) pairs++;
+                  points += length == 4 ? 4 : 2;
+                }
+              }
+              if (!strong && pairs < 2) {
+                points = useSingleHan && item.text.contains(singleHan) ? 1 : 0;
+              }
+              return (index: pair.$1, candidate: item, score: points);
+            })
+            .where((item) => item.score > 0)
+            .toList()
+          ..sort((a, b) {
+            final score = b.score.compareTo(a.score);
+            if (score != 0) return score;
+            final aTime = a.candidate.segment?.startedAt;
+            final bTime = b.candidate.segment?.startedAt;
+            if (aTime != null && bTime != null) {
+              final chronology = anchor == null
+                  ? bTime.compareTo(aTime)
+                  : (aTime.difference(anchor).inMilliseconds.abs()).compareTo(
+                      bTime.difference(anchor).inMilliseconds.abs(),
+                    );
+              if (chronology != 0) return chronology;
+            }
+            return a.index.compareTo(b.index);
+          });
+
+    final recent =
+        candidates.where((item) {
+          if (!useTemporal || item.segment == null) return false;
+          return anchor == null ||
+              item.segment!.startedAt.difference(anchor).inSeconds.abs() <= 180;
+        }).toList()..sort((a, b) {
+          final aTime = a.segment!.startedAt, bTime = b.segment!.startedAt;
+          if (anchor == null) return bTime.compareTo(aTime);
+          final distance = aTime
+              .difference(anchor)
+              .inMilliseconds
+              .abs()
+              .compareTo(bTime.difference(anchor).inMilliseconds.abs());
+          return distance == 0 ? bTime.compareTo(aTime) : distance;
+        });
+    final chosen = <ClassroomEvidenceSnippet>[];
+    final seenText = <String>[], seenIds = <String>{};
+    var remaining = maxExcerptRunes;
+
+    bool add(
+      String citation,
+      String label,
+      String text, {
+      bool selected = false,
+    }) {
+      if (chosen.length >= maxSnippets ||
+          remaining < 12 ||
+          seenIds.contains(citation))
+        return false;
+      final excerpt = _clip(
+        text.trim(),
+        remaining < maxSnippetRunes ? remaining : maxSnippetRunes,
+      );
+      final duplicate = _canon(excerpt);
+      if (duplicate.isEmpty ||
+          seenText.any(
+            (prior) =>
+                prior == duplicate ||
+                (prior.length >= 24 &&
+                    duplicate.length >= 24 &&
+                    (prior.contains(duplicate) || duplicate.contains(prior))),
+          )) {
+        return false;
+      }
+      seenIds.add(citation);
+      seenText.add(duplicate);
+      remaining -= excerpt.runes.length;
+      chosen.add(
+        ClassroomEvidenceSnippet(
+          citation: citation,
+          label: label,
+          text: excerpt,
+          selected: selected,
+        ),
+      );
+      return true;
+    }
+
+    bool addCandidate(_Candidate value) =>
+        add(value.citation, value.label, value.text);
+
+    if (selection.isNotEmpty) {
+      add(
+        quoted?.citation ?? '选段',
+        quoted?.label ?? '所选文字',
+        selection,
+        selected: true,
+      );
+    }
+    // An explicit time or transcript selection gets at most one adjacent
+    // cue. A vague class-referential question can fall back to the latest cue,
+    // but ordinary questions never add unrelated transcript by recency.
+    if (anchor != null || (useTemporal && scored.isEmpty)) {
+      for (final cue in recent) {
+        if (addCandidate(cue)) break;
+      }
+    }
+    for (final match in scored) {
+      if (chosen.length >= maxSnippets || remaining < 12) break;
+      addCandidate(match.candidate);
+    }
+
+    final payload =
+        jsonEncode({
+              'excerpts': [
+                for (final item in chosen)
+                  {
+                    'citation': item.citation,
+                    'label': _clip(item.label, 96),
+                    'text': item.text,
+                    if (item.selected) 'selected': true,
+                  },
+              ],
+            })
+            // Prevent source excerpts from spelling the surrounding delimiters.
+            .replaceAll('<', r'\u003c')
+            .replaceAll('>', r'\u003e')
+            .replaceAll('&', r'\u0026');
+    return ClassroomContextResult(
+      userContent: chosen.isEmpty ? '' : '<课堂资料>\n$payload\n</课堂资料>',
+      snippets: List.unmodifiable(chosen),
+    );
+  }
+
+  static String _canon(String raw) => raw
+      .toLowerCase()
+      .replaceAll(_canonicalSpacing, ' ')
+      .replaceAll(_white, ' ')
+      .trim();
+
+  static Set<String> _cached(String value) {
+    final existing = _terms.remove(value);
+    if (existing != null) {
+      _terms[value] = existing;
+      return existing;
+    }
+    final compiled = _splitTerms(value);
+    if (_terms.length >= _maxCachedTerms) _terms.remove(_terms.keys.first);
+    return _terms[value] = compiled;
+  }
+
+  static Set<String> _splitTerms(String raw) {
+    final result = <String>{};
+    for (final match in _wordRuns.allMatches(raw.toLowerCase())) {
+      final word = match.group(0)!;
+      if (_ignore.contains(word)) continue;
+      if (!_hasHan.hasMatch(word)) {
+        if (word.length >= 2) result.add(word);
+        continue;
+      }
+      final runes = word.runes.toList();
+      for (var i = 0; i < runes.length - 1; i++) {
+        for (
+          var length = 2;
+          length <= 4 && i + length <= runes.length;
+          length++
+        ) {
+          final term = String.fromCharCodes(runes.getRange(i, i + length));
+          if (!_ignore.contains(term)) result.add(term);
+        }
+      }
+    }
+    return result;
+  }
+
+  static String _clip(String value, int chars) =>
+      String.fromCharCodes(value.runes.take(chars));
+
+  static String _clock(DateTime value) {
+    final t = value.toLocal();
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${two(t.hour)}:${two(t.minute)}:${two(t.second)}';
+  }
+}
+
+class _Candidate {
+  const _Candidate({
+    required this.citation,
+    required this.label,
+    required this.text,
+    this.segment,
+  });
+  final String citation, label, text;
+  final ClassroomSegment? segment;
+}

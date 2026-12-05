@@ -19,7 +19,7 @@ flutter pub get
 flutter run
 ```
 
-The overlay adds Android share targets, selected-text actions, audio capture/playback, and generation notifications. The notification service keeps generation active while the app is backgrounded; force-stop or process destruction ends active requests.
+The overlay adds Android share targets, selected-text actions, camera capture, audio capture/playback, local PDF text extraction, and generation notifications. The notification service keeps generation active while the app is backgrounded; force-stop or process destruction ends active requests.
 
 ## Current implementation
 
@@ -39,6 +39,16 @@ The overlay adds Android share targets, selected-text actions, audio capture/pla
 - Prism appearance settings and two-column tablet workspace. On phones, the native dock orders History, Chat, and Settings and clears the keyboard area. The composer uses a unified microphone/send control with a hold-and-release per-message mode picker. Reading typography (family, line and letter spacing) is persisted separately from font size. Anchored glass menus and reduced-motion fallbacks use Prism controls.
 
 `prism_ui` is GPL-3.0. This app depends on it directly; if you distribute the app, the combined work may be subject to GPL-3.0 obligations, including corresponding source and legal notices. Review the package license before distribution. The DeepSeek `chat-demo` is MIT; its license does not override Prism UI's license.
+
+## Classroom mode
+
+Open the chat’s **More → Classroom** menu. Add TXT/Markdown, subtitles, DOCX/PPTX, or a text-based PDF on Android. Classroom materials are parsed locally; scanned PDFs without a text layer are not indexed. Transcripts and excerpts are stored separately per conversation and encrypted on device.
+
+On Android, **Start transcription** keeps recording while using GlassSeek in the foreground, including when the classroom panel is closed. The explicitly enabled audio stream is split into short chunks and sent to DeepSeek speech recognition, then the app discards the corresponding cached audio. Pause from the panel, leave the classroom conversation, or background the app to stop capture. No mic permission is needed to read files or existing transcript text.
+
+To ask about a specific passage, quote the whole transcript row or select the text range and tap **Quote selection**. Direct questions rank relevant documents and transcript snippets and retain a small recent window. Only the current evidence bundle is sent alongside the question; assistant feedback uses classroom citation IDs. Everyday chats are unchanged.
+
+The appearance palette supports neutral gray, stock presets, one custom seed, or the Android 12+ system accent. Both light and dark roles are derived from the same seed.
 
 ## Release validation
 

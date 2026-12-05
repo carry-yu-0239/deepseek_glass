@@ -1,0 +1,764 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:archive/archive.dart' show getCrc32;
+import 'package:cryptography/cryptography.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:flutter/foundation.dart' show compute;
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:uuid/uuid.dart';
+import 'package:xml/xml.dart';
+
+import '../models/classroom.dart';
+
+class ClassroomException implements Exception {
+  const ClassroomException(this.message);
+  final String message;
+  @override
+  String toString() => message;
+}
+
+class ClassroomStore {
+  ClassroomStore({
+    Future<Directory> Function()? supportDirectory,
+    FlutterSecureStorage secureStorage = const FlutterSecureStorage(),
+    Future<String> Function(PlatformFile)? pdfText,
+  }) : _supportDirectory = supportDirectory ?? getApplicationSupportDirectory,
+       _secure = secureStorage,
+       _pdfText = pdfText;
+
+  final Future<Directory> Function() _supportDirectory;
+  final FlutterSecureStorage _secure;
+  final Future<String> Function(PlatformFile)? _pdfText;
+  final _cipher = AesGcm.with256bits();
+  final _sha = Sha256();
+  static const _uuid = Uuid();
+  static const _keyName = 'glassseek_classroom_aes_key_v1';
+  static const _directoryName = 'glassseek-classroom-v1';
+  static const _maxRecordBytes = 6 * 1024 * 1024;
+  static const _maxPlainBytes = 1024 * 1024;
+  static const maxImportBytes = 12 * 1024 * 1024;
+  static const maxDocumentRunes = 24000;
+  static const maxSegments = 1600;
+  static const maxDocuments = 12;
+  static const _maxChunksPerDocument = 240;
+  static const _maxCaptureRunes = 12000;
+  static const _chunkRunes = 320;
+  static Future<void> _tail = Future.value();
+
+  static const supportedExtensions = {
+    'pdf',
+    'docx',
+    'pptx',
+    'txt',
+    'md',
+    'markdown',
+    'mdx',
+    'csv',
+    'tsv',
+    'json',
+    'jsonl',
+    'srt',
+    'vtt',
+    'xml',
+    'htm',
+    'html',
+    'yml',
+    'yaml',
+    'py',
+    'dart',
+    'js',
+  };
+
+  static final _controls = RegExp(r'[\x00-\x08\x0b\x0e-\x1f\x7f]');
+  static final _safeCue = RegExp(r'^C[1-9][0-9]{0,8}$');
+  static final _safeDocument = RegExp(r'^D[1-9][0-9]{0,8}$');
+
+  Future<T> _enqueue<T>(Future<T> Function() action) {
+    final result = _tail.then((_) => action());
+    _tail = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return result;
+  }
+
+  Future<File> _path(String chatId) async {
+    if (chatId.trim().isEmpty || chatId.length > 160) {
+      throw const ClassroomException('无效的课堂会话');
+    }
+    final base = (await _supportDirectory()).path;
+    final hash = await _sha.hash(utf8.encode(chatId));
+    final name = hash.bytes
+        .map((v) => v.toRadixString(16).padLeft(2, '0'))
+        .join();
+    final sep = Platform.pathSeparator;
+    return File('$base$sep$_directoryName$sep$name.bin');
+  }
+
+  Future<SecretKey> _key({required bool create}) async {
+    final saved = await _secure.read(key: _keyName);
+    if (saved != null) {
+      try {
+        final bytes = base64Decode(saved);
+        if (bytes.length == 32) return SecretKey(bytes);
+      } on FormatException {
+        // Do not overwrite an existing unreadable key.
+      }
+      throw const ClassroomException('无法读取课堂密钥');
+    }
+    if (!create) throw const ClassroomException('课堂密钥已丢失');
+    final key = await _cipher.newSecretKey();
+    await _secure.write(
+      key: _keyName,
+      value: base64Encode(await key.extractBytes()),
+    );
+    return key;
+  }
+
+  static List<int> _aad(String chatId) => utf8.encode('classroom-v1:$chatId');
+
+  Future<ClassroomSnapshot> read(String chatId) =>
+      _enqueue(() async => _read(await _path(chatId), chatId));
+
+  Future<ClassroomSnapshot> _read(File source, String chatId) async {
+    if (!await source.exists()) return const ClassroomSnapshot();
+    try {
+      final size = await source.length();
+      if (size < 28 || size > _maxRecordBytes) throw const FormatException();
+      final raw = await _cipher.decrypt(
+        SecretBox.fromConcatenation(
+          await source.readAsBytes(),
+          nonceLength: 12,
+          macLength: 16,
+        ),
+        secretKey: await _key(create: false),
+        aad: _aad(chatId),
+      );
+      final json = jsonDecode(utf8.decode(raw)) as Map<String, dynamic>;
+      if (json['version'] != 1) throw const FormatException();
+      final segments = (json['segments'] as List)
+          .map(
+            (value) => ClassroomSegment.fromJson(
+              Map<String, dynamic>.from(value as Map),
+            ),
+          )
+          .toList();
+      final documents = (json['documents'] as List)
+          .map(
+            (value) => ClassroomDocument.fromJson(
+              Map<String, dynamic>.from(value as Map),
+            ),
+          )
+          .toList();
+      final nextC = json['nextSegment'] as int;
+      final nextD = json['nextDocument'] as int;
+      if (segments.length > maxSegments ||
+          documents.length > maxDocuments ||
+          nextC < 1 ||
+          nextC > 999999999 ||
+          nextD < 1 ||
+          nextD > 999999999 ||
+          {for (final item in segments) item.id}.length != segments.length ||
+          {for (final item in documents) item.id}.length != documents.length ||
+          segments.any(
+            (part) =>
+                !_safeCue.hasMatch(part.id) ||
+                int.parse(part.id.substring(1)) >= nextC ||
+                part.text.trim().isEmpty ||
+                part.text.runes.length > _chunkRunes ||
+                part.endedAt.isBefore(part.startedAt),
+          ) ||
+          documents.any(
+            (doc) =>
+                !_safeDocument.hasMatch(doc.id) ||
+                int.parse(doc.id.substring(1)) >= nextD ||
+                doc.name.trim().isEmpty ||
+                doc.chunks.isEmpty ||
+                doc.chunks.length > _maxChunksPerDocument ||
+                doc.chunks.any(
+                  (part) =>
+                      part.trim().isEmpty || part.runes.length > _chunkRunes,
+                ) ||
+                doc.chunks.fold<int>(
+                      0,
+                      (chars, part) => chars + part.runes.length,
+                    ) >
+                    maxDocumentRunes,
+          )) {
+        throw const FormatException();
+      }
+      return ClassroomSnapshot(
+        segments: List.unmodifiable(segments),
+        documents: List.unmodifiable(documents),
+        nextSegment: nextC,
+        nextDocument: nextD,
+      );
+    } on ClassroomException {
+      rethrow;
+    } on Object {
+      throw const ClassroomException('无法读取课堂记录');
+    }
+  }
+
+  Future<ClassroomSnapshot> _write(
+    File target,
+    String chatId,
+    ClassroomSnapshot state,
+  ) async {
+    final text = jsonEncode({
+      'version': 1,
+      'nextSegment': state.nextSegment,
+      'nextDocument': state.nextDocument,
+      'segments': [for (final part in state.segments) part.toJson()],
+      'documents': [for (final doc in state.documents) doc.toJson()],
+    });
+    final bytes = utf8.encode(text);
+    if (bytes.length + 28 > _maxRecordBytes) {
+      throw const ClassroomException('当前课堂资料已达上限');
+    }
+    final encrypted = await _cipher.encrypt(
+      bytes,
+      secretKey: await _key(create: !await target.exists()),
+      aad: _aad(chatId),
+    );
+    await target.parent.create(recursive: true);
+    final staged = File('${target.path}.${_uuid.v4()}.part');
+    try {
+      await staged.writeAsBytes(encrypted.concatenation(), flush: true);
+      await staged.rename(target.path);
+    } finally {
+      try {
+        if (await staged.exists()) await staged.delete();
+      } on FileSystemException {
+        // An interrupted write leaves only an authenticated ciphertext temp.
+      }
+    }
+    return state;
+  }
+
+  Future<ClassroomSnapshot> appendTranscript(
+    String chatId,
+    String text, {
+    required DateTime startedAt,
+    DateTime? endedAt,
+  }) => _enqueue(() async {
+    final target = await _path(chatId);
+    final state = await _read(target, chatId);
+    final clean = _normalize(text);
+    if (clean.isEmpty) return state;
+    if (clean.runes.length > _maxCaptureRunes) {
+      throw const ClassroomException('单段转写过长');
+    }
+    final parts = _split(clean);
+    if (state.segments.length + parts.length > maxSegments ||
+        state.nextSegment + parts.length > 999999999) {
+      throw const ClassroomException('本课堂转写已达上限');
+    }
+    final start = startedAt.toUtc();
+    final end = endedAt?.toUtc() ?? start;
+    final duration = end.isBefore(start)
+        ? Duration.zero
+        : end.difference(start);
+    final fresh = <ClassroomSegment>[];
+    var next = state.nextSegment;
+    final total = clean.runes.length;
+    for (final part in parts) {
+      final from = start.add(
+        Duration(microseconds: duration.inMicroseconds * part.start ~/ total),
+      );
+      final to = start.add(
+        Duration(microseconds: duration.inMicroseconds * part.end ~/ total),
+      );
+      final last = fresh.lastOrNull ?? state.segments.lastOrNull;
+      if (last != null && last.text == part.text && last.startedAt == from)
+        continue;
+      fresh.add(
+        ClassroomSegment(
+          id: 'C${next++}',
+          text: part.text,
+          startedAt: from,
+          endedAt: to,
+        ),
+      );
+    }
+    if (fresh.isEmpty) return state;
+    return _write(
+      target,
+      chatId,
+      ClassroomSnapshot(
+        segments: List.unmodifiable([...state.segments, ...fresh]),
+        documents: state.documents,
+        nextSegment: next,
+        nextDocument: state.nextDocument,
+      ),
+    );
+  });
+
+  Future<ClassroomSnapshot> importDocument(
+    String chatId,
+    PlatformFile source,
+  ) async {
+    final name = source.name
+        .split(RegExp(r'[/\\]'))
+        .last
+        .replaceAll(RegExp(r'[\x00-\x1f\x7f]'), ' ')
+        .trim();
+    final extension = name.split('.').last.toLowerCase();
+    if (!name.contains('.') || !supportedExtensions.contains(extension)) {
+      throw const ClassroomException('请选择 PDF、DOCX、PPTX 或文本资料');
+    }
+    final limit = const {'pdf', 'docx', 'pptx'}.contains(extension)
+        ? maxImportBytes
+        : _maxPlainBytes;
+    if (source.size <= 0 || source.size > limit) {
+      throw const ClassroomException('文件为空或超出课堂资料大小上限');
+    }
+    final String extracted;
+    if (extension == 'pdf') {
+      final pdf = _pdfText;
+      if (pdf == null) throw const ClassroomException('当前设备无法提取 PDF 文本');
+      extracted = await pdf(source);
+      if (extracted.trim().isEmpty) {
+        throw const ClassroomException('PDF 没有可提取文字；扫描版请先 OCR');
+      }
+    } else {
+      final bytes = await _readInput(source, limit);
+      try {
+        extracted = await compute(_extractText, (extension, bytes));
+      } on ClassroomException {
+        rethrow;
+      } on Object {
+        throw const ClassroomException('无法读取这份资料的文字');
+      }
+    }
+    final clean = _normalize(extracted);
+    if (clean.isEmpty) throw const ClassroomException('资料没有可用文字');
+    if (clean.runes.length > maxDocumentRunes) {
+      throw const ClassroomException('资料文字过长，请分成几个文件后再导入');
+    }
+    final chunks = _split(clean).map((part) => part.text).toList();
+    if (chunks.length > _maxChunksPerDocument) {
+      throw const ClassroomException('资料段落过多，请拆分后再导入');
+    }
+    return _enqueue(() async {
+      final target = await _path(chatId);
+      final state = await _read(target, chatId);
+      if (state.documents.length >= maxDocuments ||
+          state.nextDocument >= 999999999) {
+        throw const ClassroomException('课堂资料数量已达上限');
+      }
+      final safeName = String.fromCharCodes(name.runes.take(96));
+      if (state.documents.any(
+        (doc) => doc.name == safeName && _same(doc.chunks, chunks),
+      ))
+        return state;
+      final doc = ClassroomDocument(
+        id: 'D${state.nextDocument}',
+        name: safeName,
+        addedAt: DateTime.now().toUtc(),
+        chunks: List.unmodifiable(chunks),
+      );
+      return _write(
+        target,
+        chatId,
+        ClassroomSnapshot(
+          segments: state.segments,
+          documents: List.unmodifiable([...state.documents, doc]),
+          nextSegment: state.nextSegment,
+          nextDocument: state.nextDocument + 1,
+        ),
+      );
+    });
+  }
+
+  Future<ClassroomSnapshot> removeDocument(String chatId, String id) =>
+      _enqueue(() async {
+        final target = await _path(chatId);
+        final state = await _read(target, chatId);
+        if (!state.documents.any((doc) => doc.id == id)) return state;
+        return _write(
+          target,
+          chatId,
+          ClassroomSnapshot(
+            segments: state.segments,
+            documents: List.unmodifiable(
+              state.documents.where((doc) => doc.id != id),
+            ),
+            nextSegment: state.nextSegment,
+            nextDocument: state.nextDocument,
+          ),
+        );
+      });
+
+  Future<void> delete(String chatId) => _enqueue(() async {
+    final target = await _path(chatId);
+    if (await target.exists()) await target.delete();
+    if (!await target.parent.exists()) return;
+    await for (final file in target.parent.list(followLinks: false)) {
+      if (file is File &&
+          file.path.startsWith('${target.path}.') &&
+          file.path.endsWith('.part')) {
+        await file.delete();
+      }
+    }
+  });
+
+  static bool _same(List<String> a, List<String> b) =>
+      a.length == b.length &&
+      Iterable<int>.generate(a.length).every((i) => a[i] == b[i]);
+
+  static String _normalize(String text) => text
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n')
+      .replaceAll(_controls, '')
+      .trim();
+
+  static List<({String text, int start, int end})> _split(String input) {
+    final runes = input.runes.toList();
+    final result = <({String text, int start, int end})>[];
+    for (var start = 0; start < runes.length;) {
+      var end = start + _chunkRunes;
+      if (end >= runes.length) {
+        end = runes.length;
+      } else {
+        for (var i = end - 1; i >= start + _chunkRunes ~/ 2; i--) {
+          if (const {
+            10,
+            32,
+            46,
+            33,
+            63,
+            0x3002,
+            0xff01,
+            0xff1f,
+          }.contains(runes[i])) {
+            end = i + 1;
+            break;
+          }
+        }
+      }
+      final text = String.fromCharCodes(runes.getRange(start, end)).trim();
+      if (text.isNotEmpty) result.add((text: text, start: start, end: end));
+      start = end;
+    }
+    return result;
+  }
+
+  static Future<Uint8List> _readInput(PlatformFile source, int limit) async {
+    if (source.bytes case final bytes?) {
+      if (bytes.length != source.size || bytes.length > limit) {
+        throw const ClassroomException('资料大小已变化，请重新选择');
+      }
+      return bytes;
+    }
+    final Stream<List<int>> data;
+    if (source.readStream case final stream?) {
+      data = stream;
+    } else if (source.path case final path?) {
+      data = File(path).openRead();
+    } else {
+      throw const ClassroomException('本地资料已不可用');
+    }
+    final output = BytesBuilder(copy: false);
+    try {
+      await for (final bytes in data) {
+        if (bytes.length > limit - output.length) {
+          throw const ClassroomException('资料超出课堂大小上限');
+        }
+        output.add(bytes);
+      }
+    } on FileSystemException {
+      throw const ClassroomException('本地资料已不可用');
+    }
+    if (output.length != source.size) {
+      throw const ClassroomException('资料大小已变化，请重新选择');
+    }
+    return output.takeBytes();
+  }
+}
+
+Future<String> _extractText((String, Uint8List) input) async {
+  final (ext, bytes) = input;
+  if (ext == 'docx' || ext == 'pptx') return _extractOffice(ext, bytes);
+  final raw = _decodeText(bytes);
+  if (ext == 'html' || ext == 'htm') return _htmlText(raw);
+  if (ext == 'srt' || ext == 'vtt') {
+    return raw
+        .split('\n')
+        .where((line) {
+          final t = line.trim();
+          return t != 'WEBVTT' &&
+              !t.contains('-->') &&
+              !RegExp(r'^\d+$').hasMatch(t) &&
+              !t.startsWith('NOTE');
+        })
+        .join('\n');
+  }
+  return raw;
+}
+
+String _decodeText(Uint8List bytes) {
+  // UTF-8 and Unicode text exported from Office/Notepad.
+  if (bytes.length >= 2 &&
+      ((bytes[0] == 0xff && bytes[1] == 0xfe) ||
+          (bytes[0] == 0xfe && bytes[1] == 0xff))) {
+    if (bytes.length.isOdd) throw const FormatException();
+    final endian = bytes[0] == 0xff ? Endian.little : Endian.big;
+    final data = ByteData.sublistView(bytes);
+    return String.fromCharCodes([
+      for (var i = 2; i < bytes.length; i += 2) data.getUint16(i, endian),
+    ]);
+  }
+  final result = utf8.decode(bytes);
+  if (result.contains('\u0000')) throw const FormatException();
+  return result;
+}
+
+String _htmlText(String raw) {
+  final stripped = raw
+      .replaceAll(RegExp(r'<!--[\s\S]*?-->'), '')
+      .replaceAll(
+        RegExp(
+          r'<(script|style|noscript)\b[^>]*>[\s\S]*?</\1\s*>',
+          caseSensitive: false,
+        ),
+        '',
+      )
+      .replaceAll(
+        RegExp(r'</?(?:p|div|li|h[1-6]|tr|br)\b[^>]*>', caseSensitive: false),
+        '\n',
+      )
+      .replaceAll(RegExp(r'<[^>]*>'), '');
+  return stripped.replaceAllMapped(
+    RegExp(r'&(amp|lt|gt|quot|apos|nbsp|#[0-9]+|#x[0-9a-fA-F]+);'),
+    (match) {
+      final key = match.group(1)!;
+      final known = const {
+        'amp': '&',
+        'lt': '<',
+        'gt': '>',
+        'quot': '"',
+        'apos': "'",
+        'nbsp': ' ',
+      }[key];
+      if (known != null) return known;
+      final hex = key.startsWith('#x');
+      final value = int.tryParse(
+        key.substring(hex ? 2 : 1),
+        radix: hex ? 16 : 10,
+      );
+      if (value == null ||
+          value <= 0 ||
+          value > 0x10ffff ||
+          (value >= 0xd800 && value <= 0xdfff))
+        return '';
+      return String.fromCharCode(value);
+    },
+  );
+}
+
+Future<String> _extractOffice(String extension, Uint8List bytes) async {
+  final archive = _OfficeZip(bytes);
+  if (extension == 'docx') {
+    final main = await archive.xml('word/document.xml');
+    if (main == null) throw const FormatException();
+    return _paragraphs(main).join('\n');
+  }
+  final slides = archive.names
+      .where((name) => _slidePath.hasMatch(name))
+      .toList();
+  if (slides.length > 160) throw const ClassroomException('PPT 页数过多，请拆分后再导入');
+  if (slides.isEmpty) throw const FormatException();
+  slides.sort(
+    (a, b) =>
+        int.parse(_slidePath.firstMatch(a)!.group(1)!)
+            .compareTo(int.parse(_slidePath.firstMatch(b)!.group(1)!)),
+  );
+  final order = <String>[];
+  final presentation = await archive.xml('ppt/presentation.xml');
+  final relationships = await archive.xml('ppt/_rels/presentation.xml.rels');
+  if (presentation != null && relationships != null) {
+    final paths = <String, String>{};
+    for (final relation in relationships.descendants.whereType<XmlElement>()) {
+      if (relation.name.local != 'Relationship') continue;
+      final id = relation.getAttribute('Id');
+      final target = relation.getAttribute('Target');
+      if (id == null || target == null) continue;
+      final path = target.startsWith('/') ? target.substring(1) : 'ppt/$target';
+      if (_slidePath.hasMatch(path) && slides.contains(path)) paths[id] = path;
+    }
+    for (final slide in presentation.descendants.whereType<XmlElement>()) {
+      if (slide.name.local != 'sldId') continue;
+      final id = slide.attributes
+          .where((a) => a.name.local == 'id' && paths.containsKey(a.value))
+          .firstOrNull;
+      final path = id == null ? null : paths[id.value];
+      if (path != null && !order.contains(path)) order.add(path);
+    }
+  }
+  if (order.isEmpty) order.addAll(slides);
+  final output = StringBuffer();
+  var pageNumber = 0;
+  var count = 0;
+  for (final path in order) {
+    pageNumber++;
+    final slide = await archive.xml(path);
+    if (slide == null) continue;
+    final entries = _paragraphs(slide);
+    if (entries.isEmpty) continue;
+    output.writeln('第 $pageNumber 页');
+    output.writeln(entries.join('\n'));
+    output.writeln();
+    count += entries.fold<int>(
+      0,
+      (amount, value) => amount + value.runes.length,
+    );
+    if (count > ClassroomStore.maxDocumentRunes) {
+      throw const ClassroomException('资料文字过长，请分成几个文件后再导入');
+    }
+  }
+  return output.toString();
+}
+
+final _slidePath = RegExp(r'^ppt/slides/slide([1-9][0-9]{0,5})\.xml$');
+
+List<String> _paragraphs(XmlDocument source) => [
+  for (final paragraph in source.descendants.whereType<XmlElement>())
+    if (paragraph.name.local == 'p')
+      for (final text in [
+        paragraph.descendants
+            .whereType<XmlElement>()
+            .where((child) => child.name.local == 't')
+            .map((child) => child.innerText)
+            .join()
+            .trim(),
+      ])
+        if (text.isNotEmpty) text,
+];
+
+/// A bounded reader for the few OOXML parts we actually need. Central
+/// directory entries are never written to paths; compressed bytes are decoded
+/// in small pieces with an output budget enforced independently of ZIP sizes.
+class _OfficeZip {
+  _OfficeZip(this.bytes) : data = ByteData.sublistView(bytes) {
+    if (data.lengthInBytes < 22) throw const FormatException();
+    final floor = bytes.length > 65557 ? bytes.length - 65557 : 0;
+    var end = bytes.length - 22;
+    while (end >= floor) {
+      if (_u32(end) == 0x06054b50 && end + 22 + _u16(end + 20) == bytes.length)
+        break;
+      end--;
+    }
+    if (end < floor || _u16(end + 4) != 0 || _u16(end + 6) != 0)
+      throw const FormatException();
+    final count = _u16(end + 10);
+    final size = _u32(end + 12);
+    final start = _u32(end + 16);
+    if (count > 2000 || _u16(end + 8) != count || start + size > end)
+      throw const FormatException();
+    _central = start;
+    var cursor = start;
+    for (var i = 0; i < count; i++) {
+      if (cursor + 46 > start + size || _u32(cursor) != 0x02014b50)
+        throw const FormatException();
+      final nameLength = _u16(cursor + 28);
+      final extraLength = _u16(cursor + 30);
+      final commentLength = _u16(cursor + 32);
+      final next = cursor + 46 + nameLength + extraLength + commentLength;
+      if (next > start + size || nameLength > 2048)
+        throw const FormatException();
+      final name = utf8.decode(
+        Uint8List.sublistView(bytes, cursor + 46, cursor + 46 + nameLength),
+      );
+      if (name == 'word/document.xml' ||
+          name == 'ppt/presentation.xml' ||
+          name == 'ppt/_rels/presentation.xml.rels' ||
+          _slidePath.hasMatch(name)) {
+        if (_entries.containsKey(name)) throw const FormatException();
+        _entries[name] = (
+          method: _u16(cursor + 10),
+          flags: _u16(cursor + 8),
+          crc: _u32(cursor + 16),
+          zipped: _u32(cursor + 20),
+          plain: _u32(cursor + 24),
+          offset: _u32(cursor + 42),
+        );
+      }
+      cursor = next;
+    }
+  }
+
+  final Uint8List bytes;
+  final ByteData data;
+  final _entries =
+      <
+        String,
+        ({int method, int flags, int crc, int zipped, int plain, int offset})
+      >{};
+  late final int _central;
+  var _processed = 0;
+  static const _partLimit = 1536 * 1024;
+  static const _workLimit = 8 * 1024 * 1024;
+
+  Iterable<String> get names => _entries.keys;
+  int _u16(int offset) => data.getUint16(offset, Endian.little);
+  int _u32(int offset) => data.getUint32(offset, Endian.little);
+
+  Future<XmlDocument?> xml(String name) async {
+    final entry = _entries[name];
+    if (entry == null) return null;
+    final offset = entry.offset;
+    if (entry.flags & 1 != 0 ||
+        entry.plain > _partLimit ||
+        _processed + entry.plain > _workLimit ||
+        offset + 30 > _central ||
+        _u32(offset) != 0x04034b50 ||
+        _u16(offset + 6) & 1 != 0 ||
+        _u16(offset + 8) != entry.method)
+      throw const FormatException();
+    final nameSize = _u16(offset + 26);
+    final start = offset + 30 + nameSize + _u16(offset + 28);
+    final end = start + entry.zipped;
+    if (end > _central ||
+        utf8.decode(
+              Uint8List.sublistView(bytes, offset + 30, offset + 30 + nameSize),
+            ) !=
+            name) {
+      throw const FormatException();
+    }
+    final Uint8List contents;
+    if (entry.method == 0) {
+      if (entry.zipped != entry.plain) throw const FormatException();
+      contents = Uint8List.sublistView(bytes, start, end);
+    } else if (entry.method == 8) {
+      final output = BytesBuilder(copy: false);
+      Iterable<List<int>> compressed() sync* {
+        for (var cursor = start; cursor < end; cursor += 4096) {
+          final limit = cursor + 4096 < end ? cursor + 4096 : end;
+          yield Uint8List.sublistView(bytes, cursor, limit);
+        }
+      }
+
+      await for (final chunk in ZLibCodec(
+        raw: true,
+      ).decoder.bind(Stream.fromIterable(compressed()))) {
+        if (chunk.length > entry.plain - output.length)
+          throw const FormatException();
+        output.add(chunk);
+      }
+      contents = output.takeBytes();
+    } else {
+      throw const FormatException();
+    }
+    if (contents.length != entry.plain || getCrc32(contents) != entry.crc) {
+      throw const FormatException();
+    }
+    _processed += contents.length;
+    final source = _decodeText(contents);
+    if (source.toUpperCase().contains('<!DOCTYPE') ||
+        source.toUpperCase().contains('<!ENTITY')) {
+      throw const FormatException();
+    }
+    return XmlDocument.parse(source);
+  }
+}

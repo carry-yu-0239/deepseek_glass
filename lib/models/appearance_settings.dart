@@ -6,7 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 enum AppearanceTheme { system, light, dark }
 
-enum AppearanceAccent { gray, ocean, jade, violet, amber, rose }
+enum AppearanceAccent { gray, ocean, jade, violet, amber, rose, system, custom }
 
 enum AppearanceGlass { ultra, standard, off }
 
@@ -40,6 +40,7 @@ class AppearanceSettings {
   const AppearanceSettings({
     this.theme = AppearanceTheme.system,
     this.accent = AppearanceAccent.gray,
+    this.customSeed,
     this.glass = AppearanceGlass.ultra,
     this.background = AppearanceBackground.ambient,
     this.font = AppearanceFont.system,
@@ -51,6 +52,7 @@ class AppearanceSettings {
 
   final AppearanceTheme theme;
   final AppearanceAccent accent;
+  final int? customSeed;
   final AppearanceGlass glass;
   final AppearanceBackground background;
   final AppearanceFont font;
@@ -74,6 +76,7 @@ class AppearanceSettings {
   AppearanceSettings copyWith({
     AppearanceTheme? theme,
     AppearanceAccent? accent,
+    int? customSeed,
     AppearanceGlass? glass,
     AppearanceBackground? background,
     AppearanceFont? font,
@@ -84,6 +87,9 @@ class AppearanceSettings {
   }) => AppearanceSettings(
     theme: theme ?? this.theme,
     accent: accent ?? this.accent,
+    customSeed: (accent ?? this.accent) == AppearanceAccent.custom
+        ? normalizeSeed(customSeed) ?? this.customSeed
+        : null,
     glass: glass ?? this.glass,
     background: background ?? this.background,
     font: font ?? this.font,
@@ -106,6 +112,8 @@ class AppearanceSettings {
   Map<String, Object> toJson() => {
     'theme': theme.name,
     'accent': accent.name,
+    if (accent == AppearanceAccent.custom)
+      if (normalizeSeed(customSeed) case final int seed) 'customSeed': seed,
     'glass': glass.name,
     'background': background.name,
     'font': font.name,
@@ -125,9 +133,20 @@ class AppearanceSettings {
     }
 
     const fallback = AppearanceSettings();
+    final savedAccent = choice(
+      'accent',
+      AppearanceAccent.values,
+      fallback.accent,
+    );
+    final seed = savedAccent == AppearanceAccent.custom
+        ? normalizeSeed(json['customSeed'])
+        : null;
     return AppearanceSettings(
       theme: choice('theme', AppearanceTheme.values, fallback.theme),
-      accent: choice('accent', AppearanceAccent.values, fallback.accent),
+      accent: savedAccent == AppearanceAccent.custom && seed == null
+          ? fallback.accent
+          : savedAccent,
+      customSeed: seed,
       glass: choice('glass', AppearanceGlass.values, fallback.glass),
       background: choice(
         'background',
@@ -156,6 +175,10 @@ class AppearanceSettings {
     );
   }
 
+  /// Theme colors are opaque unsigned ARGB values.
+  static int? normalizeSeed(Object? value) =>
+      value is int && value >= 0xff000000 && value <= 0xffffffff ? value : null;
+
   static double _normalized(
     Object? value,
     double fallback,
@@ -169,6 +192,7 @@ class AppearanceSettings {
   bool sameAs(AppearanceSettings other) =>
       theme == other.theme &&
       accent == other.accent &&
+      customSeed == other.customSeed &&
       glass == other.glass &&
       background == other.background &&
       font == other.font &&

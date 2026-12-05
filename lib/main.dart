@@ -13,6 +13,7 @@ import 'l10n.dart';
 import 'models/appearance_settings.dart';
 import 'services/prompt_prediction.dart';
 import 'storage/local_store.dart';
+import 'storage/classroom_store.dart';
 import 'storage/workspace_store.dart';
 import 'ui/appearance_scope.dart';
 import 'ui/appearance_workspace.dart';
@@ -34,6 +35,7 @@ Widget buildGlassSeekApp({
   PromptPredictionController Function()? predictionFactory,
   LocalStore? store,
   WorkspaceStore? workspaceStore,
+  ClassroomStore? classroomStore,
   AppearanceStore? appearanceStore,
 }) => _GlassSeekRoot(
   liquidGlass: liquidGlass,
@@ -43,6 +45,7 @@ Widget buildGlassSeekApp({
     predictionFactory: predictionFactory,
     store: store,
     workspaceStore: workspaceStore,
+    classroomStore: classroomStore,
   ),
 );
 
@@ -73,6 +76,18 @@ class _GlassSeekRootState extends State<_GlassSeekRoot>
       widget.appearanceStore ?? AppearanceStore(),
     );
     unawaited(_appearance.restore());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_appearance.refreshSystemAccent());
+    }
+  }
+
+  @override
+  void didChangePlatformBrightness() {
+    unawaited(_appearance.refreshSystemAccent());
   }
 
   @override
@@ -110,10 +125,10 @@ class _GlassSeekRootState extends State<_GlassSeekRoot>
             AppearanceTheme.dark => prism.ThemeMode.dark,
           },
           theme: prism.ThemeData(
-            colorScheme: settings.accent.schemeOf(Brightness.light),
+            colorScheme: _appearance.schemeOf(Brightness.light),
           ),
           darkTheme: prism.ThemeData(
-            colorScheme: settings.accent.schemeOf(Brightness.dark),
+            colorScheme: _appearance.schemeOf(Brightness.dark),
           ),
           textScale: multiplier == 1 ? null : platformScale * multiplier,
           liquidGlass: quality,
@@ -135,14 +150,20 @@ class _GlassSeekRootState extends State<_GlassSeekRoot>
                       material.ColorScheme.fromSeed(
                         seedColor: scheme.primary,
                         brightness: scheme.brightness,
-                        dynamicSchemeVariant:
-                            settings.accent == AppearanceAccent.gray
+                        dynamicSchemeVariant: _appearance.usesMonochrome
                             ? material.DynamicSchemeVariant.monochrome
                             : material.DynamicSchemeVariant.tonalSpot,
                       ).copyWith(
                         primary: scheme.primary,
                         onPrimary: scheme.onPrimary,
                         surfaceTint: scheme.surfaceTint,
+                        surface: scheme.surface,
+                        onSurface: scheme.onSurface,
+                        secondary: scheme.secondary,
+                        onSecondary: scheme.onSecondary,
+                        error: scheme.error,
+                        onError: scheme.onError,
+                        outline: scheme.outline,
                       ),
                 ),
                 child: child ?? const SizedBox.shrink(),

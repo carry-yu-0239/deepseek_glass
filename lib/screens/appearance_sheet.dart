@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:prism_ui/icons/icons.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
@@ -49,11 +50,30 @@ class _GlassAppearanceSheetState extends State<GlassAppearanceSheet> {
     }
   }
 
+  Future<void> _pickCustomColor(Color initial) async {
+    final color = await prism.showFormSheet<Color>(
+      context: context,
+      builder: (_) => _ThemeColorPicker(initial: initial),
+    );
+    if (!mounted || color == null) return;
+    await _set(
+      (settings) => settings.copyWith(
+        accent: AppearanceAccent.custom,
+        customSeed: color.toARGB32(),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final settings = GlassAppearanceScope.of(context);
+    final controller = GlassAppearanceScope.maybeControllerOf(context);
+    final settings = controller?.value ?? const AppearanceSettings();
     final scheme = prism.Theme.of(context).colorScheme;
-    final dark = scheme.brightness == Brightness.dark;
+    final systemSeed = controller?.systemAccent;
+    final savedCustomSeed = settings.customSeed;
+    final customColor = savedCustomSeed != null
+        ? Color(savedCustomSeed)
+        : scheme.primary;
 
     return SafeArea(
       top: false,
@@ -106,18 +126,55 @@ class _GlassAppearanceSheetState extends State<GlassAppearanceSheet> {
                   ),
                   _AppearanceGroup(
                     title: '主题色',
-                    child: Wrap(
-                      spacing: 10,
-                      runSpacing: 8,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      spacing: 8,
                       children: [
-                        for (final accent in AppearanceAccent.values)
-                          _AccentTile(
-                            accent: accent,
-                            color: dark ? accent.seeds.$2 : accent.seeds.$1,
-                            selected: accent == settings.accent,
-                            onTap: () =>
-                                _set((value) => value.copyWith(accent: accent)),
-                          ),
+                        Wrap(
+                          spacing: 10,
+                          runSpacing: 8,
+                          children: [
+                            for (final accent in AppearanceAccent.values)
+                              if (accent != AppearanceAccent.system &&
+                                  accent != AppearanceAccent.custom)
+                                _AccentTile(
+                                  accent: accent,
+                                  color: accent.seed,
+                                  selected: accent == settings.accent,
+                                  onTap: () => _set(
+                                    (value) => value.copyWith(accent: accent),
+                                  ),
+                                ),
+                          ],
+                        ),
+                        Wrap(
+                          spacing: 7,
+                          runSpacing: 7,
+                          children: [
+                            _PaletteAction(
+                              accent: AppearanceAccent.system,
+                              color: systemSeed == null
+                                  ? null
+                                  : Color(systemSeed),
+                              selected:
+                                  settings.accent == AppearanceAccent.system,
+                              onPressed: () => _set(
+                                (value) => value.copyWith(
+                                  accent: AppearanceAccent.system,
+                                ),
+                              ),
+                            ),
+                            _PaletteAction(
+                              accent: AppearanceAccent.custom,
+                              color: savedCustomSeed == null
+                                  ? null
+                                  : customColor,
+                              selected:
+                                  settings.accent == AppearanceAccent.custom,
+                              onPressed: () => _pickCustomColor(customColor),
+                            ),
+                          ],
+                        ),
                       ],
                     ),
                   ),
@@ -322,6 +379,226 @@ class _AccentTile extends StatelessWidget {
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _PaletteAction extends StatelessWidget {
+  const _PaletteAction({
+    required this.accent,
+    required this.color,
+    required this.selected,
+    required this.onPressed,
+  });
+
+  final AppearanceAccent accent;
+  final Color? color;
+  final bool selected;
+  final VoidCallback onPressed;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = prism.Theme.of(context).colorScheme;
+    final ink = selected ? scheme.onPrimary : scheme.onSurface;
+    final swatch = color;
+    return ElasticControl(
+      child: prism.LiquidGlass(
+        style: selected
+            ? prism.LiquidGlassStyle.tinted(scheme, scheme.primary)
+            : prism.LiquidGlassStyle.pill(scheme),
+        borderRadius: prism.AppRadius.full,
+        child: prism.PressSurface(
+          key: ValueKey('accent-${accent.name}'),
+          selected: selected,
+          shape: prism.AppShape.full,
+          fill: selected
+              ? scheme.primary
+              : scheme.surface.withValues(alpha: .08),
+          minimum: const BoxConstraints(minHeight: 44),
+          tapTarget: const Size(44, 44),
+          padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 8),
+          onPressed: onPressed,
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (swatch == null)
+                GlyphIcon(
+                  accent == AppearanceAccent.custom
+                      ? ChatGlyphs.edit
+                      : ChatGlyphs.sparkle,
+                  size: 16,
+                  color: ink,
+                )
+              else
+                _SeedDot(color: swatch, border: ink),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  accent.label,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: prism.AppTextStyle.footnote
+                      .of(context, emphasized: selected)
+                      .copyWith(color: ink),
+                ),
+              ),
+              if (selected) ...[
+                const SizedBox(width: 6),
+                GlyphIcon(Glyphs.check, size: 14, color: ink),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SeedDot extends StatelessWidget {
+  const _SeedDot({required this.color, required this.border, this.size = 16});
+  final Color color;
+  final Color border;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) => DecoratedBox(
+    decoration: BoxDecoration(
+      color: color,
+      shape: BoxShape.circle,
+      border: Border.all(color: border.withValues(alpha: .4)),
+    ),
+    child: SizedBox.square(dimension: size),
+  );
+}
+
+class _ThemeColorPicker extends StatefulWidget {
+  const _ThemeColorPicker({required this.initial});
+  final Color initial;
+
+  @override
+  State<_ThemeColorPicker> createState() => _ThemeColorPickerState();
+}
+
+class _ThemeColorPickerState extends State<_ThemeColorPicker> {
+  late HSVColor _color = HSVColor.fromColor(widget.initial);
+  late final TextEditingController _hex = TextEditingController(
+    text: _code(widget.initial),
+  );
+  bool _valid = true;
+
+  static String _code(Color color) => (color.toARGB32() & 0xffffff)
+      .toRadixString(16)
+      .padLeft(6, '0')
+      .toUpperCase();
+
+  @override
+  void dispose() {
+    _hex.dispose();
+    super.dispose();
+  }
+
+  void _adjust(HSVColor next) {
+    final code = _code(next.toColor());
+    _hex.value = TextEditingValue(
+      text: code,
+      selection: TextSelection.collapsed(offset: code.length),
+    );
+    setState(() {
+      _valid = true;
+      _color = next;
+    });
+  }
+
+  void _enter(String value) {
+    final hex = value.trim().replaceFirst(RegExp(r'^#'), '');
+    final argb = RegExp(r'^[0-9a-fA-F]{6}$').hasMatch(hex)
+        ? 0xff000000 | int.parse(hex, radix: 16)
+        : null;
+    setState(() {
+      _valid = argb != null;
+      if (argb != null) _color = HSVColor.fromColor(Color(argb));
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = prism.Theme.of(context).colorScheme;
+    return SingleChildScrollView(
+      padding: const EdgeInsets.fromLTRB(16, 6, 16, 16),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        spacing: 10,
+        children: [
+          if (prism.ScaffoldSurface.of(context).hasDragHandle)
+            const Center(child: prism.SheetDragHandle()),
+          Row(
+            spacing: 10,
+            children: [
+              _SeedDot(
+                color: _color.toColor(),
+                border: scheme.onSurface,
+                size: 30,
+              ),
+              Expanded(
+                child: Text(
+                  '自定义主题色',
+                  style: prism.AppTextStyle.title2.of(context),
+                ),
+              ),
+            ],
+          ),
+          prism.TextField(
+            key: const ValueKey('appearance-hex-seed'),
+            controller: _hex,
+            maxLines: 1,
+            textCapitalization: TextCapitalization.characters,
+            inputFormatters: [LengthLimitingTextInputFormatter(7)],
+            onChanged: _enter,
+            decoration: const prism.InputDecoration(
+              hintText: '#RRGGBB',
+              border: prism.AppShape.input,
+            ),
+          ),
+          for (final (name, value, max, action) in [
+            ('色相', _color.hue, 360.0, _color.withHue),
+            ('饱和度', _color.saturation, 1.0, _color.withSaturation),
+            ('明度', _color.value, 1.0, _color.withValue),
+          ])
+            _TypographySlider(
+              title: name,
+              display: max == 360
+                  ? '${value.round()}°'
+                  : '${(value * 100).round()}%',
+              slider: prism.Slider(
+                value: value,
+                max: max,
+                onChanged: (next) => _adjust(action(next)),
+              ),
+            ),
+          Wrap(
+            alignment: WrapAlignment.end,
+            spacing: 6,
+            children: [
+              GlassChip(
+                label: '取消',
+                glass: prism.LiquidGlassStyle.pill(scheme),
+                onTap: () => Navigator.of(context).pop(),
+              ),
+              ElasticControl(
+                enabled: _valid,
+                child: prism.FilledButton(
+                  key: const ValueKey('appearance-apply-seed'),
+                  onPressed: _valid
+                      ? () => Navigator.of(context).pop(_color.toColor())
+                      : null,
+                  child: const Text('应用'),
+                ),
+              ),
+            ],
+          ),
+        ],
       ),
     );
   }
