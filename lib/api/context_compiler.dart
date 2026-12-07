@@ -189,6 +189,7 @@ class ContextCompiler {
       ContextPart.project,
       ContextPart.transcript,
       ContextPart.classroomFiles,
+      ContextPart.quote,
     ]) {
       final cost = (evidenceParts[part] ?? 0).clamp(0, unattributed);
       if (cost > 0) shownEvidence[part] = cost;

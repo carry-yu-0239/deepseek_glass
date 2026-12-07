@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:cryptography/dart.dart';
 
 import 'reading_anchor.dart';
+import 'message_quote.dart';
 
 /// A draft owns app-managed asset IDs, never a picker cache path.
 class DraftAttachment {
@@ -151,9 +152,11 @@ class DraftSnapshot {
     Iterable<DraftClassroomQuote> quotes = const [],
     this.updatedAt,
     this.readingAnchor,
+    Iterable<MessageQuote> messageQuotes = const [],
   }) : attachments = List.unmodifiable(attachments),
        references = List.unmodifiable(references),
-       quotes = List.unmodifiable([if (quote != null) quote, ...quotes]);
+       quotes = List.unmodifiable([if (quote != null) quote, ...quotes]),
+       messageQuotes = List.unmodifiable(messageQuotes.take(5));
 
   factory DraftSnapshot.fromJson(Map value) {
     if (value['version'] != 1 && value['version'] != 2)
@@ -174,6 +177,9 @@ class DraftSnapshot {
             ),
       updatedAt: DateTime.tryParse(value['updatedAt'] as String? ?? ''),
       readingAnchor: ReadingAnchor.fromJson(value['readingAnchor']),
+      messageQuotes: (value['messageQuotes'] as List? ?? const [])
+          .whereType<Map>()
+          .map(MessageQuote.fromJson),
     );
   }
 
@@ -183,13 +189,15 @@ class DraftSnapshot {
   final List<DraftClassroomQuote> quotes;
   final DateTime? updatedAt;
   final ReadingAnchor? readingAnchor;
+  final List<MessageQuote> messageQuotes;
 
   bool get isEmpty =>
       text.isEmpty &&
       attachments.isEmpty &&
       references.isEmpty &&
       quotes.isEmpty &&
-      readingAnchor == null;
+      readingAnchor == null &&
+      messageQuotes.isEmpty;
 
   Map<String, Object?> toJson() => {
     'version': 2,
@@ -200,5 +208,7 @@ class DraftSnapshot {
     if (quotes.isNotEmpty) 'quotes': [for (final item in quotes) item.toJson()],
     if (updatedAt != null) 'updatedAt': updatedAt!.toUtc().toIso8601String(),
     if (readingAnchor != null) 'readingAnchor': readingAnchor!.toJson(),
+    if (messageQuotes.isNotEmpty)
+      'messageQuotes': messageQuotes.map((quote) => quote.toJson()).toList(),
   };
 }

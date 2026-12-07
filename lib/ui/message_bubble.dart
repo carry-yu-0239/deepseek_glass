@@ -8,6 +8,7 @@ import 'package:prism_ui/icons/icons.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/chat_message.dart';
+import '../models/message_quote.dart';
 import '../models/content_anchor.dart';
 import '../models/draft_snapshot.dart';
 import '../models/request_evidence.dart';
@@ -26,6 +27,9 @@ class MessageBubble extends StatefulWidget {
     this.historyHit,
     this.readingStart,
     this.onReadingAnchor,
+    this.onQuote,
+    this.onOpenQuote,
+    this.quoteAvailable,
     this.onRetry,
     this.onRetryOriginal,
     this.onContinue,
@@ -44,6 +48,9 @@ class MessageBubble extends StatefulWidget {
   final HistoryHit? historyHit;
   final int? readingStart;
   final ValueChanged<int>? onReadingAnchor;
+  final VoidCallback? onQuote;
+  final ValueChanged<MessageQuote>? onOpenQuote;
+  final bool Function(MessageQuote)? quoteAvailable;
   final prism.ColorScheme scheme;
   final VoidCallback? onRetry, onRetryOriginal, onContinue, onEdit, onSpeak;
   final ValueChanged<String>? onSelectVersion;
@@ -447,6 +454,23 @@ class MessageBubbleState extends State<MessageBubble> {
                   ],
                 ),
               if (widget.sourceRestricted) Text('部分来源已移除', style: caption),
+              if (message.messageQuotes.isNotEmpty)
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final (index, quote) in message.messageQuotes.indexed)
+                      GlassChip(
+                        label: widget.quoteAvailable?.call(quote) == true
+                            ? '[Q${index + 1}] ${String.fromCharCodes(quote.text.runes.take(28))}'
+                            : '[Q${index + 1}] 来源已移除',
+                        glass: glass,
+                        onTap: widget.onOpenQuote == null
+                            ? null
+                            : () => widget.onOpenQuote!(quote),
+                      ),
+                  ],
+                ),
               if (message.classroomInput case final proof?
                   when message.classroomQuotes.isNotEmpty)
                 Wrap(
@@ -502,6 +526,14 @@ class MessageBubbleState extends State<MessageBubble> {
                   manifest.citations.containsAll(classroom.citations)
               ? classroom.citations
               : const <String>{});
+    final verifiedMarkers =
+        classroomMarkers == null && message.messageQuotes.isEmpty
+        ? null
+        : {
+            ...?classroomMarkers,
+            for (final (index, quote) in message.messageQuotes.indexed)
+              if (widget.quoteAvailable?.call(quote) == true) 'Q${index + 1}',
+          };
     final sources = _sources;
     return Padding(
       padding: const EdgeInsets.only(bottom: 23),
@@ -594,8 +626,18 @@ class MessageBubbleState extends State<MessageBubble> {
                       widget.historyHit?.anchor.matches(message) == true
                   ? widget.historyHit?.anchor.start
                   : null,
-              classroomMarkers: classroomMarkers,
+              classroomMarkers: verifiedMarkers,
               onClassroomMarker: (id) {
+                if (id.startsWith('Q')) {
+                  final index = int.tryParse(id.substring(1));
+                  if (index != null &&
+                      index >= 1 &&
+                      index <= message.messageQuotes.length &&
+                      verifiedMarkers?.contains(id) == true) {
+                    widget.onOpenQuote?.call(message.messageQuotes[index - 1]);
+                  }
+                  return;
+                }
                 if (classroom == null ||
                     manifest == null ||
                     !classroom.citations.contains(id) ||
@@ -679,6 +721,13 @@ class MessageBubbleState extends State<MessageBubble> {
                     label: '继续生成',
                     onTap: widget.onContinue!,
                     glass: glass,
+                  ),
+                if (isLatest && widget.onQuote != null)
+                  GlassIconAction(
+                    buttonKey: ValueKey(('quote-reply', message.id)),
+                    tooltip: '引用追问',
+                    icon: const GlyphIcon(ChatGlyphs.reference),
+                    onPressed: widget.onQuote,
                   ),
                 if (message.content.isNotEmpty)
                   prism.IconButton(

@@ -1056,7 +1056,7 @@ class _Prose extends StatelessWidget {
 class _ClassroomMarkerSyntax extends md.InlineSyntax {
   _ClassroomMarkerSyntax()
     : super(
-        r'\[(C[1-9][0-9]{0,8}|D[1-9][0-9]{0,8}\.[1-9][0-9]{0,8})\](?![\[(:])',
+        r'\[(C[1-9][0-9]{0,8}|D[1-9][0-9]{0,8}\.[1-9][0-9]{0,8}|Q[1-9][0-9]{0,8})\](?![\[(:])',
       );
 
   @override
@@ -1085,6 +1085,7 @@ class _ClassroomMarkerBuilder extends MarkdownElementBuilder {
   ) {
     final id = element.attributes['id']!;
     final valid = ids.contains(id);
+    final source = id.startsWith('Q') ? '对话引用' : '课堂来源';
     final body = Text(
       '[$id]',
       style: (parentStyle ?? style).copyWith(
@@ -1095,18 +1096,18 @@ class _ClassroomMarkerBuilder extends MarkdownElementBuilder {
     );
     if (!valid) {
       return Semantics(
-        label: '无法验证的课堂来源 $id',
+        label: '无法验证的$source $id',
         container: true,
         excludeSemantics: true,
         child: prism.Tooltip(
-          message: '无法验证的课堂来源',
+          message: '无法验证的$source',
           excludeFromSemantics: true,
           child: body,
         ),
       );
     }
     return Semantics(
-      label: '查看课堂来源 $id',
+      label: '查看$source $id',
       container: true,
       button: true,
       excludeSemantics: true,

@@ -220,6 +220,44 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+  testWidgets('expanded draft shares the composer, Markdown tools, and undo', (
+    tester,
+  ) async {
+    final store = _FixtureStore([ChatSession(id: 'draft-editor-chat')]);
+    await tester.pumpWidget(buildGlassSeekApp(liquidGlass: null, store: store));
+    await tester.pumpAndSettle();
+    final input = find.byKey(const ValueKey('composer-input'));
+    final primaryController = tester.widget<prism.TextField>(input).controller;
+    const draft = '原来的内容\n第二行';
+    await tester.enterText(input, draft);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('expand-draft-editor')));
+    await tester.pumpAndSettle();
+    final expanded = find.byKey(const ValueKey('expanded-draft-input'));
+    final field = tester.widget<prism.TextField>(expanded);
+    expect(field.controller!.text, draft);
+    expect(field.controller, primaryController);
+    field.controller!.selection = const TextSelection(
+      baseOffset: 0,
+      extentOffset: 5,
+    );
+    await tester.tap(find.text('粗体'));
+    await tester.pumpAndSettle();
+    final formatted = field.controller!.text;
+    expect(formatted, startsWith('**原来的内容**'));
+    await tester.tap(find.byKey(const ValueKey('draft-editor-undo')));
+    await tester.pumpAndSettle();
+    expect(field.controller!.text, draft);
+    await tester.tap(find.byKey(const ValueKey('draft-editor-redo')));
+    await tester.pumpAndSettle();
+    expect(field.controller!.text, formatted);
+    await tester.tap(find.byKey(const ValueKey('draft-editor-done')));
+    await tester.pumpAndSettle();
+    final composer = tester.widget<prism.TextField>(input);
+    expect(composer.controller!.text, formatted);
+    expect(composer.focusNode!.hasFocus, isFalse);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 class _FixtureStore extends LocalStore {

@@ -2,6 +2,7 @@ package com.carryyu.glassseek.deepseek_glass
 
 import android.Manifest
 import android.content.Intent
+import android.content.ClipboardManager
 import android.content.pm.PackageManager
 import android.content.res.Resources
 import android.net.Uri
@@ -130,6 +131,20 @@ class MainActivity : FlutterActivity() {
                 result.success(session)
             }
             "capturePhoto" -> camera.start(result)
+            "pasteClipboardImage" -> pasteClipboardImage(result)
+            "releaseClipboardImage" -> {
+                val path = call.argument<String>("path")
+                val workspace = File(cacheDir, SHARE_DIR)
+                try {
+                    if (path != null) {
+                        val file = File(path).canonicalFile
+                        if (file.parentFile == workspace.canonicalFile && file.name.startsWith("clipboard-")) file.delete()
+                    }
+                    result.success(null)
+                } catch (_: IOException) {
+                    result.success(null)
+                }
+            }
             "classroomStart" -> {
                 val ownerId = call.argument<String>("classroomId")
                 val epoch = call.argument<String>("captureEpoch")
@@ -486,7 +501,30 @@ class MainActivity : FlutterActivity() {
         return uris.toList()
     }
 
-    private fun copyShare(uri: Uri, remaining: Long): Map<String, Any>? {
+    private fun pasteClipboardImage(result: MethodChannel.Result) {
+        val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = try {
+            if (clipboard.primaryClipDescription?.hasMimeType("image/*") == true) clipboard.primaryClip else null
+        } catch (_: SecurityException) { null }
+        val uri = (if (clip != null && clip.itemCount > 0) clip.getItemAt(0).uri else null)
+            ?: return result.success(null)
+        if (uri.scheme != "content") return result.success(null)
+        imports.execute {
+            val image = try {
+                val extension = when (contentResolver.getType(uri)?.lowercase(Locale.ROOT)) {
+                    "image/jpeg" -> "jpg"
+                    "image/png" -> "png"
+                    "image/webp" -> "webp"
+                    "image/gif" -> "gif"
+                    else -> null
+                }
+                if (extension == null) null else copyShare(uri, 32L * MB, extension)
+            } catch (_: Exception) { null }
+            runOnUiThread { result.success(image) }
+        }
+    }
+
+    private fun copyShare(uri: Uri, remaining: Long, clipboardExt: String? = null): Map<String, Any>? {
         if (uri.scheme != "content" || remaining <= 0) return null
         var target: File? = null
         try {
@@ -503,7 +541,7 @@ class MainActivity : FlutterActivity() {
                 }
             }
             val fallbackExt = MimeTypeMap.getSingleton().getExtensionFromMimeType(contentResolver.getType(uri))
-            val safeTitle = (title ?: "附件" + (fallbackExt?.let { ".$it" } ?: ""))
+            val safeTitle = (clipboardExt?.let { "粘贴图片.$it" } ?: title ?: "附件" + (fallbackExt?.let { ".$it" } ?: ""))
                 .substringAfterLast('/').substringAfterLast('\\')
                 .replace(Regex("[\\u0000-\\u001f]"), "_")
                 .takeLast(180)
@@ -513,7 +551,7 @@ class MainActivity : FlutterActivity() {
             if (declaredSize?.let { it > limit } == true) return null
 
             val workspace = File(cacheDir, SHARE_DIR).apply { mkdirs() }
-            val destination = File.createTempFile("shared-", ".$ext", workspace)
+            val destination = File.createTempFile(if (clipboardExt == null) "shared-" else "clipboard-", ".$ext", workspace)
             target = destination
             val total = contentResolver.openInputStream(uri)?.use { input ->
                 destination.outputStream().use { output ->

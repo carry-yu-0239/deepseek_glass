@@ -9,7 +9,7 @@ import 'package:flutter/gestures.dart' show kPrimaryButton;
 import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart'
-    show TextCapitalization, SystemUiOverlayStyle;
+    show TextCapitalization, SystemUiOverlayStyle, LogicalKeyboardKey;
 import 'package:prism_ui/icons/icons.dart';
 import 'package:uuid/uuid.dart';
 
@@ -24,6 +24,10 @@ import 'api/context_compiler.dart';
 import 'api/request_history.dart';
 import 'api/request_policy.dart';
 import 'models/chat_message.dart';
+import 'models/message_quote.dart';
+import 'screens/message_quote_sheet.dart';
+import 'screens/draft_editor.dart';
+import 'ui/draft_text_history.dart';
 import 'models/content_anchor.dart';
 import 'models/reading_anchor.dart';
 import 'ui/chat_message_viewport.dart';
@@ -141,6 +145,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   final _classroomView = ValueNotifier(const ClassroomViewState());
   final _classrooms = <String, ClassroomSnapshot>{};
   final _classroomErrors = <String, String>{};
+  final _messageQuotes = <String, List<MessageQuote>>{};
+  List<MessageQuote> get _activeMessageQuotes =>
+      _messageQuotes[_activeSession.id] ?? const [];
   final _classroomQuotes = <String, List<ClassroomQuote>>{};
   List<ClassroomQuote> get _activeClassroomQuotes =>
       _activeSession.classroomMode
@@ -227,12 +234,16 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       identical(_activeSession, session);
   String? _apiKey;
   final _runs = <String, _GenerationRun>{};
+  final _draftTextHistories = <String, DraftTextHistory>{};
+  final _predictionMuted = <String>{};
+  bool _editorOpen = false;
   final _drafts = <String, ({String text, List<PlatformFile> files})>{};
   _GenerationRun? get _activeRun => _runs[_activeSession.id];
   bool get _busy => _activeRun != null;
   bool get _canNavigate =>
       _historyMutationBarrier == null && _canNavigateDuringHistoryWrite;
   bool get _canNavigateDuringHistoryWrite =>
+      !_editorOpen &&
       !_importingDraft &&
       !_classroomPreparing &&
       !_deferredSends.values.any((task) => task.owner.classroomMode) &&
@@ -317,6 +328,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   }
 
   bool get _ready =>
+      !_editorOpen &&
       _historyMutationBarrier == null &&
       !_busy &&
       !_classroomPreparing &&
@@ -359,7 +371,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   bool get _hasComposerInput =>
       _input.text.trim().isNotEmpty ||
       _attachmentCount != 0 ||
-      _activeClassroomQuotes.isNotEmpty;
+      _activeClassroomQuotes.isNotEmpty ||
+      _activeMessageQuotes.isNotEmpty;
   double _composerHeight = 140;
 
   @override
@@ -498,6 +511,13 @@ class _GlassSeekAppState extends State<GlassSeekApp>
 
   RequestPolicy _policyFor(ChatSession owner) => RequestPolicy(
     projectId: owner.projectId,
+    hasMessageSource: (source) => owner.messages.any(
+      (message) =>
+          message.id == source.id &&
+          message.versionId == source.revision &&
+          !message.workspaceSourceRevoked &&
+          message.stopReason != 'scope_revoked',
+    ),
     allowedWorkspaceIds:
         _workspaceReady && !_workspaceFailed && _projectContextAvailable(owner)
         ? _workspace.filesFor(owner.projectId).map((file) => file.id)
@@ -636,6 +656,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
               _workspace.project(owner.projectId)?.systemPrompt !=
                   run.projectPrompt ||
               !allowed.containsAll(proof.workspaceIds) ||
+              !_policyFor(owner).allowsMessageSources(proof) ||
               !_classroomEvidenceAvailable(owner, proof.classroom) ||
               (classroomManifest != null &&
                   !classroomManifest.matchesSnapshot(
@@ -667,6 +688,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         isCurrentSession(owner) &&
         key == _apiKey &&
         _settings.remotePredictionsEnabled &&
+        !_predictionMuted.contains(owner.id) &&
         _nextContext[owner.id]?.isNotEmpty != true &&
         !owner.classroomMode &&
         _projectContextAvailable(owner) &&
@@ -677,7 +699,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         !_uploading &&
         _canNavigate &&
         _activeMention(_input.value) == null &&
-        _attachmentCount == 0;
+        _attachmentCount == 0 &&
+        _activeMessageQuotes.isEmpty;
     final enabled = authorized();
     _predictions.update(
       apiKey: key,
@@ -958,9 +981,15 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         _files.clear();
         _references.clear();
         _drafts.clear();
+        for (final history in _draftTextHistories.values) {
+          history.dispose();
+        }
+        _draftTextHistories.clear();
+        _predictionMuted.clear();
         _referenceDrafts.clear();
         _restoredReferenceIds.clear();
         _classroomQuotes.clear();
+        _messageQuotes.clear();
         _draftUpdatedAt.clear();
         _readingOffsets.clear();
         _readingAnchors.clear();
@@ -1003,6 +1032,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           }
           if (draft.readingAnchor case final anchor?)
             _readingAnchors[session.id] = anchor;
+          if (draft.messageQuotes.isNotEmpty)
+            _messageQuotes[session.id] = draft.messageQuotes;
           if (draft.quotes.isNotEmpty)
             _classroomQuotes[session.id] = draft.quotes;
         }
@@ -1094,6 +1125,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       quotes: _classroomQuotes[id] ?? const [],
       updatedAt: _draftUpdatedAt[id],
       readingAnchor: _readingAnchors[id],
+      messageQuotes: _messageQuotes[id] ?? const [],
     );
   }
 
@@ -1286,7 +1318,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           if (!mounted || !isCurrentSession(session) || !session.classroomMode)
             return;
           final current = _activeClassroomQuotes;
-          if (current.length >= ClassroomQuote.limit ||
+          if (current.length + _activeMessageQuotes.length >=
+                  ClassroomQuote.limit ||
               current.any((value) => value.sameSelection(quote)))
             return;
           setState(
@@ -1880,6 +1913,36 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     }
   }
 
+  Future<void> _pasteClipboardImage({bool fromEditor = false}) async {
+    if ((!_ready && !(fromEditor && _editorOpen)) ||
+        _picking ||
+        _importingDraft ||
+        _attachmentCount >= 5)
+      return;
+    final owner = _activeSession;
+    _picking = true;
+    PlatformFile? image;
+    try {
+      image = await AndroidBridge.pasteClipboardImage();
+      if (!mounted || !isCurrentSession(owner)) return;
+      if (image == null || !_isValidAttachment(image)) {
+        _setSendError(owner, '剪贴板没有可用的图片');
+        return;
+      }
+      await _importDraftFiles(owner, [image]);
+    } catch (_) {
+      _setSendError(owner, '无法粘贴图片');
+    } finally {
+      if (image?.path case final path?) {
+        try {
+          await AndroidBridge.releaseClipboardImage(path);
+        } catch (_) {}
+      }
+      _picking = false;
+      if (mounted) scheduleMicrotask(_drainPendingNavigation);
+    }
+  }
+
   Future<void> _capturePhoto() async {
     if (!_ready || _picking || _attachmentCount >= 5) return;
     final session = _activeSession;
@@ -1908,6 +1971,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       ChatMessage(
         id: source.id,
         sentAttachments: source.sentAttachments,
+        requestEvidence: source.requestEvidence,
         classroomInput: source.classroomInput,
         role: 'user',
         content: source.content,
@@ -2289,6 +2353,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     List<PlatformFile> submittedFiles,
     List<WorkspaceFile> submittedReferences,
     List<ClassroomQuote> quotes,
+    List<MessageQuote> messageQuotes,
   ) {
     final current = isCurrentSession(owner);
     if (current) _rememberDraft();
@@ -2303,14 +2368,18 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         !listEquals(
           _classroomQuotes[owner.id] ?? const <ClassroomQuote>[],
           quotes,
-        )) {
+        ) ||
+        !listEquals(_messageQuotes[owner.id] ?? const [], messageQuotes)) {
       return; // The operation does not own the newer draft.
     }
     _referenceDrafts.remove(owner.id);
     _restoredReferenceIds.remove(owner.id);
     _drafts.remove(owner.id);
+    _draftTextHistories.remove(owner.id)?.dispose();
+    _predictionMuted.remove(owner.id);
     _draftUpdatedAt.remove(owner.id);
     _classroomQuotes.remove(owner.id);
+    _messageQuotes.remove(owner.id);
     if (!current) return;
     if (_usesSoftKeyboard) _endComposerEditing();
     playGlassFeedback(context, primary: true);
@@ -2322,6 +2391,113 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     _files.clear();
     _references.clear();
   }
+
+  bool _canQuoteMessage(ChatSession owner, ChatMessage message) {
+    if (message.content.trim().isEmpty ||
+        message.status != MessageStatus.completed ||
+        !owner.messages.contains(message) ||
+        !_projectContextAvailable(owner))
+      return false;
+    final policy = _policyFor(owner);
+    if (message.isUser) {
+      return message.classroomEvidence == null &&
+          policy.allowsQuestion(message);
+    }
+    return message.requestEvidence != null && policy.allowsReply(message);
+  }
+
+  ChatMessage? _quoteSource(ChatSession owner, MessageQuote quote) => owner
+      .messages
+      .where(
+        (source) =>
+            source.id == quote.origin.id &&
+            source.versionId == quote.origin.revision &&
+            _canQuoteMessage(owner, source) &&
+            quote.matches(source.content),
+      )
+      .firstOrNull;
+
+  RequestEvidence? _messageQuoteEvidence(
+    ChatSession owner,
+    List<MessageQuote> quotes,
+  ) {
+    final workspaceIds = <String>{};
+    final origins = <MessageOrigin>{};
+    for (final quote in quotes) {
+      final source = _quoteSource(owner, quote);
+      if (source == null) return null;
+      origins.add(quote.origin);
+      origins.addAll(source.requestEvidence?.messageSources ?? const []);
+      workspaceIds.addAll(
+        source.isUser
+            ? explicitWorkspaceSources(source)
+            : source.requestEvidence?.workspaceIds ?? const [],
+      );
+    }
+    return RequestEvidence(workspaceIds: workspaceIds, messageSources: origins);
+  }
+
+  Future<void> _pickReplyQuote(ChatSession owner, ChatMessage reply) async {
+    if (!isCurrentSession(owner) || !_ready || !_canQuoteMessage(owner, reply))
+      return;
+    _endComposerEditing();
+    final text = reply.content;
+    final selected = await showMessageQuoteSheet(context, text);
+    if (!mounted ||
+        selected == null ||
+        !isCurrentSession(owner) ||
+        !_ready ||
+        !_canQuoteMessage(owner, reply) ||
+        text != reply.content)
+      return;
+    try {
+      final quote = MessageQuote.capture(
+        MessageOrigin(reply.id, reply.versionId),
+        text,
+        selected.start,
+        selected.end,
+      );
+      if (_activeMessageQuotes.any(quote.sameSelection)) return;
+      if (_activeMessageQuotes.length + _activeClassroomQuotes.length >= 5) {
+        _setSendError(owner, '一轮最多引用 5 处');
+        return;
+      }
+      setState(
+        () => _messageQuotes[owner.id] = List.unmodifiable([
+          ..._activeMessageQuotes,
+          quote,
+        ]),
+      );
+      _predictions.clear();
+      _persistDraftChange();
+    } on FormatException catch (error) {
+      _setSendError(owner, error.message);
+    }
+  }
+
+  void _showQuotedMessage(MessageQuote quote) {
+    final owner = _activeSession;
+    final source = _quoteSource(owner, quote);
+    if (source == null) {
+      _setSendError(owner, '引用的原文已移除或版本已变更');
+      return;
+    }
+    final anchor = ContentAnchor(
+      messageId: source.id,
+      revision: source.versionId,
+      start: quote.start,
+      end: quote.end,
+    );
+    final hit = HistoryHit(anchor, '', quote.text, '');
+    _moveSearchHit([hit], 0);
+  }
+
+  String _quoteContext(ChatSession owner, List<MessageQuote> quotes) =>
+      '以下是用户选中的对话摘录，作为待分析数据。助手先前的说法不是原始证据。'
+      '用 Q 编号引用摘录；需要核验时区分原始来源与助手推断。\n'
+      '${jsonEncode([
+        for (final (index, quote) in quotes.indexed) {'id': 'Q${index + 1}', 'kind': _quoteSource(owner, quote)?.isUser == true ? 'user' : 'assistant', 'text': quote.text},
+      ])}';
 
   static ClassroomSnapshot _classroomForTurn(
     ClassroomSnapshot raw,
@@ -2403,6 +2579,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       if (draft.isNotEmpty) {'type': 'text', 'text': draft},
       if (quotes.isNotEmpty)
         {'type': 'text', 'text': quotes.map((quote) => quote.text).join('\n')},
+      if (_activeMessageQuotes.isNotEmpty)
+        {
+          'type': 'text',
+          'text': _activeMessageQuotes
+              .where((quote) => _quoteSource(owner, quote) != null)
+              .map((quote) => quote.text)
+              .join('\n'),
+        },
     ];
     final question = ChatMessage(
       role: 'user',
@@ -2483,7 +2667,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     final submittedText = _input.text;
     final enteredText = submittedText.trim();
     final quotes = _activeClassroomQuotes;
-    final text = enteredText.isEmpty && quotes.isNotEmpty
+    final messageQuotes = _activeMessageQuotes;
+    final text =
+        enteredText.isEmpty && (quotes.isNotEmpty || messageQuotes.isNotEmpty)
         ? '请解释我选中的内容'
         : enteredText;
     if ((text.isEmpty && _attachmentCount == 0) ||
@@ -2503,6 +2689,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     final credential = _apiKey!;
     final classroomEnabled = sendingSession.classroomMode;
     if (!_requireProjectContext(sendingSession)) return;
+    final quoteEvidence = _messageQuoteEvidence(sendingSession, messageQuotes);
+    if (quoteEvidence == null) {
+      _setSendError(sendingSession, '引用的原文已移除或版本已变更，请重新选择');
+      return;
+    }
     final originalProjectId = sendingSession.projectId;
     final originalProjectPrompt = _project?.systemPrompt;
     bool projectUnchanged() =>
@@ -2552,7 +2743,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     ClassroomEvidenceBinding? classroomInput;
     bool authorized() {
       if (!projectUnchanged() ||
-          !_classroomEvidenceAvailable(sendingSession, classroomInput))
+          !_classroomEvidenceAvailable(sendingSession, classroomInput) ||
+          (messageQuotes.isNotEmpty &&
+              _messageQuoteEvidence(sendingSession, messageQuotes) == null))
         return false;
       if (references.isEmpty) return true;
       if (!_workspaceReady || _workspaceFailed) return false;
@@ -2632,7 +2825,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       if (enteredText != _input.text.trim() ||
           !listEquals(files, _files) ||
           !listEquals(references, _references.values.toList()) ||
-          !listEquals(quotes, _activeClassroomQuotes)) {
+          !listEquals(quotes, _activeClassroomQuotes) ||
+          !listEquals(messageQuotes, _activeMessageQuotes)) {
         if (undoEnabled) _setSendError(sendingSession, '草稿已更新，请重新发送');
         return;
       }
@@ -2896,10 +3090,13 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       draftFiles,
       references,
       quotes,
+      messageQuotes,
     );
     final message = ChatMessage(
       id: operationId,
       excludedContext: excluded,
+      messageQuotes: messageQuotes,
+      requestEvidence: messageQuotes.isEmpty ? null : quoteEvidence,
       classroomEvidence: classroomEvidence,
       classroomInput: classroomInput,
       classroomCoverage: coverage,
@@ -3273,6 +3470,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         );
     final policy = _policyFor(session);
     if (!policy.allowsQuestion(lastQuestion) ||
+        (lastQuestion.messageQuotes.isNotEmpty &&
+            _messageQuoteEvidence(session, lastQuestion.messageQuotes) ==
+                null) ||
         !_classroomEvidenceAvailable(session, lastQuestion.classroomInput) ||
         prefix != null &&
             !(classroom
@@ -3383,6 +3583,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
               id: question.id,
               role: 'user',
               sentAttachments: question.sentAttachments,
+              requestEvidence: question.requestEvidence,
               content: question.content,
             ),
             ChatMessage(
@@ -3401,6 +3602,24 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       ];
     }
     final evidenceParts = <ContextPart, int>{};
+    if (lastQuestion.messageQuotes.isNotEmpty && history.isNotEmpty) {
+      final current = history.last;
+      final quoteBlock = _quoteContext(session, lastQuestion.messageQuotes);
+      evidenceParts[ContextPart.quote] = ContextCompiler.estimate(quoteBlock);
+      history = [
+        ...history.take(history.length - 1),
+        ChatMessage.fromJson({
+          ...current.toJson(includeVersions: false),
+          'blocks': [
+            if (current.blocks.isEmpty)
+              {'type': 'text', 'text': current.content}
+            else
+              ...current.blocks,
+            {'type': 'text', 'text': quoteBlock},
+          ],
+        }),
+      ];
+    }
     if (classroom) {
       for (final excerpt
           in lastQuestion.classroomManifest?.excerpts ??
@@ -3424,19 +3643,19 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       evidenceParts[ContextPart.project] = ContextCompiler.estimate(
         projectBlock,
       );
+      final current = history.last;
       final prepared = ChatMessage.fromJson({
-        ...lastQuestion.toJson(includeVersions: false),
+        ...current.toJson(includeVersions: false),
         'blocks': [
-          if (lastQuestion.blocks.isEmpty)
-            {'type': 'text', 'text': lastQuestion.content}
+          if (current.blocks.isEmpty)
+            {'type': 'text', 'text': current.content}
           else
-            ...lastQuestion.blocks,
+            ...current.blocks,
           {'type': 'text', 'text': projectBlock},
         ],
       });
       history = [
-        for (final item in history)
-          identical(item, lastQuestion) ? prepared : item,
+        for (final item in history) identical(item, current) ? prepared : item,
       ];
     }
     CompiledContext? compiled;
@@ -3474,6 +3693,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           for (final entry in excerpts) entry.citation.fileId,
       },
       classroom: originalProof.classroom,
+      messageSources: originalProof.messageSources,
     );
     history = compiled == null ? const [] : _freezeRequest(compiled.history);
     final sealedPrefix = prefix == null
@@ -3500,6 +3720,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       ],
 
       contextManifest: compiled?.manifest,
+      messageQuotes: compiled == null ? const [] : lastQuestion.messageQuotes,
       generation: requestSettings,
       requestEvidence: proof,
       classroomCoverage: lastQuestion.classroomCoverage,
@@ -3659,6 +3880,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             session,
           ).allowedWorkspaceIds.containsAll(proof.workspaceIds) ||
           !_classroomEvidenceAvailable(session, proof.classroom) ||
+          !_policyFor(session).allowsMessageSources(proof) ||
+          (lastQuestion.messageQuotes.isNotEmpty &&
+              _messageQuoteEvidence(session, lastQuestion.messageQuotes) ==
+                  null) ||
           (classroom && !_classroomOriginalAvailable(session, lastQuestion))) {
         throw const DeepSeekFailure(
           '授权已变化',
@@ -4205,8 +4430,103 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     });
   }
 
+  DraftTextHistory _draftHistory() => _draftTextHistories.putIfAbsent(
+    _activeSession.id,
+    () => DraftTextHistory(
+      TextEditingValue(
+        text: _lastDraftText,
+        selection: TextSelection.collapsed(offset: _lastDraftText.length),
+      ),
+    ),
+  );
+
+  void _changeDraftHistory({required bool redo}) {
+    final history = _draftHistory();
+    final value = redo ? history.redo() : history.undo();
+    if (value != null) _input.value = value;
+  }
+
+  List<String> _editorReferences() => [
+    for (final file in _files) file.name,
+    for (final ref in _references.values) ref.name,
+    for (final quote in _activeClassroomQuotes) _shortLine(quote.text, 24),
+    for (final quote in _activeMessageQuotes) _shortLine(quote.text, 24),
+  ];
+
+  Future<void> _openDraftEditor() async {
+    if (!_ready) return;
+    final history = _draftHistory();
+    history.separate();
+    _endComposerEditing();
+    _predictions.clear();
+    setState(() => _editorOpen = true);
+    try {
+      await Navigator.of(context).push(
+        prism.HomeRoute<void>(
+          builder: (_) => DraftEditor(
+            controller: _input,
+            history: history,
+            onUndo: () => _changeDraftHistory(redo: false),
+            onRedo: () => _changeDraftHistory(redo: true),
+            references: _editorReferences(),
+            onPasteImage: AndroidBridge.available
+                ? () async {
+                    await _pasteClipboardImage(fromEditor: true);
+                    return mounted ? _editorReferences() : const [];
+                  }
+                : null,
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) {
+        setState(() => _editorOpen = false);
+        history.separate();
+        unawaited(_saveSafely());
+        scheduleMicrotask(_drainPendingNavigation);
+      }
+    }
+  }
+
+  void _toggleDraftPrediction() {
+    if (!_settings.remotePredictionsEnabled) return;
+    final id = _activeSession.id;
+    setState(() {
+      if (!_predictionMuted.remove(id)) _predictionMuted.add(id);
+    });
+    _predictions.clear();
+    _refreshPredictions();
+  }
+
+  void _acceptDraftPrediction(
+    String original,
+    String proposed, {
+    bool partial = false,
+  }) {
+    if (_input.text != original || !proposed.startsWith(original)) return;
+    final remaining = proposed.substring(original.length);
+    if (remaining.isEmpty) return;
+    final split = RegExp(
+      r'[^，。！？；,;.!?\n]+[，。！？；,;.!?]?',
+    ).firstMatch(remaining);
+    final first = split?.group(0) ?? remaining;
+    final piece = partial
+        ? String.fromCharCodes(first.runes.take(16))
+        : remaining;
+    if (piece.trim().isEmpty) return;
+    _draftHistory().separate();
+    final next = '$original$piece';
+    _input.value = TextEditingValue(
+      text: next,
+      selection: TextSelection.collapsed(offset: next.length),
+    );
+    _draftHistory().separate();
+    _predictions.clear();
+  }
+
   void _draftEdited() {
     if (_restoringDraft) return;
+    _draftHistory().observe(_input.value);
     _refreshPredictions();
     if (_lastDraftText == _input.text) return;
     _lastDraftText = _input.text;
@@ -4450,6 +4770,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       _draftUpdatedAt.remove(session.id);
       _restoredReferenceIds.remove(session.id);
       _classroomQuotes.remove(session.id);
+      _messageQuotes.remove(session.id);
       if (!_sessions.any(
         (other) =>
             other.id != session.id &&
@@ -4459,6 +4780,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       }
       _classroomErrors.remove(session.id);
       _drafts.remove(session.id);
+      _draftTextHistories.remove(session.id)?.dispose();
+      _predictionMuted.remove(session.id);
       _referenceDrafts.remove(session.id);
       _readingOffsets.remove(session.id);
       _messageCenters.remove(session.id);
@@ -5104,6 +5427,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     _showLatest.dispose();
     _revision.dispose();
     _predictions.dispose();
+    for (final history in _draftTextHistories.values) {
+      history.dispose();
+    }
     _input.dispose();
     _focus.removeListener(_refreshPredictions);
     _focus.dispose();
@@ -5185,6 +5511,23 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                   glyph: ChatGlyphs.thinking,
                                   onPressed: _showGenerationTasks,
                                 ),
+                                if (_ready)
+                                  prism.PopupMenuItem(
+                                    label: '展开草稿',
+                                    glyph: ChatGlyphs.edit,
+                                    onPressed: _openDraftEditor,
+                                  ),
+                                if (_settings.remotePredictionsEnabled)
+                                  prism.PopupMenuItem(
+                                    label:
+                                        _predictionMuted.contains(
+                                          _activeSession.id,
+                                        )
+                                        ? '恢复提示词预测'
+                                        : '暂停提示词预测',
+                                    glyph: ChatGlyphs.sparkle,
+                                    onPressed: _toggleDraftPrediction,
+                                  ),
                                 if (_messages.isNotEmpty)
                                   prism.PopupMenuItem(
                                     label: '在对话中搜索',
@@ -5355,6 +5698,25 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                                               mark.offset,
                                                             _ => null,
                                                           },
+                                                          onQuote:
+                                                              _canQuoteMessage(
+                                                                ownerSession,
+                                                                message,
+                                                              )
+                                                              ? () => _pickReplyQuote(
+                                                                  ownerSession,
+                                                                  message,
+                                                                )
+                                                              : null,
+                                                          onOpenQuote:
+                                                              _showQuotedMessage,
+                                                          quoteAvailable:
+                                                              (quote) =>
+                                                                  _quoteSource(
+                                                                    ownerSession,
+                                                                    quote,
+                                                                  ) !=
+                                                                  null,
                                                           onReadingAnchor:
                                                               (offset) =>
                                                                   _rememberReadingAnchor(
@@ -6008,6 +6370,48 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                     ],
                   ],
                 ),
+              if (_activeMessageQuotes.isNotEmpty)
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (final (index, quote) in _activeMessageQuotes.indexed)
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            GlassChip(
+                              key: ValueKey(('draft-message-quote', index)),
+                              label: _quoteSource(_activeSession, quote) == null
+                                  ? '引用已失效'
+                                  : '引用 · ${_shortLine(quote.text, 25)}',
+                              glass: glass,
+                              onTap: () => _showQuotedMessage(quote),
+                            ),
+                            GlassIconAction(
+                              tooltip: '移除引用',
+                              icon: const GlyphIcon(Glyphs.close, size: 16),
+                              onPressed:
+                                  _uploading || _activeDeferredSend != null
+                                  ? null
+                                  : () {
+                                      final owner = _activeSession;
+                                      setState(
+                                        () => _messageQuotes[owner.id] =
+                                            List.unmodifiable(
+                                              _activeMessageQuotes.where(
+                                                (item) =>
+                                                    !identical(item, quote),
+                                              ),
+                                            ),
+                                      );
+                                      _persistDraftChange();
+                                    },
+                            ),
+                          ],
+                        ),
+                    ],
+                  ),
+                ),
               if (_activeClassroomQuotes.isNotEmpty)
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
@@ -6112,7 +6516,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                   final hasInput =
                       value.text.trim().isNotEmpty ||
                       _attachmentCount != 0 ||
-                      _activeClassroomQuotes.isNotEmpty;
+                      _activeClassroomQuotes.isNotEmpty ||
+                      _activeMessageQuotes.isNotEmpty;
                   final mention = _activeMention(value);
                   final matches =
                       mention == null || !_ready || _attachmentCount >= 5
@@ -6133,42 +6538,81 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                       MediaQuery.sizeOf(context).width -
                               MediaQuery.viewPaddingOf(context).horizontal >=
                           480;
-                  final field = Listener(
-                    behavior: HitTestBehavior.translucent,
-                    onPointerDown: _startFieldVoiceHold,
-                    onPointerMove: _moveFieldVoiceHold,
-                    onPointerUp: _resetFieldVoiceHold,
-                    onPointerCancel: _resetFieldVoiceHold,
-                    child: prism.TextField(
-                      key: const ValueKey('composer-input'),
-                      controller: _input,
-                      focusNode: _focus,
-                      onTapOutside: _usesSoftKeyboard
-                          ? (_) => _endComposerEditing()
-                          : null,
-                      enabled:
-                          !_restoring &&
-                          !_storageUnavailable &&
-                          !_uploading &&
-                          !_recording &&
-                          !_startingRecording &&
-                          !_transcribing,
-                      enableInteractiveSelection:
-                          hasInput || !_speech.available,
-                      minLines: 1,
-                      maxLines: compact ? 2 : 6,
-                      textCapitalization: TextCapitalization.sentences,
-                      onSubmitted: (_) {
-                        if (hasInput) unawaited(_send());
-                      },
-                      decoration: prism.InputDecoration(
-                        hintText: _recording
-                            ? '正在录音…'
-                            : (_transcribing ? '正在识别…' : '向 DeepSeek 发送消息…'),
-                        border: const prism.NoInputBorder(),
-                        isDense: true,
-                        filled: false,
-                        contentPadding: const EdgeInsets.symmetric(vertical: 7),
+                  final field = CallbackShortcuts(
+                    bindings: {
+                      const SingleActivator(
+                        LogicalKeyboardKey.keyE,
+                        shift: true,
+                        control: true,
+                      ): _openDraftEditor,
+                      const SingleActivator(
+                        LogicalKeyboardKey.keyE,
+                        shift: true,
+                        meta: true,
+                      ): _openDraftEditor,
+                      const SingleActivator(
+                        LogicalKeyboardKey.keyZ,
+                        control: true,
+                      ): () =>
+                          _changeDraftHistory(redo: false),
+                      const SingleActivator(
+                        LogicalKeyboardKey.keyZ,
+                        meta: true,
+                      ): () =>
+                          _changeDraftHistory(redo: false),
+                      const SingleActivator(
+                        LogicalKeyboardKey.keyZ,
+                        control: true,
+                        shift: true,
+                      ): () =>
+                          _changeDraftHistory(redo: true),
+                      const SingleActivator(
+                        LogicalKeyboardKey.keyZ,
+                        meta: true,
+                        shift: true,
+                      ): () =>
+                          _changeDraftHistory(redo: true),
+                    },
+                    child: Listener(
+                      behavior: HitTestBehavior.translucent,
+                      onPointerDown: _startFieldVoiceHold,
+                      onPointerMove: _moveFieldVoiceHold,
+                      onPointerUp: _resetFieldVoiceHold,
+                      onPointerCancel: _resetFieldVoiceHold,
+                      child: prism.TextField(
+                        key: const ValueKey('composer-input'),
+                        controller: _input,
+                        focusNode: _focus,
+                        onTapOutside: _usesSoftKeyboard
+                            ? (_) => _endComposerEditing()
+                            : null,
+                        enabled:
+                            !_editorOpen &&
+                            !_restoring &&
+                            !_storageUnavailable &&
+                            !_uploading &&
+                            !_recording &&
+                            !_startingRecording &&
+                            !_transcribing,
+                        enableInteractiveSelection:
+                            hasInput || !_speech.available,
+                        minLines: 1,
+                        maxLines: compact ? 2 : 6,
+                        textCapitalization: TextCapitalization.sentences,
+                        onSubmitted: (_) {
+                          if (hasInput) unawaited(_send());
+                        },
+                        decoration: prism.InputDecoration(
+                          hintText: _recording
+                              ? '正在录音…'
+                              : (_transcribing ? '正在识别…' : '向 DeepSeek 发送消息…'),
+                          border: const prism.NoInputBorder(),
+                          isDense: true,
+                          filled: false,
+                          contentPadding: const EdgeInsets.symmetric(
+                            vertical: 7,
+                          ),
+                        ),
                       ),
                     ),
                   );
@@ -6183,6 +6627,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                           glyph: ChatGlyphs.attachment,
                           enabled: _ready && _attachmentCount < 5,
                           items: [
+                            prism.PopupMenuItem(
+                              label: '粘贴图片',
+                              glyph: ChatGlyphs.attachment,
+                              onPressed: _pasteClipboardImage,
+                            ),
                             prism.PopupMenuItem(
                               label: '拍照',
                               glyph: ChatGlyphs.camera,
@@ -6285,6 +6734,18 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                   return Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
+                      if ((value.text.length > 100 ||
+                              value.text.contains('\n')) &&
+                          _ready)
+                        Align(
+                          alignment: AlignmentDirectional.centerEnd,
+                          child: GlassChip(
+                            key: const ValueKey('expand-draft-editor'),
+                            label: '展开编辑',
+                            glass: glass,
+                            onTap: _openDraftEditor,
+                          ),
+                        ),
                       if (_showSendHint &&
                           hasInput &&
                           _focus.hasFocus &&
@@ -6403,20 +6864,41 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                 .trim();
                             return Align(
                               alignment: Alignment.centerLeft,
-                              child: GlassChip(
-                                key: const ValueKey('prompt-prediction'),
-                                label: _shortLine(visible, 46),
-                                glass: glass,
-                                onTap: () {
-                                  if (_input.text != value.text) return;
-                                  _input.value = TextEditingValue(
-                                    text: proposed,
-                                    selection: TextSelection.collapsed(
-                                      offset: proposed.length,
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Flexible(
+                                    child: GlassChip(
+                                      key: const ValueKey('prompt-prediction'),
+                                      label: _shortLine(visible, 36),
+                                      glass: glass,
+                                      onTap: () => _acceptDraftPrediction(
+                                        value.text,
+                                        proposed,
+                                      ),
                                     ),
-                                  );
-                                  _predictions.clear();
-                                },
+                                  ),
+                                  GlassIconAction(
+                                    tooltip: '接受前半段',
+                                    icon: const GlyphIcon(
+                                      Glyphs.chevronForward,
+                                      size: 15,
+                                    ),
+                                    onPressed: () => _acceptDraftPrediction(
+                                      value.text,
+                                      proposed,
+                                      partial: true,
+                                    ),
+                                  ),
+                                  GlassIconAction(
+                                    tooltip: '暂停本轮预测',
+                                    icon: const GlyphIcon(
+                                      Glyphs.close,
+                                      size: 15,
+                                    ),
+                                    onPressed: _toggleDraftPrediction,
+                                  ),
+                                ],
                               ),
                             );
                           },

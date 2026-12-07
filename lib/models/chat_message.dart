@@ -10,6 +10,7 @@ import 'context_selection.dart';
 import 'draft_snapshot.dart';
 import 'generation_settings.dart';
 import 'generation_overrides.dart';
+import 'message_quote.dart';
 import 'project_citation.dart';
 import 'reply_failure.dart';
 import 'request_evidence.dart';
@@ -45,6 +46,7 @@ class ChatMessage {
     this.classroomInput,
     Iterable<DraftClassroomQuote> classroomQuotes = const [],
     this.classroomCoverage,
+    Iterable<MessageQuote> messageQuotes = const [],
     this.classroomManifest,
     this.workspaceSourceRevoked = false,
     this.isolatedFromClassroom = false,
@@ -58,6 +60,7 @@ class ChatMessage {
        projectCitations = List.unmodifiable(projectCitations),
        excludedContext = Set.unmodifiable(excludedContext),
        classroomQuotes = List.unmodifiable(classroomQuotes),
+       messageQuotes = List.unmodifiable(messageQuotes.take(5)),
        webCitations = List.unmodifiable(webCitations.take(32)),
        createdAt = createdAt ?? DateTime.now(),
        blocks = blocks ?? [],
@@ -92,6 +95,7 @@ class ChatMessage {
   final List<ProjectCitation> projectCitations;
   final ClassroomEvidenceBinding? classroomInput;
   final List<DraftClassroomQuote> classroomQuotes;
+  final List<MessageQuote> messageQuotes;
   final ClassroomCoverage? classroomCoverage;
   final ClassroomTurnManifest? classroomManifest;
   final bool workspaceSourceRevoked;
@@ -165,6 +169,8 @@ class ChatMessage {
     if (classroomInput case final input?) 'classroomInput': input.toJson(),
     if (classroomQuotes.isNotEmpty)
       'classroomQuotes': [for (final quote in classroomQuotes) quote.toJson()],
+    if (messageQuotes.isNotEmpty)
+      'messageQuotes': [for (final quote in messageQuotes) quote.toJson()],
     if (classroomManifest case final value?)
       'classroomManifest': value.toJson(),
     if (classroomCoverage case final value?)
@@ -202,6 +208,9 @@ class ChatMessage {
           .map(WebReplyCitation.fromJson)
           .nonNulls
           .take(32),
+      messageQuotes: (json['messageQuotes'] as List? ?? const [])
+          .whereType<Map>()
+          .map(MessageQuote.fromJson),
       classroomQuotes: (json['classroomQuotes'] as List? ?? const [])
           .cast<Map>()
           .map(DraftClassroomQuote.fromJson),

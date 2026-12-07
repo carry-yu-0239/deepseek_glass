@@ -5,6 +5,7 @@ enum ContextPart {
   project('项目摘录'),
   transcript('课堂转录'),
   classroomFiles('课堂资料'),
+  quote('手动引用'),
   attachments('当前附件'),
   system('系统指令'),
   turn('提问及请求结构'),

@@ -1,3 +1,5 @@
+import 'message_quote.dart';
+
 /// Stable references only: neither source text nor credentials belong here.
 class ClassroomEvidenceBinding {
   ClassroomEvidenceBinding({
@@ -30,14 +32,22 @@ class ClassroomEvidenceBinding {
 }
 
 class RequestEvidence {
-  RequestEvidence({Iterable<String> workspaceIds = const [], this.classroom})
-    : workspaceIds = Set.unmodifiable(workspaceIds);
+  RequestEvidence({
+    Iterable<String> workspaceIds = const [],
+    Iterable<MessageOrigin> messageSources = const [],
+    this.classroom,
+  }) : workspaceIds = Set.unmodifiable(workspaceIds),
+       messageSources = Set.unmodifiable(messageSources);
 
   final Set<String> workspaceIds;
+  final Set<MessageOrigin> messageSources;
   final ClassroomEvidenceBinding? classroom;
 
   factory RequestEvidence.fromJson(Map json) => RequestEvidence(
     workspaceIds: (json['workspaceIds'] as List? ?? const []).cast<String>(),
+    messageSources: (json['messageSources'] as List? ?? const [])
+        .whereType<Map>()
+        .map(MessageOrigin.fromJson),
     classroom: json['classroom'] is Map
         ? ClassroomEvidenceBinding.fromJson(json['classroom'] as Map)
         : null,
@@ -45,6 +55,10 @@ class RequestEvidence {
 
   Map<String, Object?> toJson() => {
     if (workspaceIds.isNotEmpty) 'workspaceIds': workspaceIds.toList(),
+    if (messageSources.isNotEmpty)
+      'messageSources': messageSources
+          .map((source) => source.toJson())
+          .toList(),
     if (classroom case final binding?) 'classroom': binding.toJson(),
   };
 }
