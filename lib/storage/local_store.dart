@@ -472,7 +472,7 @@ class LocalStore {
                     if (hasDraft &&
                         (draft.attachments.isNotEmpty ||
                             draft.references.isNotEmpty ||
-                            draft.quote != null ||
+                            draft.quotes.isNotEmpty ||
                             draft.updatedAt != null))
                       'draftV1': draft.toJson(),
                     if (hasOffset) 'scroll': offset,

@@ -2,6 +2,7 @@ import 'dart:collection';
 import 'dart:convert';
 
 import '../models/classroom.dart';
+import '../models/draft_snapshot.dart';
 import 'classroom_query_plan.dart';
 
 class ClassroomEvidenceSnippet {
@@ -10,18 +11,25 @@ class ClassroomEvidenceSnippet {
     required this.label,
     required this.text,
     this.selected = false,
+    this.sourceStart,
+    this.sourceEnd,
+    this.sourceHash,
   });
   final String citation, label, text;
   final bool selected;
+  final int? sourceStart, sourceEnd;
+  final String? sourceHash;
 }
 
 class ClassroomContextResult {
   const ClassroomContextResult({
     required this.userContent,
     required this.snippets,
+    this.invalidSelection = false,
   });
   final String userContent;
   final List<ClassroomEvidenceSnippet> snippets;
+  final bool invalidSelection;
 }
 
 class ClassroomContext {
@@ -30,6 +38,7 @@ class ClassroomContext {
   static const maxSnippetRunes = 380;
   static const maxExcerptRunes = 2050;
   static const maxSnippets = 7;
+  static const maxExplicitRunes = 12000;
   static const _maxCachedTerms = 1800;
   static final _terms = LinkedHashMap<String, Set<String>>();
   static final _canonicalSpacing = RegExp(
@@ -176,19 +185,17 @@ class ClassroomContext {
   static ClassroomContextResult build(
     ClassroomSnapshot snapshot,
     String question, {
-    String? selectedText,
-    String? selectedCitation,
     DateTime? near,
     ClassroomQueryPlan? plan,
+    List<DraftClassroomQuote> quotes = const [],
   }) {
     final query = question.trim();
-    final selection = (selectedText ?? '').trim();
     final search =
         plan ??
         ClassroomQueryPlan.build(
           query,
           snapshot: snapshot,
-          hasExplicitQuote: selection.isNotEmpty,
+          hasExplicitQuote: quotes.isNotEmpty,
         );
     final candidates = <_Candidate>[
       for (final item in snapshot.segments)
@@ -208,39 +215,30 @@ class ClassroomContext {
               text: doc.chunks[i],
             ),
     ];
-    _Candidate? quoted;
-    if (selection.isNotEmpty) {
-      final normalized = _canon(selection);
-      if (normalized.isNotEmpty) {
-        // An explicit source is only accepted when the text belongs to it.
-        final plausible = candidates.where(
-          (entry) => _canon(entry.text).contains(normalized),
+    final byId = {for (final item in candidates) item.citation: item};
+    final exact = <(DraftClassroomQuote, _Candidate)>[];
+    var explicitRunes = 0;
+    for (final quote in quotes) {
+      final entry = byId[quote.snippetId];
+      explicitRunes += quote.text.runes.length;
+      if (entry == null ||
+          !quote.matches(entry.text) ||
+          exact.length >= DraftClassroomQuote.limit ||
+          explicitRunes > maxExplicitRunes) {
+        return const ClassroomContextResult(
+          userContent: '',
+          snippets: [],
+          invalidSelection: true,
         );
-        quoted =
-            plausible
-                .where((entry) => entry.citation == selectedCitation)
-                .firstOrNull ??
-            plausible.firstOrNull;
-        // Some selection widgets span two adjacent cues. Anchor a supplied
-        // source only when its content actually prefixes that selected text.
-        if (quoted == null && selectedCitation != null) {
-          quoted = candidates.where((entry) {
-            final text = _canon(entry.text);
-            return entry.citation == selectedCitation &&
-                text.length >= 8 &&
-                normalized.contains(text);
-          }).firstOrNull;
-        }
       }
+      exact.add((quote, entry));
     }
-    final anchor = near ?? quoted?.segment?.startedAt;
+    final selectedCues = exact.map((item) => item.$2.segment).nonNulls.toList();
+    final anchor = near ?? selectedCues.firstOrNull?.startedAt;
     final boundedQuery = search.queries.first;
     final refersToClass = _classReference.hasMatch(_clip(query, 2400));
     final useTemporal =
-        refersToClass ||
-        selection.isNotEmpty ||
-        near != null ||
-        search.clockSeconds != null;
+        refersToClass || anchor != null || search.clockSeconds != null;
     final lexicalQuery =
         (search.intent == ClassroomQueryIntent.followUp &&
                     search.priorCitations.isEmpty
@@ -317,8 +315,19 @@ class ClassroomContext {
     final recent =
         candidates.where((item) {
           if (!useTemporal || item.segment == null) return false;
+          final cue = item.segment!;
+          if (selectedCues.isNotEmpty && near == null) {
+            const neighbor = Duration(seconds: 45);
+            return selectedCues.any(
+              (selected) =>
+                  !cue.endedAt.isBefore(
+                    selected.startedAt.subtract(neighbor),
+                  ) &&
+                  !cue.startedAt.isAfter(selected.endedAt.add(neighbor)),
+            );
+          }
           return anchor == null ||
-              item.segment!.startedAt.difference(anchor).inSeconds.abs() <= 180;
+              cue.startedAt.difference(anchor).inSeconds.abs() <= 180;
         }).toList()..sort((a, b) {
           final aTime = a.segment!.startedAt, bTime = b.segment!.startedAt;
           if (anchor == null) return bTime.compareTo(aTime);
@@ -330,15 +339,10 @@ class ClassroomContext {
           return distance == 0 ? bTime.compareTo(aTime) : distance;
         });
     final chosen = <ClassroomEvidenceSnippet>[];
-    final seenText = <String>[], seenIds = <String>{};
+    final seenText = <(bool, String)>[], seenIds = <String>{};
     var remaining = maxExcerptRunes;
 
-    bool add(
-      String citation,
-      String label,
-      String text, {
-      bool selected = false,
-    }) {
+    bool add(String citation, String label, String text) {
       if (chosen.length >= maxSnippets ||
           remaining < 12 ||
           seenIds.contains(citation))
@@ -351,22 +355,23 @@ class ClassroomContext {
       if (duplicate.isEmpty ||
           seenText.any(
             (prior) =>
-                prior == duplicate ||
-                (prior.length >= 24 &&
-                    duplicate.length >= 24 &&
-                    (prior.contains(duplicate) || duplicate.contains(prior))),
+                prior.$1 == citation.startsWith('C') &&
+                (prior.$2 == duplicate ||
+                    (prior.$2.length >= 24 &&
+                        duplicate.length >= 24 &&
+                        (prior.$2.contains(duplicate) ||
+                            duplicate.contains(prior.$2)))),
           )) {
         return false;
       }
       seenIds.add(citation);
-      seenText.add(duplicate);
+      seenText.add((citation.startsWith('C'), duplicate));
       remaining -= excerpt.runes.length;
       chosen.add(
         ClassroomEvidenceSnippet(
           citation: citation,
           label: label,
           text: excerpt,
-          selected: selected,
         ),
       );
       return true;
@@ -375,13 +380,20 @@ class ClassroomContext {
     bool addCandidate(_Candidate value) =>
         add(value.citation, value.label, value.text);
 
-    if (selection.isNotEmpty) {
-      add(
-        quoted?.citation ?? '选段',
-        quoted?.label ?? '所选文字',
-        selection,
-        selected: true,
+    for (final (quote, entry) in exact) {
+      chosen.add(
+        ClassroomEvidenceSnippet(
+          citation: entry.citation,
+          label: entry.label,
+          text: quote.text,
+          selected: true,
+          sourceStart: quote.start,
+          sourceEnd: quote.end,
+          sourceHash: quote.sourceHash,
+        ),
       );
+      seenIds.add(entry.citation);
+      seenText.add((entry.segment != null, _canon(quote.text)));
     }
     if (search.priorCitations.isNotEmpty) {
       for (final id in search.priorCitations.take(3)) {
@@ -432,6 +444,8 @@ class ClassroomContext {
                     'label': _clip(item.label, 96),
                     'text': item.text,
                     if (item.selected) 'selected': true,
+                    if (item.sourceStart != null) 'start': item.sourceStart,
+                    if (item.sourceEnd != null) 'end': item.sourceEnd,
                   },
               ],
             })

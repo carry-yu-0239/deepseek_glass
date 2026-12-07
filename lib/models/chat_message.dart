@@ -5,6 +5,7 @@ import 'package:uuid/uuid.dart';
 import 'classroom.dart';
 import 'classroom_coverage.dart';
 import 'context_manifest.dart';
+import 'draft_snapshot.dart';
 import 'generation_settings.dart';
 import 'project_citation.dart';
 import 'reply_failure.dart';
@@ -36,6 +37,7 @@ class ChatMessage {
     this.contextManifest,
     Iterable<ProjectCitation> projectCitations = const [],
     this.classroomInput,
+    Iterable<DraftClassroomQuote> classroomQuotes = const [],
     this.classroomCoverage,
     this.workspaceSourceRevoked = false,
     this.isolatedFromClassroom = false,
@@ -47,6 +49,7 @@ class ChatMessage {
        versionId = versionId ?? const Uuid().v4(),
        previousReplies = List.unmodifiable(previousReplies),
        projectCitations = List.unmodifiable(projectCitations),
+       classroomQuotes = List.unmodifiable(classroomQuotes),
        createdAt = createdAt ?? DateTime.now(),
        blocks = blocks ?? [],
        attachments = attachments ?? [],
@@ -77,6 +80,7 @@ class ChatMessage {
   final ContextManifest? contextManifest;
   final List<ProjectCitation> projectCitations;
   final ClassroomEvidenceBinding? classroomInput;
+  final List<DraftClassroomQuote> classroomQuotes;
   final ClassroomCoverage? classroomCoverage;
   final bool workspaceSourceRevoked;
 
@@ -143,6 +147,8 @@ class ChatMessage {
     if (contextManifest case final manifest?)
       'contextManifest': manifest.toJson(),
     if (classroomInput case final input?) 'classroomInput': input.toJson(),
+    if (classroomQuotes.isNotEmpty)
+      'classroomQuotes': [for (final quote in classroomQuotes) quote.toJson()],
     if (classroomCoverage case final value?)
       'classroomCoverage': value.toJson(),
     if (workspaceSourceRevoked) 'workspaceSourceRevoked': true,
@@ -173,6 +179,9 @@ class ChatMessage {
       role: role,
       content: content,
       classroomEvidence: json['classroomEvidence'] as String?,
+      classroomQuotes: (json['classroomQuotes'] as List? ?? const [])
+          .cast<Map>()
+          .map(DraftClassroomQuote.fromJson),
       projectCitations: (json['projectCitations'] as List? ?? const []).map(
         (entry) => ProjectCitation.fromJson(entry as Map),
       ),

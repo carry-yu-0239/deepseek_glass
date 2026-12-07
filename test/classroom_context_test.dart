@@ -4,6 +4,7 @@ import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:deepseek_glass/models/classroom.dart';
+import 'package:deepseek_glass/models/draft_snapshot.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
 import 'package:deepseek_glass/models/request_evidence.dart';
 import 'package:deepseek_glass/services/classroom_query_plan.dart';
@@ -59,8 +60,9 @@ void main() {
       final result = ClassroomContext.build(
         snapshot,
         '候选键和部分依赖有什么关系？',
-        selectedText: '二叉搜索树的查找过程',
-        selectedCitation: 'C1',
+        quotes: const [
+          DraftClassroomQuote(snippetId: 'C1', text: '二叉搜索树的查找过程'),
+        ],
       );
       expect(result.snippets.first.selected, isTrue);
       expect(result.snippets.first.citation, 'C1');
@@ -100,12 +102,18 @@ void main() {
       final noQuestion = ClassroomContext.build(
         snapshot,
         '',
-        selectedText: '完全重复的句段',
-        selectedCitation: 'C80',
+        quotes: const [DraftClassroomQuote(snippetId: 'C80', text: '完全重复的句段')],
       );
-      expect(noQuestion.snippets.first.citation, isNot('C80'));
+      expect(noQuestion.invalidSelection, isTrue);
+      expect(noQuestion.snippets, isEmpty);
+      final exact = ClassroomContext.build(
+        snapshot,
+        '',
+        quotes: const [DraftClassroomQuote(snippetId: 'C81', text: '完全重复的句段')],
+      );
+      expect(exact.snippets.first.citation, 'C81');
       expect(
-        noQuestion.snippets.where((item) => item.text == '完全重复的句段'),
+        exact.snippets.where((item) => item.text == '完全重复的句段'),
         hasLength(1),
       );
       expect(

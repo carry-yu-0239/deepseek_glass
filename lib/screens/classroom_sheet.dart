@@ -3,6 +3,7 @@ import 'package:flutter/widgets.dart';
 import 'package:prism_ui/icons/icons.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
+import '../models/draft_snapshot.dart';
 import '../ui/glass_chip.dart';
 import '../ui/glass_controls.dart';
 import '../ui/glass_segments.dart';
@@ -36,16 +37,7 @@ class ClassroomFile {
   final List<ClassroomSnippet> snippets;
 }
 
-class ClassroomQuote {
-  const ClassroomQuote({
-    required this.snippetId,
-    required this.at,
-    required this.text,
-  });
-
-  final String snippetId, text;
-  final DateTime at;
-}
+typedef ClassroomQuote = DraftClassroomQuote;
 
 class ClassroomViewState {
   const ClassroomViewState({
@@ -83,6 +75,7 @@ Future<void> showClassroom(
   required Future<void> Function() onAddFiles,
   required Future<void> Function(String id) onRemoveFile,
   required void Function(ClassroomQuote) onQuote,
+  List<ClassroomQuote> initialQuotes = const [],
 }) => prism.showFormSheet<void>(
   context: context,
   builder: (_) => ClassroomSheet(
@@ -95,6 +88,7 @@ Future<void> showClassroom(
     onAddFiles: onAddFiles,
     onRemoveFile: onRemoveFile,
     onQuote: onQuote,
+    initialQuotes: initialQuotes,
   ),
 );
 
@@ -110,6 +104,7 @@ class ClassroomSheet extends StatefulWidget {
     required this.onAddFiles,
     required this.onRemoveFile,
     required this.onQuote,
+    this.initialQuotes = const [],
   });
 
   final ValueListenable<ClassroomViewState> state;
@@ -117,6 +112,7 @@ class ClassroomSheet extends StatefulWidget {
   final Future<void> Function()? onResumePending, onEnter, onJoinLive;
   final Future<void> Function(String id) onRemoveFile;
   final void Function(ClassroomQuote) onQuote;
+  final List<ClassroomQuote> initialQuotes;
 
   @override
   State<ClassroomSheet> createState() => _ClassroomSheetState();
@@ -126,7 +122,8 @@ enum _ClassroomSection { transcript, files }
 
 class _ClassroomSheetState extends State<ClassroomSheet> {
   _ClassroomSection _section = _ClassroomSection.transcript;
-  bool _recordPending = false, _filesPending = false, _quoted = false;
+  bool _recordPending = false, _filesPending = false;
+  late final _quotes = widget.initialQuotes.toList();
   String? _actionError;
   String? _inspectedFileId;
 
@@ -161,12 +158,23 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
     }
   }
 
-  void _quote(ClassroomSnippet snippet, String text) {
-    if (_quoted || text.isEmpty) return;
-    _quoted = true;
-    final onQuote = widget.onQuote;
-    Navigator.of(context).pop();
-    onQuote(ClassroomQuote(snippetId: snippet.id, at: snippet.at, text: text));
+  void _quote(ClassroomSnippet snippet, TextRange range) {
+    if (_quotes.length >= ClassroomQuote.limit) return;
+    late final ClassroomQuote quote;
+    try {
+      quote = ClassroomQuote.capture(
+        snippetId: snippet.id,
+        source: snippet.text,
+        codeUnitStart: range.start,
+        codeUnitEnd: range.end,
+        at: snippet.at,
+      );
+    } on FormatException {
+      return;
+    }
+    if (_quotes.any((existing) => existing.sameSelection(quote))) return;
+    setState(() => _quotes.add(quote));
+    widget.onQuote(quote);
   }
 
   @override
@@ -462,6 +470,26 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                     ],
                   ),
                 ),
+                if (_quotes.isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 3, 16, 10),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '已选 ${_quotes.length}/${ClassroomQuote.limit}',
+                            style: prism.AppTextStyle.caption1.of(context),
+                          ),
+                        ),
+                        GlassChip(
+                          key: const ValueKey('classroom-use-quotes'),
+                          label: '带引用提问',
+                          glass: prism.LiquidGlassStyle.pill(scheme),
+                          onTap: () => Navigator.of(context).pop(),
+                        ),
+                      ],
+                    ),
+                  ),
               ],
             ),
           );
@@ -516,7 +544,9 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
             padding: const EdgeInsets.only(bottom: 8),
             child: _TranscriptRow(
               snippet: snippet,
-              onQuote: canQuote ? (text) => _quote(snippet, text) : null,
+              onQuote: canQuote && _quotes.length < ClassroomQuote.limit
+                  ? (range) => _quote(snippet, range)
+                  : null,
             ),
           );
         },
@@ -642,7 +672,7 @@ class _TranscriptRow extends StatelessWidget {
   const _TranscriptRow({required this.snippet, required this.onQuote});
 
   final ClassroomSnippet snippet;
-  final ValueChanged<String>? onQuote;
+  final ValueChanged<TextRange>? onQuote;
 
   @override
   Widget build(BuildContext context) {
@@ -668,7 +698,8 @@ class _TranscriptRow extends StatelessWidget {
                 GlassChip(
                   key: ValueKey('classroom-quote-${snippet.id}'),
                   label: '引用',
-                  onTap: () => onQuote!(snippet.text),
+                  onTap: () =>
+                      onQuote!(TextRange(start: 0, end: snippet.text.length)),
                   glass: prism.LiquidGlassStyle.pill(scheme),
                 ),
             ],
@@ -699,7 +730,7 @@ class _TranscriptRow extends StatelessWidget {
 Widget _selectionMenu(
   BuildContext context,
   EditableTextState editable,
-  ValueChanged<String> quote,
+  ValueChanged<TextRange> quote,
 ) {
   final value = editable.textEditingValue;
   final selection = value.selection;
@@ -738,7 +769,7 @@ Widget _selectionMenu(
             key: const ValueKey('classroom-quote-selection'),
             onPressed: () {
               editable.hideToolbar();
-              quote(selected);
+              quote(selection);
             },
             child: const Text('引用所选文字'),
           ),

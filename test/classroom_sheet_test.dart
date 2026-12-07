@@ -173,6 +173,11 @@ void main() {
     expect(captured?.snippetId, 'example');
     expect(captured?.at, at);
     expect(captured?.text, 'beta');
+    expect(find.text('课堂'), findsOneWidget);
+    expect(captured?.start, 6);
+    expect(captured?.end, 10);
+    await tester.tap(find.byKey(const ValueKey('classroom-use-quotes')));
+    await tester.pumpAndSettle();
     expect(find.text('课堂'), findsNothing);
     expect(tester.takeException(), isNull);
   });
@@ -247,6 +252,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(captured?.snippetId, 'paper-2');
       expect(captured?.text, '可核对的第二段');
+      expect(find.text('[D1.2]'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('classroom-use-quotes')));
+      await tester.pumpAndSettle();
       expect(find.text('打开课堂'), findsOneWidget);
       expect(find.text('[D1.2]'), findsNothing);
       expect(tester.takeException(), isNull);

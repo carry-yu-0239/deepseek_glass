@@ -20,6 +20,63 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 void main() {
+  testWidgets('collects multiple scoped quotes and sends without typing', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final captured =
+        <({List<ChatMessage> history, GenerationSettings settings})>[];
+    final store = _Memory();
+    await tester.pumpWidget(
+      buildGlassSeekApp(
+        liquidGlass: null,
+        store: store,
+        classroomStore: _Classroom(),
+        clientFactory: () => _Client(captured),
+      ),
+    );
+    await tester.pumpAndSettle();
+    Future<void> tap(Finder target) async {
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    await tap(find.text('课堂'));
+    await tap(find.byKey(const ValueKey('classroom-quote-C1')));
+    await tap(find.text('课堂资料'));
+    await tap(find.byKey(const ValueKey('classroom-inspect-D1')));
+    await tap(find.byKey(const ValueKey('classroom-quote-D1.1')));
+    expect(find.text('已选 2/5'), findsOneWidget);
+    await tap(find.byKey(const ValueKey('classroom-use-quotes')));
+    expect(find.byTooltip('移除课堂引用'), findsNWidgets(2));
+    final focus = tester
+        .widget<prism.TextField>(find.byKey(const ValueKey('composer-input')))
+        .focusNode!;
+    expect(focus.hasFocus, isFalse);
+    await tap(find.byKey(const ValueKey('send-stop')));
+    final question = store.session.messages.first;
+    expect(question.content, '请解释我选中的内容');
+    expect(question.classroomQuotes.map((quote) => quote.snippetId), [
+      'C1',
+      'D1.1',
+    ]);
+    expect(question.classroomInput?.citations, {'C1', 'D1.1'});
+    final wire = captured.single.history.single.blocks.last['text'] as String;
+    expect(wire, contains('公共时钟定义'));
+    expect(wire, contains('请求应答'));
+    expect(RegExp('"selected":true').allMatches(wire), hasLength(2));
+    expect(find.byTooltip('移除课堂引用'), findsNothing);
+    expect(find.text('引用 D1.1'), findsOneWidget);
+    await tap(find.text('引用 D1.1'));
+    expect(find.text('[D1.1] 总线讲义.txt · 摘录 1'), findsOneWidget);
+    expect(find.text('异步总线通过请求应答进行握手。'), findsOneWidget);
+  });
+
   testWidgets('classroom follow-ups resolve their prior topic locally', (
     tester,
   ) async {
@@ -82,6 +139,8 @@ void main() {
       await tester.tap(find.text('课堂'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('引用').first);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('classroom-use-quotes')));
       await tester.pumpAndSettle();
       expect(find.byTooltip('移除课堂引用'), findsOneWidget);
       final input = find.byKey(const ValueKey('composer-input'));

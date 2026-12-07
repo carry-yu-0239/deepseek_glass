@@ -129,7 +129,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   final _classroomView = ValueNotifier(const ClassroomViewState());
   final _classrooms = <String, ClassroomSnapshot>{};
   final _classroomErrors = <String, String>{};
-  final _classroomQuotes = <String, ClassroomQuote>{};
+  final _classroomQuotes = <String, List<ClassroomQuote>>{};
+  List<ClassroomQuote> get _activeClassroomQuotes =>
+      _activeSession.classroomMode
+      ? _classroomQuotes[_activeSession.id] ?? const []
+      : const [];
   ChatSession? _classroomRecordingSession;
   String? _classroomCaptureKey, _classroomCaptureToken;
   ClassroomPhase _classroomPhase = ClassroomPhase.idle;
@@ -287,7 +291,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   int? _voicePointer;
   Offset? _voiceOrigin;
   bool get _hasComposerInput =>
-      _input.text.trim().isNotEmpty || _attachmentCount != 0;
+      _input.text.trim().isNotEmpty ||
+      _attachmentCount != 0 ||
+      _activeClassroomQuotes.isNotEmpty;
   double _composerHeight = 140;
 
   @override
@@ -827,13 +833,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           if (draft.references.isNotEmpty) {
             _restoredReferenceIds[session.id] = draft.references;
           }
-          if (draft.quote case final quote?) {
-            _classroomQuotes[session.id] = ClassroomQuote(
-              snippetId: quote.snippetId,
-              text: quote.text,
-              at: quote.at ?? DateTime.fromMillisecondsSinceEpoch(0),
-            );
-          }
+          if (draft.quotes.isNotEmpty)
+            _classroomQuotes[session.id] = draft.quotes;
         }
         _resolveRestoredReferences();
         _files.addAll(_drafts[_activeSession.id]?.files ?? const []);
@@ -908,7 +909,6 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     Set<String> omitReferences = const {},
   }) {
     final draft = _drafts[id];
-    final quote = _classroomQuotes[id];
     return DraftSnapshot(
       text: draft?.text ?? '',
       attachments: [
@@ -919,13 +919,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         ...?_referenceDrafts[id]?.keys,
         ...?_restoredReferenceIds[id],
       }.where((id) => !omitReferences.contains(id)),
-      quote: quote == null
-          ? null
-          : DraftClassroomQuote(
-              snippetId: quote.snippetId,
-              text: quote.text,
-              at: quote.at,
-            ),
+      quotes: _classroomQuotes[id] ?? const [],
       updatedAt: _draftUpdatedAt[id],
     );
   }
@@ -999,6 +993,82 @@ class _GlassSeekAppState extends State<GlassSeekApp>
 
   DeepSeekClient _client() => widget.clientFactory?.call() ?? DeepSeekClient();
 
+  Future<void> _openClassroomSource(
+    ChatSession owner,
+    String citation, {
+    ClassroomQuote? quote,
+    String? classroomId,
+  }) async {
+    if (!isCurrentSession(owner) ||
+        (classroomId != null && classroomId != owner.classroomResourceId))
+      return;
+    await _readClassroom(owner.id);
+    if (!mounted ||
+        !isCurrentSession(owner) ||
+        (classroomId != null && classroomId != owner.classroomResourceId))
+      return;
+    final visible = _visibleClassroom(owner);
+    String? original;
+    String? source;
+    for (final segment in visible.segments) {
+      if (segment.id != citation) continue;
+      original = segment.text;
+      final time = segment.startedAt.toLocal().toIso8601String().substring(
+        11,
+        19,
+      );
+      source = '课堂转写 · $time';
+      break;
+    }
+    if (original == null) {
+      for (final file in visible.documents) {
+        if (!citation.startsWith('${file.id}.')) continue;
+        final index = int.tryParse(citation.substring(file.id.length + 1));
+        if (index == null || index < 1 || index > file.chunks.length) break;
+        original = file.chunks[index - 1];
+        source = '${file.name} · 摘录 $index';
+        break;
+      }
+    }
+    final raw = original;
+    final valid = raw != null && (quote == null || quote.matches(raw));
+    await prism.showFormSheet<void>(
+      context: context,
+      builder: (context) => SingleChildScrollView(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 14, 20, 26),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                '[$citation] ${valid ? source : '来源已不可用'}',
+                style: prism.AppTextStyle.headline.of(context),
+              ),
+              if (valid) ...[
+                if (quote != null && quote.text != raw) ...[
+                  const SizedBox(height: 10),
+                  prism.SelectableText(
+                    quote.text,
+                    style: prism.AppTextStyle.body.of(
+                      context,
+                      emphasized: true,
+                    ),
+                  ),
+                ],
+                const SizedBox(height: 10),
+                prism.SelectableText(
+                  raw,
+                  style: prism.AppTextStyle.body.of(context),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Future<void> _openClassroom() async {
     if (!_canNavigate || _uploading) return;
     final session = _activeSession;
@@ -1035,10 +1105,20 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             _setClassroomError(session.id, '无法移除课堂资料');
           }
         },
+        initialQuotes: _activeClassroomQuotes,
         onQuote: (quote) {
           if (!mounted || !isCurrentSession(session) || !session.classroomMode)
             return;
-          setState(() => _classroomQuotes[session.id] = quote);
+          final current = _activeClassroomQuotes;
+          if (current.length >= ClassroomQuote.limit ||
+              current.any((value) => value.sameSelection(quote)))
+            return;
+          setState(
+            () => _classroomQuotes[session.id] = List.unmodifiable([
+              ...current,
+              quote,
+            ]),
+          );
           _persistDraftChange();
         },
       );
@@ -1970,7 +2050,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     String submittedText,
     List<PlatformFile> submittedFiles,
     List<WorkspaceFile> submittedReferences,
-    ClassroomQuote? quote,
+    List<ClassroomQuote> quotes,
   ) {
     final current = isCurrentSession(owner);
     if (current) _rememberDraft();
@@ -1982,7 +2062,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           references?.values.toList() ?? const <WorkspaceFile>[],
           submittedReferences,
         ) ||
-        !identical(_classroomQuotes[owner.id], quote)) {
+        !listEquals(
+          _classroomQuotes[owner.id] ?? const <ClassroomQuote>[],
+          quotes,
+        )) {
       return; // The operation does not own the newer draft.
     }
     _referenceDrafts.remove(owner.id);
@@ -2006,7 +2089,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     ComposerSendMode mode = ComposerSendMode.standard,
   ]) async {
     final submittedText = _input.text;
-    final text = submittedText.trim();
+    final enteredText = submittedText.trim();
+    final quotes = _activeClassroomQuotes;
+    final text = enteredText.isEmpty && quotes.isNotEmpty
+        ? '请解释我选中的内容'
+        : enteredText;
     if ((text.isEmpty && _attachmentCount == 0) ||
         !_ready ||
         _transcribing ||
@@ -2074,7 +2161,6 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       return references.every((file) => permitted.contains(file.id));
     }
 
-    final quote = _classroomQuotes[sendingSession.id];
     String? classroomEvidence;
     ClassroomCoverage? coverage;
     if (sendingSession.classroomMode) {
@@ -2105,10 +2191,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           !isCurrentSession(sendingSession) ||
           !_ready ||
           !sendingSession.classroomMode ||
-          text != _input.text.trim() ||
+          enteredText != _input.text.trim() ||
           !listEquals(files, _files) ||
           !listEquals(references, _references.values.toList()) ||
-          !identical(quote, _classroomQuotes[sendingSession.id]))
+          !listEquals(quotes, _activeClassroomQuotes))
         return;
       if (_classroomErrors[sendingSession.id] == '无法读取课堂资料') {
         setState(() => _error = '无法读取课堂资料');
@@ -2130,17 +2216,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           classroomId: sendingSession.classroomResourceId,
           history: sendingSession.messages,
           allowedWorkspaceIds: _policyFor(sendingSession).allowedWorkspaceIds,
-          hasExplicitQuote: quote != null,
+          hasExplicitQuote: quotes.isNotEmpty,
         ),
-        selectedText: quote?.text,
-        selectedCitation: quote?.snippetId,
-        near: quote?.snippetId.startsWith('C') == true ? quote?.at : null,
+        quotes: quotes,
       );
-      if (quote != null &&
-          !context.snippets.any(
-            (snippet) =>
-                snippet.selected && snippet.citation == quote.snippetId,
-          )) {
+      if (context.invalidSelection) {
         setState(() => _error = '课堂引用已不可用，请重新选择');
         return;
       }
@@ -2361,13 +2441,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       submittedText,
       draftFiles,
       references,
-      quote,
+      quotes,
     );
     final message = ChatMessage(
       id: operationId,
       classroomEvidence: classroomEvidence,
       classroomInput: classroomInput,
       classroomCoverage: coverage,
+      classroomQuotes: quotes,
       isolatedFromClassroom: classroomEvidence == null,
       role: 'user',
       content: text,
@@ -4378,6 +4459,18 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                                                       true,
                                                                 )
                                                               : null,
+                                                          onClassroomCitation:
+                                                              (
+                                                                id,
+                                                                proof,
+                                                                quote,
+                                                              ) => _openClassroomSource(
+                                                                ownerSession,
+                                                                id,
+                                                                quote: quote,
+                                                                classroomId: proof
+                                                                    .classroomId,
+                                                              ),
                                                           onProjectCitation:
                                                               (reference) =>
                                                                   _openProjectExcerpt(
@@ -4903,29 +4996,55 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                           style: prism.AppTextStyle.caption1.of(context),
                         ),
                       ),
-                    ] else if (_classroomQuotes[_activeSession.id]
-                        case final quote?) ...[
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          '[${quote.snippetId}] ${quote.text}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: prism.AppTextStyle.caption1.of(context),
-                        ),
-                      ),
-                      GlassIconAction(
-                        tooltip: '移除课堂引用',
-                        icon: const GlyphIcon(Glyphs.close, size: 16),
-                        onPressed: () {
-                          setState(
-                            () => _classroomQuotes.remove(_activeSession.id),
-                          );
-                          _persistDraftChange();
-                        },
-                      ),
                     ],
                   ],
+                ),
+              if (_activeClassroomQuotes.isNotEmpty)
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      for (final quote in _activeClassroomQuotes)
+                        Padding(
+                          padding: const EdgeInsetsDirectional.only(end: 6),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              GlassChip(
+                                label:
+                                    '[${quote.snippetId}] ${_shortLine(quote.text, 24)}',
+                                glass: glass,
+                                onTap: () => _openClassroomSource(
+                                  _activeSession,
+                                  quote.snippetId,
+                                  quote: quote,
+                                ),
+                              ),
+                              GlassIconAction(
+                                tooltip: '移除课堂引用',
+                                icon: const GlyphIcon(Glyphs.close, size: 16),
+                                onPressed: () {
+                                  final remaining = _activeClassroomQuotes
+                                      .where((item) => !identical(item, quote))
+                                      .toList(growable: false);
+                                  setState(() {
+                                    if (remaining.isEmpty) {
+                                      _classroomQuotes.remove(
+                                        _activeSession.id,
+                                      );
+                                    } else {
+                                      _classroomQuotes[_activeSession.id] =
+                                          List.unmodifiable(remaining);
+                                    }
+                                  });
+                                  _persistDraftChange();
+                                },
+                              ),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
                 ),
               if (_restoredReferenceIds[_activeSession.id]?.isNotEmpty == true)
                 Align(
@@ -4982,7 +5101,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                 valueListenable: _input,
                 builder: (context, value, _) {
                   final hasInput =
-                      value.text.trim().isNotEmpty || _attachmentCount != 0;
+                      value.text.trim().isNotEmpty ||
+                      _attachmentCount != 0 ||
+                      _activeClassroomQuotes.isNotEmpty;
                   final mention = _activeMention(value);
                   final matches =
                       mention == null || !_ready || _attachmentCount >= 5

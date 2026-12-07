@@ -8,6 +8,8 @@ import 'package:prism_ui/icons/icons.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/chat_message.dart';
+import '../models/draft_snapshot.dart';
+import '../models/request_evidence.dart';
 import '../models/project_citation.dart';
 import 'appearance_scope.dart';
 import 'attachment_preview.dart';
@@ -25,6 +27,7 @@ class MessageBubble extends StatefulWidget {
     this.onContinue,
     this.onSelectVersion,
     this.onProjectCitation,
+    this.onClassroomCitation,
     this.onEdit,
     this.onSpeak,
     this.speaking = false,
@@ -38,6 +41,8 @@ class MessageBubble extends StatefulWidget {
   final VoidCallback? onRetry, onRetryOriginal, onContinue, onEdit, onSpeak;
   final ValueChanged<String>? onSelectVersion;
   final ValueChanged<ProjectCitation>? onProjectCitation;
+  final void Function(String, ClassroomEvidenceBinding, DraftClassroomQuote?)?
+  onClassroomCitation;
   final bool speaking, sourceRestricted;
   // Optional independently updated phase and timing, shown by the badge.
   final Widget? liveStatus;
@@ -234,6 +239,26 @@ class MessageBubbleState extends State<MessageBubble> {
                     ),
                   ),
               ],
+              if (message.requestEvidence?.classroom case final proof?
+                  when proof.citations.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                const Text('本轮课堂资料'),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final id in proof.citations)
+                      GlassChip(
+                        label: '[$id]',
+                        glass: prism.LiquidGlassStyle.pill(widget.scheme),
+                        onTap: widget.onClassroomCitation == null
+                            ? null
+                            : () =>
+                                  widget.onClassroomCitation!(id, proof, null),
+                      ),
+                  ],
+                ),
+              ],
               if (message.classroomCoverage case final coverage?) ...[
                 const SizedBox(height: 8),
                 const Text('转录范围'),
@@ -347,6 +372,27 @@ class MessageBubbleState extends State<MessageBubble> {
                   ],
                 ),
               if (widget.sourceRestricted) Text('部分来源已移除', style: caption),
+              if (message.classroomInput case final proof?
+                  when message.classroomQuotes.isNotEmpty)
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final quote in message.classroomQuotes)
+                      if (proof.citations.contains(quote.snippetId))
+                        GlassChip(
+                          label: '引用 ${quote.snippetId}',
+                          glass: glass,
+                          onTap: widget.onClassroomCitation == null
+                              ? null
+                              : () => widget.onClassroomCitation!(
+                                  quote.snippetId,
+                                  proof,
+                                  quote,
+                                ),
+                        ),
+                  ],
+                ),
               if (_copied) Text('已复制', style: caption),
               if (widget.onEdit != null)
                 prism.IconButton(
