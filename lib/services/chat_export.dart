@@ -7,11 +7,17 @@ import 'package:flutter/painting.dart';
 import 'package:pdf/pdf.dart';
 
 import '../models/chat_message.dart';
+import '../models/generation_settings.dart';
+import '../models/message_quote.dart';
 import 'chat_export_pdf.dart';
+
+typedef ChatExportImages =
+    Map<MessageOrigin, List<({String label, Uint8List bytes})>>;
 
 enum ChatExportFormat {
   markdown('Markdown', 'md', 'text/markdown'),
   pdf('PDF', 'pdf', 'application/pdf'),
+  data('数据备份 · JSON', 'json', 'application/json'),
   image('分享长图', 'png', 'image/png');
 
   const ChatExportFormat(this.title, this.extension, this.mimeType);
@@ -38,28 +44,158 @@ class ChatExportPart {
   final Uint8List bytes;
 }
 
-/// A snapshot of what is visible in the selected chat. It never includes
-/// credentials, reasoning blocks, local file paths or Files API identifiers.
-class ChatExportSnapshot {
-  ChatExportSnapshot.fromSession(ChatSession session)
-    : title = _singleLine(session.title).trim(),
-      turns = List.unmodifiable([
-        for (final message in session.messages)
-          if (message.content.trim().isNotEmpty ||
-              message.attachments.isNotEmpty)
-            (
-              label: message.isUser ? '你' : 'DeepSeek',
-              body: message.content,
-              attachments: List<String>.unmodifiable(
-                message.attachments.map(_singleLine),
-              ),
-            ),
-      ]);
+/// An immutable allowlist of the content that may enter an export.
+class ChatExportTurn {
+  ChatExportTurn._(ChatMessage message, String Function(String) redact)
+    : origin = MessageOrigin(message.id, message.versionId),
+      isUser = message.isUser,
+      body = redact(message.content),
+      time = message.createdAt.toUtc(),
+      status = message.status,
+      attachments = List.unmodifiable(
+        message.attachments.map((name) {
+          return _line(redact(name.split(RegExp(r'[/\\]')).last));
+        }),
+      ),
+      citations = List.unmodifiable({
+        for (final cite in message.projectCitations)
+          (
+            kind: 'project',
+            id: _line(redact(cite.label)),
+            label: _line(redact(cite.name.split(RegExp(r'[/\\]')).last)),
+            detail: _line(redact(cite.location?.label ?? '')),
+          ),
+        for (final cite in message.classroomManifest?.excerpts ?? const [])
+          (
+            kind: 'classroom',
+            id: _line(redact(cite.range.snippetId)),
+            label: _line(redact(cite.label)),
+            detail: '',
+          ),
+        for (final cite in message.webCitations)
+          (
+            kind: 'web',
+            id: '',
+            label: _line(redact(cite.title)),
+            detail: _line(redact(_publicCitationUrl(cite.url))),
+          ),
+      }),
+      generation = _generation(
+        message.effectiveGeneration ?? message.generation,
+      );
 
+  final MessageOrigin origin;
+  final bool isUser;
+  final String body;
+  final List<String> attachments;
+  final List<({String kind, String id, String label, String detail})> citations;
+  List<String> get references => [
+    for (final cite in citations)
+      '${cite.id.isEmpty ? '' : '[${cite.id}] '}${cite.label}${cite.detail.isEmpty ? '' : ' · ${cite.detail}'}',
+  ];
+  final DateTime time;
+  final MessageStatus status;
+  final Map<String, Object?>? generation;
+  String get label => isUser ? '你' : 'DeepSeek';
+
+  static Map<String, Object?>? _generation(GenerationSettings? value) =>
+      value == null
+      ? null
+      : Map.unmodifiable({
+          'model': value.isPro ? 'deepseek-v4-pro' : 'deepseek-flash',
+          'maxTokens': value.maxTokens,
+          'effort': const {'low', 'high', 'max'}.contains(value.effort)
+              ? value.effort
+              : 'high',
+          'sampling': value.sampling.name,
+          if (value.temperature.isFinite) 'temperature': value.temperature,
+          if (value.topP.isFinite) 'topP': value.topP,
+          'thinking': value.thinking,
+          'search': value.search,
+          'readLinks': value.readLinks,
+        });
+
+  Map<String, Object?> get data => {
+    'id': origin.id,
+    'revision': origin.revision,
+    'role': isUser ? 'user' : 'assistant',
+    'content': body,
+    'createdAt': time.toIso8601String(),
+    'status': status.name,
+    'attachments': attachments,
+    'references': [
+      for (final cite in citations)
+        {
+          'kind': cite.kind,
+          if (cite.id.isNotEmpty) 'label': cite.id,
+          'title': cite.label,
+          if (cite.detail.isNotEmpty)
+            (cite.kind == 'web' ? 'url' : 'location'): cite.detail,
+        },
+    ],
+    if (generation != null) 'generation': generation,
+  };
+}
+
+/// Immutable user-selected snapshot. No source document, credential, reasoning
+/// block, local file path or provider request data crosses this boundary.
+class ChatExportSnapshot {
+  ChatExportSnapshot._(this.title, Iterable<ChatExportTurn> values)
+    : turns = List.unmodifiable(values);
+
+  factory ChatExportSnapshot.fromSession(
+    ChatSession session, {
+    required Set<MessageOrigin> allowed,
+    String? apiKey,
+  }) {
+    String redact(String value) {
+      final key = apiKey?.trim();
+      final safe = key != null && key.length >= 12
+          ? value.replaceAll(key, '[已隐藏]')
+          : value;
+      return safe.replaceAll(_credential, '[已隐藏]');
+    }
+
+    final available = <ChatMessage>[
+      for (final message in session.messages)
+        if (allowed.contains(MessageOrigin(message.id, message.versionId)) &&
+            (message.content.trim().isNotEmpty ||
+                message.attachments.isNotEmpty))
+          message,
+    ];
+    final safeTitle =
+        available.isEmpty ||
+            !identical(session.messages.firstOrNull, available.first) ||
+            session.messages.any(
+              (m) => !allowed.contains(MessageOrigin(m.id, m.versionId)),
+            )
+        ? '对话'
+        : _line(redact(session.title)).trim();
+    return ChatExportSnapshot._(
+      safeTitle.isEmpty ? '对话' : safeTitle,
+      available.map((message) => ChatExportTurn._(message, redact)),
+    );
+  }
+
+  static final _credential = RegExp(r'\bsk-[A-Za-z0-9_-]{24,}\b');
   final String title;
-  final List<({String label, String body, List<String> attachments})> turns;
-  static String _singleLine(String value) =>
-      value.replaceAll(RegExp(r'[\r\n\t]+'), ' ');
+  final List<ChatExportTurn> turns;
+
+  ChatExportSnapshot select(Set<MessageOrigin> origins) => ChatExportSnapshot._(
+    turns.every((turn) => origins.contains(turn.origin)) ? title : '对话摘录',
+    turns.where((turn) => origins.contains(turn.origin)),
+  );
+
+  Map<String, Object> get _data => {
+    'schema': 1,
+    'type': 'glassseek.chat',
+    'title': title,
+    'messages': [for (final turn in turns) turn.data],
+  };
+
+  String get json => const JsonEncoder.withIndent('  ').convert(_data);
+  // Compare the exact selection and export fields, not just row IDs.
+  bool sameContent(ChatExportSnapshot other) => json == other.json;
 
   String get markdown {
     final result = StringBuffer('# $title\n\n');
@@ -69,6 +205,12 @@ class ChatExportSnapshot {
         result.writeln('附件：${turn.attachments.join('、')}\n');
       }
       if (turn.body.trim().isNotEmpty) result.writeln('${turn.body}\n');
+      if (turn.references.isNotEmpty) {
+        for (final reference in turn.references) {
+          result.writeln('- $reference');
+        }
+        result.writeln();
+      }
     }
     return result.toString();
   }
@@ -87,12 +229,16 @@ class ChatExportSnapshot {
     ChatExportFormat format,
     ChatExportTheme theme, {
     double pixelRatio = 2,
+    ChatExportImages images = const {},
   }) async {
-    if (format == ChatExportFormat.markdown) {
+    if (format == ChatExportFormat.markdown ||
+        format == ChatExportFormat.data) {
       return [
         ChatExportPart(
-          '$_fileStem.md',
-          Uint8List.fromList(utf8.encode(markdown)),
+          '$_fileStem.${format.extension}',
+          Uint8List.fromList(
+            utf8.encode(format == ChatExportFormat.data ? json : markdown),
+          ),
           format.mimeType,
         ),
       ];
@@ -109,6 +255,8 @@ class ChatExportSnapshot {
                   label: turn.label,
                   body: turn.body,
                   attachments: turn.attachments,
+                  references: turn.references,
+                  images: images[turn.origin] ?? const [],
                 ),
             ],
             accent: PdfColor.fromInt(theme.accent.toARGB32()),
@@ -173,6 +321,7 @@ class _ExportPages {
       final content = [
         if (attached.isNotEmpty) attached,
         if (turn.body.trim().isNotEmpty) turn.body,
+        ...turn.references,
       ].join('\n\n');
       final body = _text(content, 15, theme.onSurface);
       _items.add((offset: cursor, painter: body));
@@ -325,4 +474,22 @@ class _ExportPages {
       item.painter.dispose();
     }
   }
+}
+
+String _line(String value) => value.replaceAll(RegExp(r'[\x00-\x1f]+'), ' ');
+
+String _publicCitationUrl(String value) {
+  final uri = Uri.parse(value);
+  if (!uri.hasQuery) return uri.removeFragment().toString();
+  final filter = RegExp(
+    r'token|signature|auth|session|secret|credential|key|^sig$',
+    caseSensitive: false,
+  );
+  final query = Map.of(uri.queryParametersAll)
+    ..removeWhere((key, _) => filter.hasMatch(key));
+  return (query.isEmpty
+          ? uri.replace(query: '')
+          : uri.replace(queryParameters: query))
+      .removeFragment()
+      .toString();
 }

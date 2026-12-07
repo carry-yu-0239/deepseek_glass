@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart'
@@ -48,6 +49,9 @@ import 'models/classroom.dart';
 import 'models/classroom_coverage.dart';
 import 'models/classroom_turn_manifest.dart';
 import 'models/classroom_audio_job.dart';
+import 'services/chat_artifact_policy.dart';
+import 'services/chat_export.dart';
+import 'services/chat_export_image.dart';
 import 'services/classroom_context.dart';
 import 'services/classroom_query_plan.dart';
 import 'services/classroom_review.dart';
@@ -5186,10 +5190,80 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     );
   }
 
+  bool _ownsExport(ChatSession owner) =>
+      mounted &&
+      _ready &&
+      _historyMutationBarrier == null &&
+      _sessions.any((candidate) => identical(candidate, owner)) &&
+      _projectContextAvailable(owner);
+
+  Future<ChatExportSnapshot?> _captureExport(ChatSession owner) async {
+    if (!_ownsExport(owner)) return null;
+    if (owner.classroomMode) await _readClassroom(owner.id, refresh: true);
+    if (!_ownsExport(owner)) return null;
+    final scope = ChatArtifactPolicy(
+      request: _policyFor(owner),
+      classroomQuestion: (question) =>
+          _classroomOriginalAvailable(owner, question),
+      classroomReply: (question, reply) =>
+          _classroomReplyAvailable(owner, question, reply),
+    );
+    return ChatExportSnapshot.fromSession(
+      owner,
+      allowed: scope.eligible(owner),
+      apiKey: _apiKey,
+    );
+  }
+
+  Future<Map<MessageOrigin, List<({String label, Uint8List bytes})>>>
+  _captureExportImages(ChatSession owner, ChatExportSnapshot source) async {
+    final result = <MessageOrigin, List<({String label, Uint8List bytes})>>{};
+    final refs = {for (final turn in source.turns) turn.origin};
+    final messages = List<ChatMessage>.of(owner.messages);
+    var remainingBytes = 20 * 1024 * 1024;
+    var remainingImages = 24;
+    for (final message in messages) {
+      final origin = MessageOrigin(message.id, message.versionId);
+      if (!refs.contains(origin)) continue;
+      final turn = source.turns.firstWhere((turn) => turn.origin == origin);
+      for (final (index, name) in List<String>.of(
+        message.attachments,
+      ).indexed) {
+        if (remainingImages == 0 || remainingBytes <= 0) return result;
+        final current = (await _captureExport(owner))?.select(refs);
+        if (current == null || !source.sameContent(current)) return {};
+        final preview = _previewSentAttachment(
+          message.sentAttachments[name],
+          owner,
+        );
+        Stream<List<int>>? stream;
+        if (preview != null && AttachmentImages.isImage(preview)) {
+          stream = preview.readStream;
+        } else if (message.sentAttachments[name] == null) {
+          final saved = message.attachmentImages[name];
+          final old = saved == null ? null : await AttachmentImages.load(saved);
+          if (old is FileImage) stream = old.file.openRead();
+        }
+        if (stream == null) continue;
+        final thumbnail = await chatExportThumbnail(stream);
+        if (thumbnail == null || thumbnail.length > remainingBytes) continue;
+        remainingBytes -= thumbnail.length;
+        remainingImages--;
+        (result[origin] ??= []).add((
+          label: turn.attachments[index],
+          bytes: thumbnail,
+        ));
+      }
+    }
+    return result;
+  }
+
   HistorySheet _history({bool inline = false, bool showHeading = true}) =>
       HistorySheet(
         sessions: _workspaceSessions,
         showHeading: showHeading,
+        captureExport: _captureExport,
+        captureImages: _captureExportImages,
         active: _activeSession,
         rename: _renameSession,
         remove: _removeSession,

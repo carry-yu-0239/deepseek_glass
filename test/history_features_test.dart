@@ -1,12 +1,25 @@
 import 'dart:convert';
 import 'dart:ui' as ui;
 
+import 'package:deepseek_glass/api/request_policy.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
+import 'package:deepseek_glass/services/chat_artifact_policy.dart';
 import 'package:deepseek_glass/screens/history_sheet.dart';
 import 'package:deepseek_glass/screens/prompt_templates.dart';
 import 'package:deepseek_glass/services/chat_export.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+ChatExportSnapshot _capture(ChatSession session) =>
+    ChatExportSnapshot.fromSession(
+      session,
+      allowed: ChatArtifactPolicy(
+        request: RequestPolicy(
+          allowedWorkspaceIds: const [],
+          projectId: session.projectId,
+        ),
+      ).eligible(session),
+    );
 
 void main() {
   const theme = ChatExportTheme(
@@ -83,7 +96,7 @@ void main() {
         ),
       ],
     );
-    final source = ChatExportSnapshot.fromSession(chat);
+    final source = _capture(chat);
     chat.messages.first.content = 'after snapshot';
     final part = (await source.build(ChatExportFormat.markdown, theme)).single;
     expect(part.name, '数据库_课程总结.md');
@@ -107,7 +120,7 @@ void main() {
           ),
         ],
       );
-      final source = ChatExportSnapshot.fromSession(chat);
+      final source = _capture(chat);
       final png = (await source.build(
         ChatExportFormat.image,
         theme,

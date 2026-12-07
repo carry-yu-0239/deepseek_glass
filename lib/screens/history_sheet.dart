@@ -9,6 +9,7 @@ import 'package:share_plus/share_plus.dart';
 import '../models/chat_message.dart';
 import '../models/content_anchor.dart';
 import '../models/history_mutation.dart';
+import 'chat_export_sheet.dart';
 import '../services/chat_export.dart';
 import '../ui/prism_motion.dart';
 import '../ui/glass_controls.dart';
@@ -209,6 +210,8 @@ class HistorySheet extends StatefulWidget {
     this.onChanged,
     this.onSelect,
     this.onSearchSelect,
+    this.captureExport,
+    this.captureImages,
     this.inline = false,
     this.readOnly = false,
     this.showHeading = true,
@@ -221,6 +224,9 @@ class HistorySheet extends StatefulWidget {
   onChanged;
   final ValueChanged<ChatSession>? onSelect;
   final void Function(ChatSession, String, HistoryHit)? onSearchSelect;
+  final Future<ChatExportSnapshot?> Function(ChatSession)? captureExport;
+  final Future<ChatExportImages> Function(ChatSession, ChatExportSnapshot)?
+  captureImages;
   final bool inline, showHeading, readOnly;
   final Set<String> generatingSessionIds;
 
@@ -289,9 +295,8 @@ class HistorySheetState extends State<HistorySheet> {
   }
 
   Future<void> _export(ChatSession session, ChatExportFormat format) async {
-    if (_sharingId != null) return;
-    // Snapshot while the tapped conversation and anchor are still current.
-    final source = ChatExportSnapshot.fromSession(session);
+    final capture = widget.captureExport;
+    if (_sharingId != null || capture == null) return;
     final scheme = prism.Theme.of(context).colorScheme;
     final textStyle = prism.AppTextStyle.body.of(context);
     final box = context.findRenderObject() as RenderBox?;
@@ -303,7 +308,31 @@ class HistorySheetState extends State<HistorySheet> {
       _notice = null;
     });
     try {
-      final parts = await source.build(
+      final source = await capture(session);
+      if (!mounted) return;
+      if (source == null || source.turns.isEmpty) {
+        setState(() => _notice = '没有可导出的消息');
+        return;
+      }
+      final selection = await prism.showFormSheet<ChatExportSelection>(
+        context: context,
+        builder: (_) => ChatExportSheet(
+          source: source,
+          format: format,
+          loadImages: widget.captureImages == null
+              ? null
+              : (picked) => widget.captureImages!(session, picked),
+        ),
+      );
+      if (!mounted || selection == null) return;
+      final selected = source.select(selection.origins);
+      final current = (await capture(session))?.select(selection.origins);
+      if (!mounted) return;
+      if (current == null || !selected.sameContent(current)) {
+        setState(() => _notice = '消息或权限已变化，请重新预览');
+        return;
+      }
+      final parts = await current.build(
         format,
         ChatExportTheme(
           surface: scheme.surface,
@@ -313,8 +342,15 @@ class HistorySheetState extends State<HistorySheet> {
           fontFamily: textStyle.fontFamily,
           fontFamilyFallback: textStyle.fontFamilyFallback,
         ),
+        images: selection.images,
       );
       if (!mounted) return;
+      final checked = (await capture(session))?.select(selection.origins);
+      if (!mounted) return;
+      if (checked == null || !selected.sameContent(checked)) {
+        setState(() => _notice = '消息或权限已变化，请重新预览');
+        return;
+      }
       if (format != ChatExportFormat.image) {
         final file = parts.single;
         final saved = await FilePicker.platform.saveFile(
@@ -650,7 +686,8 @@ class HistorySheetState extends State<HistorySheet> {
         ),
       prism.PopupMenuItem(
         label: '导出',
-        subItems: hasContent && _sharingId == null
+        subItems:
+            hasContent && _sharingId == null && widget.captureExport != null
             ? [
                 for (final format in ChatExportFormat.values)
                   prism.PopupMenuItem(
