@@ -14,8 +14,9 @@ import '../ui/prism_motion.dart';
 import 'generation_preferences_sheet.dart';
 
 class WorkspaceSelection {
-  const WorkspaceSelection(this.projectId);
+  const WorkspaceSelection(this.projectId, {this.openKnowledge = false});
   final String? projectId;
+  final bool openKnowledge;
 }
 
 typedef WorkspacePickFiles = Future<List<PlatformFile>> Function();
@@ -28,6 +29,7 @@ Future<WorkspaceSelection?> showGlassWorkspaces(
   required WorkspaceSnapshot initial,
   String? activeProjectId,
   bool showLibrary = false,
+  bool showKnowledge = false,
   GenerationSettings globalDefaults = const GenerationSettings(search: true),
   ValueChanged<WorkspaceSnapshot>? onChanged,
 }) => prism.showFormSheet<WorkspaceSelection>(
@@ -37,6 +39,7 @@ Future<WorkspaceSelection?> showGlassWorkspaces(
     initial: initial,
     activeProjectId: activeProjectId,
     showLibrary: showLibrary,
+    showKnowledge: showKnowledge,
     globalDefaults: globalDefaults,
     onChanged: onChanged,
   ),
@@ -88,6 +91,7 @@ class WorkspacesSheet extends StatefulWidget {
     required this.initial,
     this.activeProjectId,
     this.showLibrary = false,
+    this.showKnowledge = false,
     this.globalDefaults = const GenerationSettings(search: true),
     this.onChanged,
     this.pickFiles,
@@ -97,7 +101,7 @@ class WorkspacesSheet extends StatefulWidget {
   final WorkspaceStore store;
   final WorkspaceSnapshot initial;
   final String? activeProjectId;
-  final bool showLibrary;
+  final bool showLibrary, showKnowledge;
   final ValueChanged<WorkspaceSnapshot>? onChanged;
 
   /// Optional picker for hosts that already provide native file selection.
@@ -181,6 +185,30 @@ class _WorkspacesSheetState extends State<WorkspacesSheet> {
     );
     if (!remove || !mounted) return;
     await _run(() => widget.store.deleteProject(project.id), '无法删除项目');
+  }
+
+  Future<void> _suggestFileName(WorkspaceFile file) async {
+    String proposed;
+    try {
+      proposed = await widget.store.suggestFileName(
+        file.id,
+        projectId: file.projectId,
+      );
+    } catch (_) {
+      if (mounted) setState(() => _notice = '无法读取文件名建议');
+      return;
+    }
+    if (!mounted) return;
+    final edited = await prism.showFormSheet<String>(
+      context: context,
+      builder: (_) =>
+          _FileNameSuggestion(proposed: proposed, extension: file.extension),
+    );
+    if (!mounted || edited == null) return;
+    await _run(
+      () => widget.store.renameFile(file.id, edited, projectId: file.projectId),
+      '无法重命名文件',
+    );
   }
 
   Future<void> _deleteFile(WorkspaceFile file) async {
@@ -295,6 +323,16 @@ class _WorkspacesSheetState extends State<WorkspacesSheet> {
                     style: prism.AppTextStyle.headline.of(context),
                   ),
                 ),
+                if (widget.showKnowledge)
+                  prism.TextButton(
+                    onPressed: _working
+                        ? null
+                        : () => Navigator.pop(
+                            context,
+                            const WorkspaceSelection(null, openKnowledge: true),
+                          ),
+                    child: const Text('知识收藏'),
+                  ),
                 GlassActionMenu(
                   tooltip: '切换资料范围',
                   glyph: Glyphs.caretDown,
@@ -363,6 +401,11 @@ class _WorkspacesSheetState extends State<WorkspacesSheet> {
                     tooltip: '管理文件',
                     enabled: !_working,
                     items: [
+                      prism.PopupMenuItem(
+                        label: '命名建议',
+                        glyph: ChatGlyphs.edit,
+                        onPressed: () => _suggestFileName(file),
+                      ),
                       prism.PopupMenuItem(
                         label: '移除文件',
                         glyph: _trashGlyph,
@@ -990,4 +1033,59 @@ String _fileSize(int bytes) {
   }
   if (bytes >= 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
   return '$bytes B';
+}
+
+class _FileNameSuggestion extends StatefulWidget {
+  const _FileNameSuggestion({required this.proposed, required this.extension});
+  final String proposed, extension;
+
+  @override
+  State<_FileNameSuggestion> createState() => _FileNameSuggestionState();
+}
+
+class _FileNameSuggestionState extends State<_FileNameSuggestion> {
+  late final TextEditingController _name = TextEditingController(
+    text: widget.proposed,
+  );
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (prism.ScaffoldSurface.of(context).hasDragHandle)
+          const Center(child: prism.SheetDragHandle()),
+        Text('命名建议', style: prism.AppTextStyle.title2.of(context)),
+        const SizedBox(height: 10),
+        prism.TextField(
+          controller: _name,
+          maxLines: 1,
+          inputFormatters: [LengthLimitingTextInputFormatter(100)],
+          decoration: prism.InputDecoration(
+            hintText: '文件名称 (.${widget.extension})',
+            border: prism.AppShape.input,
+          ),
+          onChanged: (_) => setState(() {}),
+        ),
+        const SizedBox(height: 10),
+        Align(
+          alignment: Alignment.centerRight,
+          child: prism.FilledButton(
+            onPressed: _name.text.trim().isEmpty
+                ? null
+                : () => Navigator.pop(context, _name.text),
+            child: const Text('保存名称'),
+          ),
+        ),
+      ],
+    ),
+  );
 }

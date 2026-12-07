@@ -9,11 +9,13 @@ class ChatArtifactPolicy {
     required this.request,
     this.classroomQuestion,
     this.classroomReply,
+    this.externalDependency,
   });
 
   final RequestPolicy request;
   final bool Function(ChatMessage question)? classroomQuestion;
   final bool Function(ChatMessage question, ChatMessage reply)? classroomReply;
+  final bool Function(MessageOrigin)? externalDependency;
 
   Set<MessageOrigin> eligible(ChatSession session) {
     final allowed = <MessageOrigin>{};
@@ -27,7 +29,12 @@ class ChatArtifactPolicy {
       final inScope =
           !message.workspaceSourceRevoked &&
           message.stopReason != 'scope_revoked' &&
-          dependencies.every(allowed.contains);
+          dependencies.every(
+            (dependency) =>
+                dependency.ownerId == null && dependency.knowledgeId == null
+                ? allowed.contains(dependency)
+                : externalDependency?.call(dependency) == true,
+          );
 
       if (message.isUser) {
         question = message;

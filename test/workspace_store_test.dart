@@ -33,6 +33,39 @@ void main() {
   tearDown(() async => root.delete(recursive: true));
 
   test(
+    'local naming suggestion is editable without replacing its encrypted source',
+    () async {
+      final project = await store.saveProject(name: '算法');
+      final body = '# 数据结构复习讲义\n\n算法摘要';
+      final original = await store.importFile(
+        file('scan_2026.md', body),
+        projectId: project.id,
+      );
+      expect(
+        await store.suggestFileName(original.id, projectId: project.id),
+        '数据结构复习讲义',
+      );
+      await expectLater(
+        store.renameFile(original.id, '越权', projectId: null),
+        throwsA(isA<WorkspaceException>()),
+      );
+      await store.renameFile(original.id, '期末复习', projectId: project.id);
+      final reopened = openStore();
+      final current = (await reopened.read()).files.single;
+      expect(current.id, original.id);
+      expect(current.name, '期末复习.md');
+      final staged = await reopened.stageFiles([
+        original.id,
+      ], projectId: project.id);
+      try {
+        expect(await File(staged.files.single.path!).readAsString(), body);
+      } finally {
+        await staged.dispose();
+      }
+    },
+  );
+
+  test(
     'projects and global/project files persist, isolate, and cascade on delete',
     () async {
       final project = await store.saveProject(

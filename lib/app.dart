@@ -31,8 +31,10 @@ import 'api/request_history.dart';
 import 'api/request_policy.dart';
 import 'models/chat_message.dart';
 import 'models/message_quote.dart';
+import 'models/knowledge_entry.dart';
 import 'models/message_location_link.dart';
 import 'screens/message_quote_sheet.dart';
+import 'screens/knowledge_sheet.dart';
 import 'screens/draft_editor.dart';
 import 'ui/draft_text_history.dart';
 import 'models/content_anchor.dart';
@@ -52,6 +54,8 @@ import 'models/classroom_audio_job.dart';
 import 'services/chat_artifact_policy.dart';
 import 'services/chat_export.dart';
 import 'services/chat_export_image.dart';
+import 'services/knowledge_access.dart';
+import 'ui/rich_reply.dart' show splitRichReply;
 import 'services/classroom_context.dart';
 import 'services/classroom_query_plan.dart';
 import 'services/classroom_review.dart';
@@ -544,15 +548,43 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     }
   }
 
-  RequestPolicy _policyFor(ChatSession owner) => RequestPolicy(
-    projectId: owner.projectId,
-    hasMessageSource: (source) => owner.messages.any(
+  final _knowledge = <String, KnowledgeEntry>{};
+  int _knowledgeRevision = 0;
+
+  Future<List<KnowledgeEntry>> _cacheKnowledge() async {
+    final revision = ++_knowledgeRevision;
+    try {
+      final entries = await _store.readKnowledge();
+      if (mounted && revision == _knowledgeRevision) {
+        _knowledge
+          ..clear()
+          ..addEntries(entries.map((entry) => MapEntry(entry.id, entry)));
+      }
+    } catch (_) {
+      // Optional collections do not prevent opening local chat history.
+      if (mounted && revision == _knowledgeRevision) _knowledge.clear();
+    }
+    return List.unmodifiable(_knowledge.values);
+  }
+
+  final _knowledgeResolving = <(String, MessageOrigin)>{};
+
+  bool _messageSourcePermitted(ChatSession owner, MessageOrigin origin) {
+    if (origin.ownerId != null || origin.knowledgeId != null) {
+      return _resolveKnowledgeQuote(owner, origin) != null;
+    }
+    return owner.messages.any(
       (message) =>
-          message.id == source.id &&
-          message.versionId == source.revision &&
+          message.id == origin.id &&
+          message.versionId == origin.revision &&
           !message.workspaceSourceRevoked &&
           message.stopReason != 'scope_revoked',
-    ),
+    );
+  }
+
+  RequestPolicy _policyFor(ChatSession owner) => RequestPolicy(
+    projectId: owner.projectId,
+    hasMessageSource: (source) => _messageSourcePermitted(owner, source),
     allowedWorkspaceIds:
         _workspaceReady && !_workspaceFailed && _projectContextAvailable(owner)
         ? _workspace.filesFor(owner.projectId).map((file) => file.id)
@@ -767,11 +799,17 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       initial: _workspace,
       activeProjectId: _activeSession.projectId,
       showLibrary: library,
+      showKnowledge: true,
       globalDefaults: _settings.withTools(search: true, thinking: true),
       onChanged: _workspaceChanged,
     );
-    if (mounted && _canNavigate && result != null)
-      _selectWorkspace(result.projectId);
+    if (mounted && _canNavigate && result != null) {
+      if (result.openKnowledge) {
+        await _openKnowledge();
+      } else {
+        _selectWorkspace(result.projectId);
+      }
+    }
   }
 
   void _workspaceChanged(WorkspaceSnapshot next) {
@@ -996,9 +1034,21 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       final saved = retry
           ? await _store.retryRecovery()
           : await _store.readSessions();
-      if (!mounted) return;
       final readOnly = _store.recoveryIssues.isNotEmpty;
       final committedDrafts = _store.draftSnapshots;
+      final referencedKnowledge = committedDrafts.values.any(
+        (draft) => draft.messageQuotes.any(
+          (quote) => quote.origin.knowledgeId != null,
+        ),
+      );
+      // Restore owned references before allowing their first dispatch, but
+      // keep optional collection I/O off the normal startup path.
+      if (referencedKnowledge) {
+        await _cacheKnowledge();
+      } else {
+        unawaited(_cacheKnowledge());
+      }
+      if (!mounted) return;
       if (!kIsWeb && !readOnly) {
         unawaited(
           _draftAssets
@@ -2445,16 +2495,60 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     return message.requestEvidence != null && policy.allowsReply(message);
   }
 
-  ChatMessage? _quoteSource(ChatSession owner, MessageQuote quote) => owner
-      .messages
-      .where(
-        (source) =>
-            source.id == quote.origin.id &&
-            source.versionId == quote.origin.revision &&
-            _canQuoteMessage(owner, source) &&
-            quote.matches(source.content),
-      )
-      .firstOrNull;
+  KnowledgeSource? _resolveKnowledgeQuote(
+    ChatSession owner,
+    MessageOrigin origin,
+  ) {
+    final id = origin.knowledgeId;
+    final entry = id == null ? null : _knowledge[id];
+    if (entry == null ||
+        entry.sourceChatId != origin.ownerId ||
+        entry.quote.origin.id != origin.id ||
+        entry.quote.origin.revision != origin.revision ||
+        !_projectContextAvailable(owner))
+      return null;
+    final cycle = (owner.id, origin);
+    if (_knowledgeResolving.length >= 12 || !_knowledgeResolving.add(cycle))
+      return null;
+    try {
+      final source = _knowledgeAccess.reusable(
+        entry,
+        owner,
+        allowedWorkspaceIds: _policyFor(owner).allowedWorkspaceIds,
+      );
+      // A collected reply from a classroom still has a classroom retention
+      // boundary. Use its in-class source rather than forwarding its derivative.
+      if (source?.message.requestEvidence?.classroom != null) return null;
+      return source;
+    } finally {
+      _knowledgeResolving.remove(cycle);
+    }
+  }
+
+  ChatMessage? _quoteSource(ChatSession owner, MessageQuote quote) {
+    final origin = quote.origin;
+    if (origin.ownerId != null || origin.knowledgeId != null) {
+      final source = _resolveKnowledgeQuote(owner, origin)?.message;
+      final entry = _knowledge[origin.knowledgeId];
+      final saved = entry?.quote;
+      return source != null &&
+              saved != null &&
+              quote.start == saved.start &&
+              quote.end == saved.end &&
+              quote.matches(source.content)
+          ? source
+          : null;
+    }
+    return owner.messages
+        .where(
+          (source) =>
+              source.id == origin.id &&
+              source.versionId == origin.revision &&
+              _canQuoteMessage(owner, source) &&
+              quote.matches(source.content),
+        )
+        .firstOrNull;
+  }
 
   RequestEvidence? _messageQuoteEvidence(
     ChatSession owner,
@@ -2466,7 +2560,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       final source = _quoteSource(owner, quote);
       if (source == null) return null;
       origins.add(quote.origin);
-      origins.addAll(source.requestEvidence?.messageSources ?? const []);
+      if (quote.origin.ownerId == null) {
+        origins.addAll(source.requestEvidence?.messageSources ?? const []);
+      }
       workspaceIds.addAll(
         source.isUser
             ? explicitWorkspaceSources(source)
@@ -2520,6 +2616,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     if (source == null) {
       _setSendError(owner, '引用的原文已移除或版本已变更');
       return;
+    }
+    final originalOwner = quote.origin.ownerId;
+    if (originalOwner != null && originalOwner != owner.id) {
+      final sourceOwner = _resolveKnowledgeQuote(owner, quote.origin)?.owner;
+      if (sourceOwner == null || !_canNavigate) return;
+      _activate(sourceOwner);
+      if (!isCurrentSession(sourceOwner)) return;
+      _showConversation();
     }
     final anchor = ContentAnchor(
       messageId: source.id,
@@ -5190,24 +5294,211 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     );
   }
 
-  bool _ownsExport(ChatSession owner) =>
+  bool _ownsArtifactSource(ChatSession owner) =>
       mounted &&
-      _ready &&
+      !_restoring &&
+      !_storageUnavailable &&
+      !_deletionPending(owner) &&
       _historyMutationBarrier == null &&
       _sessions.any((candidate) => identical(candidate, owner)) &&
       _projectContextAvailable(owner);
+
+  bool _ownsExport(ChatSession owner) => _ready && _ownsArtifactSource(owner);
+
+  ChatArtifactPolicy _artifactPolicy(ChatSession owner) => ChatArtifactPolicy(
+    request: _policyFor(owner),
+    externalDependency: (origin) =>
+        _resolveKnowledgeQuote(owner, origin) != null,
+    classroomQuestion: (question) =>
+        _classroomOriginalAvailable(owner, question),
+    classroomReply: (question, reply) =>
+        _classroomReplyAvailable(owner, question, reply),
+  );
+
+  KnowledgeAccess get _knowledgeAccess => KnowledgeAccess(
+    findSession: (id) =>
+        _sessions.where((session) => session.id == id).firstOrNull,
+    allows: (owner, origin) =>
+        _ownsArtifactSource(owner) &&
+        _artifactPolicy(owner).eligible(owner).contains(origin),
+  );
+
+  Future<void> _saveKnowledge(ChatSession owner, ChatMessage reply) async {
+    if (!isCurrentSession(owner) || !_canNavigate || _storageReadOnly) return;
+    final before = await _captureExport(owner);
+    final origin = MessageOrigin(reply.id, reply.versionId);
+    final turn = before?.turns
+        .where((turn) => turn.origin == origin)
+        .firstOrNull;
+    if (!mounted ||
+        !isCurrentSession(owner) ||
+        turn == null ||
+        reply.isUser ||
+        reply.status != MessageStatus.completed ||
+        turn.body != reply.content)
+      return;
+    _endComposerEditing();
+    final selected = await showMessageQuoteSheet(
+      context,
+      turn.body,
+      saving: true,
+    );
+    if (!mounted || selected == null || !isCurrentSession(owner)) return;
+    try {
+      final quote = MessageQuote.capture(
+        origin,
+        turn.body,
+        selected.start,
+        selected.end,
+      );
+      final suggestion = String.fromCharCodes(
+        quote.text.trim().split(RegExp(r'[\r\n]+')).first.runes.take(36),
+      );
+      final metadata = await editKnowledgeMetadata(context, suggestion);
+      if (!mounted || metadata == null || !isCurrentSession(owner)) return;
+      final current = await _captureExport(owner);
+      if (!mounted ||
+          !isCurrentSession(owner) ||
+          current?.turns.any(
+                (value) => value.origin == origin && quote.matches(value.body),
+              ) !=
+              true) {
+        if (mounted) _setSendError(owner, '原文或权限已变化');
+        return;
+      }
+      final offset = turn.body
+          .substring(0, selected.start)
+          .replaceAll('\r\n', '\n')
+          .length;
+      final part = splitRichReply(
+        turn.body,
+      ).where((value) => value.offset <= offset).lastOrNull;
+      final entry = KnowledgeEntry(
+        id: const Uuid().v4(),
+        sourceChatId: owner.id,
+        blockId: 'reply:${part?.offset ?? 0}',
+        quote: quote,
+        title: metadata.title,
+        tags: metadata.tags,
+        savedAt: DateTime.now(),
+      );
+      await _store.saveKnowledge(entry);
+      if (mounted) {
+        _knowledgeRevision++;
+        _knowledge[entry.id] = entry;
+        playGlassFeedback(context, primary: true);
+      }
+    } catch (_) {
+      if (mounted) _setSendError(owner, '无法保存知识收藏');
+    }
+  }
+
+  MessageOrigin _collectedOrigin(KnowledgeEntry entry) => MessageOrigin(
+    entry.quote.origin.id,
+    entry.quote.origin.revision,
+    ownerId: entry.sourceChatId,
+    knowledgeId: entry.id,
+  );
+
+  Future<void> _openKnowledge() async {
+    if (!_canNavigate || !_ready) return;
+    final destination = _activeSession;
+    final entries = await _cacheKnowledge();
+    if (!mounted || !_canNavigate || !isCurrentSession(destination)) return;
+    final preview = <String>{};
+    for (final group in entries.map((entry) => entry.sourceChatId).toSet()) {
+      final owner = _sessions
+          .where((session) => session.id == group)
+          .firstOrNull;
+      if (owner == null) continue;
+      if (owner.classroomMode) await _readClassroom(owner.id, refresh: true);
+      if (!mounted || !_canNavigate) return;
+      for (final entry in entries.where(
+        (entry) => entry.sourceChatId == group,
+      )) {
+        if (_knowledgeAccess.resolve(entry) != null) preview.add(entry.id);
+      }
+    }
+    final selection = await prism.showFormSheet<KnowledgeChoice>(
+      context: context,
+      builder: (_) => KnowledgeSheet(
+        entries: entries,
+        isAvailable: (entry) => preview.contains(entry.id),
+        canQuote: (entry) =>
+            !_storageReadOnly &&
+            _resolveKnowledgeQuote(destination, _collectedOrigin(entry)) !=
+                null,
+        remove: (entry) async {
+          await _store.removeKnowledge(entry.id);
+          _knowledgeRevision++;
+          _knowledge.remove(entry.id);
+          _cancelUnauthorizedWork();
+        },
+      ),
+    );
+    if (!mounted || selection == null || !_canNavigate) return;
+    if (selection.quote) {
+      if (!isCurrentSession(destination) || _storageReadOnly) return;
+      final origin = _collectedOrigin(selection.entry);
+      final source = _resolveKnowledgeQuote(destination, origin)?.message;
+      if (source == null) {
+        _setSendError(destination, '原文或权限已变化');
+        return;
+      }
+      if (_activeMessageQuotes.length + _activeClassroomQuotes.length >= 5) {
+        _setSendError(destination, '一轮最多引用 5 处');
+        return;
+      }
+      final original = selection.entry.quote;
+      final quote = MessageQuote.capture(
+        origin,
+        source.content,
+        original.start,
+        original.end,
+      );
+      if (_activeMessageQuotes.any(quote.sameSelection)) return;
+      setState(
+        () => _messageQuotes[destination.id] = List.unmodifiable([
+          ..._activeMessageQuotes,
+          quote,
+        ]),
+      );
+      _predictions.clear();
+      _persistDraftChange();
+      return;
+    }
+    final sourceOwner = _sessions
+        .where((session) => session.id == selection.entry.sourceChatId)
+        .firstOrNull;
+    if (sourceOwner == null) return;
+    if (sourceOwner.classroomMode)
+      await _readClassroom(sourceOwner.id, refresh: true);
+    final source = _knowledgeAccess.resolve(selection.entry);
+    if (!mounted || source == null || !_canNavigate) return;
+    final quote = selection.entry.quote;
+    _activate(source.owner);
+    if (!isCurrentSession(source.owner)) return;
+    _showConversation();
+    _moveSearchHit([
+      HistoryHit(
+        ContentAnchor(
+          messageId: quote.origin.id,
+          revision: quote.origin.revision,
+          start: quote.start,
+          end: quote.end,
+        ),
+        '',
+        quote.text,
+        '',
+      ),
+    ], 0);
+  }
 
   Future<ChatExportSnapshot?> _captureExport(ChatSession owner) async {
     if (!_ownsExport(owner)) return null;
     if (owner.classroomMode) await _readClassroom(owner.id, refresh: true);
     if (!_ownsExport(owner)) return null;
-    final scope = ChatArtifactPolicy(
-      request: _policyFor(owner),
-      classroomQuestion: (question) =>
-          _classroomOriginalAvailable(owner, question),
-      classroomReply: (question, reply) =>
-          _classroomReplyAvailable(owner, question, reply),
-    );
+    final scope = _artifactPolicy(owner);
     return ChatExportSnapshot.fromSession(
       owner,
       allowed: scope.eligible(owner),
@@ -6066,6 +6357,22 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                                               mark.offset,
                                                             _ => null,
                                                           },
+                                                          onSaveKnowledge:
+                                                              !message.isUser &&
+                                                                  message.status ==
+                                                                      MessageStatus
+                                                                          .completed &&
+                                                                  message
+                                                                      .content
+                                                                      .isNotEmpty &&
+                                                                  !message
+                                                                      .workspaceSourceRevoked &&
+                                                                  !_storageReadOnly
+                                                              ? () => _saveKnowledge(
+                                                                  ownerSession,
+                                                                  message,
+                                                                )
+                                                              : null,
                                                           onQuote:
                                                               _canQuoteMessage(
                                                                 ownerSession,

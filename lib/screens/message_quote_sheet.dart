@@ -4,15 +4,19 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 import '../models/message_quote.dart';
 import '../ui/glass_chip.dart';
 
-Future<TextRange?> showMessageQuoteSheet(BuildContext context, String text) =>
-    prism.showFormSheet<TextRange>(
-      context: context,
-      builder: (_) => _MessageQuoteSheet(text: text),
-    );
+Future<TextRange?> showMessageQuoteSheet(
+  BuildContext context,
+  String text, {
+  bool saving = false,
+}) => prism.showFormSheet<TextRange>(
+  context: context,
+  builder: (_) => _MessageQuoteSheet(text: text, saving: saving),
+);
 
 class _MessageQuoteSheet extends StatelessWidget {
-  const _MessageQuoteSheet({required this.text});
+  const _MessageQuoteSheet({required this.text, required this.saving});
   final String text;
+  final bool saving;
 
   @override
   Widget build(BuildContext context) {
@@ -31,7 +35,10 @@ class _MessageQuoteSheet extends StatelessWidget {
             const Center(child: prism.SheetDragHandle()),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-            child: Text('引用追问', style: prism.AppTextStyle.title2.of(context)),
+            child: Text(
+              saving ? '选择收藏片段' : '引用追问',
+              style: prism.AppTextStyle.title2.of(context),
+            ),
           ),
           Expanded(
             child: SingleChildScrollView(
@@ -82,7 +89,7 @@ class _MessageQuoteSheet extends StatelessWidget {
                                 ),
                               );
                             },
-                            child: const Text('引用选中'),
+                            child: Text(saving ? '收藏选中' : '引用选中'),
                           ),
                         ],
                       ),
@@ -96,7 +103,7 @@ class _MessageQuoteSheet extends StatelessWidget {
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 14),
             child: GlassChip(
               key: const ValueKey('quote-use-selection'),
-              label: whole ? '引用整段' : '请选择要引用的片段',
+              label: whole ? (saving ? '收藏整段' : '引用整段') : '请选择片段',
               glass: glass,
               onTap: whole
                   ? () => Navigator.of(

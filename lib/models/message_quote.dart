@@ -3,19 +3,33 @@ import 'package:cryptography/dart.dart';
 
 /// Local source identity; safe to persist in dependency receipts.
 class MessageOrigin {
-  const MessageOrigin(this.id, this.revision);
+  const MessageOrigin(this.id, this.revision, {this.ownerId, this.knowledgeId});
   final String id, revision;
+  final String? ownerId, knowledgeId;
 
-  factory MessageOrigin.fromJson(Map json) =>
-      MessageOrigin(json['message'] as String, json['revision'] as String);
+  factory MessageOrigin.fromJson(Map json) => MessageOrigin(
+    json['message'] as String,
+    json['revision'] as String,
+    ownerId: json['owner'] as String?,
+    knowledgeId: json['knowledge'] as String?,
+  );
 
-  Map<String, String> toJson() => {'message': id, 'revision': revision};
+  Map<String, String> toJson() => {
+    'message': id,
+    'revision': revision,
+    if (ownerId != null) 'owner': ownerId!,
+    if (knowledgeId != null) 'knowledge': knowledgeId!,
+  };
 
   @override
   bool operator ==(Object other) =>
-      other is MessageOrigin && other.id == id && other.revision == revision;
+      other is MessageOrigin &&
+      other.id == id &&
+      other.revision == revision &&
+      other.ownerId == ownerId &&
+      other.knowledgeId == knowledgeId;
   @override
-  int get hashCode => Object.hash(id, revision);
+  int get hashCode => Object.hash(id, revision, ownerId, knowledgeId);
 }
 
 /// Explicit snapshot of a source range. Offsets are UTF-16 code units and

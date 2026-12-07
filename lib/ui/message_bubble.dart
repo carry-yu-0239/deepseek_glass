@@ -29,6 +29,7 @@ class MessageBubble extends StatefulWidget {
     this.readingStart,
     this.onReadingAnchor,
     this.onQuote,
+    this.onSaveKnowledge,
     this.onOpenQuote,
     this.onCopyLocation,
     this.quoteAvailable,
@@ -50,7 +51,7 @@ class MessageBubble extends StatefulWidget {
   final HistoryHit? historyHit;
   final int? readingStart;
   final ValueChanged<int>? onReadingAnchor;
-  final VoidCallback? onQuote;
+  final VoidCallback? onQuote, onSaveKnowledge;
   final Future<void> Function()? onCopyLocation;
   final ValueChanged<MessageQuote>? onOpenQuote;
   final bool Function(MessageQuote)? quoteAvailable;
@@ -761,6 +762,14 @@ class MessageBubbleState extends State<MessageBubble> {
                     tooltip: '复制定位链接',
                     icon: const GlyphIcon(ChatGlyphs.context),
                     onPressed: () => unawaited(widget.onCopyLocation!()),
+                  ),
+                if (isLatest && widget.onSaveKnowledge != null)
+                  ElasticControl(
+                    child: prism.TextButton(
+                      key: ValueKey(('save-knowledge', message.id)),
+                      onPressed: widget.onSaveKnowledge,
+                      child: const Text('收藏'),
+                    ),
                   ),
                 if (isLatest && widget.onQuote != null)
                   GlassIconAction(

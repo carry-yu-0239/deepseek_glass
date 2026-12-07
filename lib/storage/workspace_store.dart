@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:file_picker/file_picker.dart';
@@ -9,6 +10,7 @@ import 'package:uuid/uuid.dart';
 
 import '../models/workspace.dart';
 import '../models/generation_overrides.dart';
+import '../services/workspace_naming.dart';
 import 'encrypted_file_blob.dart';
 
 class WorkspaceException implements Exception {
@@ -402,6 +404,65 @@ class WorkspaceStore {
         }
         return entry;
       });
+
+  Future<String> suggestFileName(String id, {required String? projectId}) =>
+      _withLock(() async {
+        final home = await _workspaceDirectory();
+        final state = await _readIndex(home);
+        final entry = state.files
+            .where((file) => file.id == id && file.projectId == projectId)
+            .firstOrNull;
+        if (entry == null) throw const WorkspaceException('资料已移除');
+        String? text;
+        if (const {'txt', 'md'}.contains(entry.extension)) {
+          final secret = await _key(create: false);
+          final bytes = BytesBuilder(copy: false);
+          await for (final chunk in EncryptedFileBlob(_cipher).read(
+            file: _blob(home, id),
+            size: entry.size,
+            key: secret,
+            aad: (index, size) => _aad(entry, index, size),
+          )) {
+            bytes.add(chunk.take(8192 - bytes.length).toList(growable: false));
+            if (bytes.length >= 8192) break;
+          }
+          text = utf8.decode(bytes.takeBytes(), allowMalformed: true);
+        }
+        return suggestWorkspaceStem(
+          fileName: entry.name,
+          addedAt: entry.addedAt,
+          plainText: text,
+        );
+      });
+
+  Future<void> renameFile(
+    String id,
+    String stem, {
+    required String? projectId,
+  }) => _withLock(() async {
+    final home = await _workspaceDirectory();
+    final state = await _readIndex(home);
+    final entry = state.files
+        .where((file) => file.id == id && file.projectId == projectId)
+        .firstOrNull;
+    if (entry == null) throw const WorkspaceException('资料已移除');
+    if (stem.trim().isEmpty) throw const WorkspaceException('请输入文件名称');
+    final name = _safeName('$stem.${entry.extension}');
+    if (name == entry.name) return;
+    await _writeIndex(home, state.projects, [
+      for (final file in state.files)
+        if (file.id == id)
+          WorkspaceFile(
+            id: file.id,
+            name: name,
+            size: file.size,
+            addedAt: file.addedAt,
+            projectId: file.projectId,
+          )
+        else
+          file,
+    ], state.pendingDeletions);
+  });
 
   Future<void> removeFile(String id, {required String? projectId}) =>
       _withLock(() async {

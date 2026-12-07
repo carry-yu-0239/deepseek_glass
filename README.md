@@ -40,7 +40,7 @@ The overlay adds Android share targets, selected-text actions, camera capture, a
 
 - Parallel generation per conversation, live generation status, automatic conversation titles, pinned/favorite/archived history, prompt templates, token usage estimates and account balance.
 - Math, highlighted code, Mermaid flowcharts, image previews and upload progress.
-- Android share and selection entry points, DeepSeek speech, generation notifications, Markdown/PDF/long-image export.
+- Android share and selection entry points, DeepSeek speech, generation notifications, range-previewed Markdown/searchable PDF/PNG/JSON conversation export.
 - Prism appearance settings and two-column tablet workspace. On phones, the native dock orders History, Chat, and Settings and clears the keyboard area. The composer uses a unified microphone/send control with a hold-and-release per-message mode picker. Reading typography (family, line and letter spacing) is persisted separately from font size. Anchored glass menus and reduced-motion fallbacks use Prism controls.
 
 `prism_ui` is GPL-3.0. This app depends on it directly; if you distribute the app, the combined work may be subject to GPL-3.0 obligations, including corresponding source and legal notices. Review the package license before distribution. The DeepSeek `chat-demo` is MIT; its license does not override Prism UI's license.
@@ -55,6 +55,10 @@ To ask about a specific passage, quote the whole transcript row or select the te
 
 The appearance palette supports neutral gray, stock presets, one custom seed, or the Android 12+ system accent. Both light and dark roles are derived from the same seed.
 
+## Knowledge library
+
+Use **收藏** under a completed answer to select an excerpt, name it and add tags. **资料库 → 知识收藏** lets you search available entries, jump to the original reply and explicitly quote into an eligible chat. The original revision and permissions must still match; a revoked source cannot become new context. Exported JSON contains the chosen messages and allowed metadata, not encryption keys, the complete classroom store or a full device backup.
+
 ## Release validation
 
-CI runs static analysis and all tests before publishing APKs; its artifact includes the resolved dependency lockfile. Android release builds disable app backup. The current signing configuration is inherited from the generated Flutter runner; a persistent production signing key must be configured separately before guaranteeing in-place upgrades. Prism Ultra remains the application default. Real GPU rendering and live API requests require device/API-key validation.
+CI runs static analysis and all tests before publishing APKs; its artifact includes the resolved dependency lockfile, SHA-256 checksum and verified package/signing certificate report. Android release builds disable app backup. The current signing configuration is inherited from the generated Flutter runner; a persistent production signing key must be configured separately before guaranteeing in-place upgrades. Prism Ultra remains the application default. Real GPU rendering and live API requests require device/API-key validation.

@@ -8,6 +8,7 @@ import 'package:uuid/uuid.dart';
 import '../models/chat_message.dart';
 import '../models/draft_snapshot.dart';
 import '../models/generation_settings.dart';
+import '../models/knowledge_entry.dart';
 import '../models/usage.dart';
 
 enum LocalRecordKind { conversation, view, usage }
@@ -122,6 +123,56 @@ class LocalStore {
         throw StateError('无法保存额度');
     }
   }
+
+  static const _knowledgePrefix = 'glassseek_knowledge_v1_';
+  static const _maxKnowledgeItems = 240;
+
+  Future<List<KnowledgeEntry>> readKnowledge() => _enqueue(() async {
+    final prefs = await SharedPreferences.getInstance();
+    final valid = <KnowledgeEntry>[];
+    for (final name in prefs.getKeys().where(
+      (key) => key.startsWith(_knowledgePrefix),
+    )) {
+      final id = name.substring(_knowledgePrefix.length);
+      if (!KnowledgeEntry.validId(id)) continue;
+      try {
+        final encoded = prefs.getString(name);
+        if (encoded == null || encoded.length > 24 * 1024) continue;
+        final entry = KnowledgeEntry.fromJson(
+          jsonDecode(await _decrypt(prefs, name)) as Map,
+        );
+        if (entry.id == id) valid.add(entry);
+      } on Object {
+        // An unreadable item cannot be interpreted or returned as a source.
+        // Leave its encrypted bytes untouched; other records still load.
+      }
+    }
+    valid.sort((a, b) => b.savedAt.compareTo(a.savedAt));
+    return List.unmodifiable(valid);
+  });
+
+  Future<void> saveKnowledge(KnowledgeEntry entry) => _enqueue(() async {
+    final prefs = await SharedPreferences.getInstance();
+    final name = '$_knowledgePrefix${entry.id}';
+    if (!prefs.containsKey(name) &&
+        prefs
+                .getKeys()
+                .where((key) => key.startsWith(_knowledgePrefix))
+                .length >=
+            _maxKnowledgeItems) {
+      throw StateError('知识收藏已满');
+    }
+    await _setEncrypted(prefs, name, utf8.encode(jsonEncode(entry.toJson())));
+  });
+
+  Future<void> removeKnowledge(String id) => _enqueue(() async {
+    if (!KnowledgeEntry.validId(id)) throw ArgumentError.value(id);
+    final prefs = await SharedPreferences.getInstance();
+    final name = '$_knowledgePrefix$id';
+    if (prefs.containsKey(name) && !await prefs.remove(name)) {
+      throw StateError('无法移除知识收藏');
+    }
+  });
 
   Future<String?> readApiKey() => _secure.read(key: _keyName);
   Future<void> saveApiKey(String value) =>
