@@ -1,5 +1,6 @@
 import 'package:deepseek_glass/l10n.dart';
 import 'package:deepseek_glass/models/workspace.dart';
+import 'package:deepseek_glass/models/generation_overrides.dart';
 import 'package:deepseek_glass/screens/workspace_sheet.dart';
 import 'package:deepseek_glass/storage/workspace_store.dart';
 import 'package:file_picker/file_picker.dart';
@@ -30,11 +31,16 @@ class _Store extends WorkspaceStore {
     String? id,
     required String name,
     String systemPrompt = '',
+    GenerationOverrides? overrides,
   }) async {
     final project = ChatProject(
       id: id ?? 'new-project',
       name: name,
       systemPrompt: systemPrompt,
+      overrides:
+          overrides ??
+          snapshot.project(id)?.overrides ??
+          const GenerationOverrides(),
     );
     snapshot = WorkspaceSnapshot(
       projects: [

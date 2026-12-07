@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/workspace.dart';
+import '../models/generation_overrides.dart';
 import 'encrypted_file_blob.dart';
 
 class WorkspaceException implements Exception {
@@ -267,6 +268,7 @@ class WorkspaceStore {
     String? id,
     required String name,
     String systemPrompt = '',
+    GenerationOverrides? overrides,
   }) => _withLock(() async {
     final title = name.replaceAll(RegExp(r'[\r\n\x00-\x1f]+'), ' ').trim();
     final prompt = systemPrompt.trim();
@@ -287,6 +289,10 @@ class WorkspaceStore {
       id: id ?? _uuid.v4(),
       name: title,
       systemPrompt: prompt,
+      overrides:
+          overrides ??
+          state.project(id)?.overrides ??
+          const GenerationOverrides(),
     );
     await _writeIndex(
       home,

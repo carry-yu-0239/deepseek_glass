@@ -8,6 +8,7 @@ import 'classroom_turn_manifest.dart';
 import 'context_manifest.dart';
 import 'draft_snapshot.dart';
 import 'generation_settings.dart';
+import 'generation_overrides.dart';
 import 'project_citation.dart';
 import 'reply_failure.dart';
 import 'request_evidence.dart';
@@ -292,6 +293,7 @@ class ChatSession {
     this.classroomMode = false,
     this.hasClassroomRecord = false,
     this.classroomBinding,
+    this.overrides = const GenerationOverrides(),
   }) : id = id ?? const Uuid().v4(),
        messages = messages ?? [];
   final String id;
@@ -301,9 +303,13 @@ class ChatSession {
   String? projectId;
   bool pinned, favorite, archived, classroomMode, hasClassroomRecord;
   ClassroomBinding? classroomBinding;
+  GenerationOverrides overrides;
   // Legacy recordings keep their existing encrypted resource key.
   String get classroomResourceId => classroomBinding?.classroomId ?? id;
-  ChatSession historySnapshot({List<ChatMessage>? messages}) => ChatSession(
+  ChatSession historySnapshot({
+    List<ChatMessage>? messages,
+    GenerationOverrides? overrides,
+  }) => ChatSession(
     id: id,
     parentId: parentId,
     messages: messages ?? this.messages,
@@ -315,6 +321,7 @@ class ChatSession {
     classroomMode: classroomMode,
     hasClassroomRecord: hasClassroomRecord,
     classroomBinding: classroomBinding,
+    overrides: overrides ?? this.overrides,
   );
 
   String get title {
@@ -338,6 +345,7 @@ class ChatSession {
     if (hasClassroomRecord) 'hasClassroomRecord': true,
     if (classroomBinding case final binding?)
       'classroomBinding': binding.toJson(),
+    if (!overrides.isEmpty) 'overrides': overrides.toJson(),
     'messages': messages.map((m) => m.toJson()).toList(),
   };
   factory ChatSession.fromJson(Map<String, dynamic> json) => ChatSession(
@@ -354,6 +362,9 @@ class ChatSession {
       final Map binding => ClassroomBinding.fromJson(binding),
       _ => null,
     },
+    overrides: json['overrides'] is Map
+        ? GenerationOverrides.fromJson(json['overrides'] as Map)
+        : const GenerationOverrides(),
     messages: [
       for (final (index, entry) in (json['messages'] as List).indexed)
         ChatMessage.fromJson(

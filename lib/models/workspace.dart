@@ -1,24 +1,32 @@
+import 'generation_overrides.dart';
+
 class ChatProject {
   const ChatProject({
     required this.id,
     required this.name,
     this.systemPrompt = '',
+    this.overrides = const GenerationOverrides(),
   });
 
   final String id;
   final String name;
   final String systemPrompt;
+  final GenerationOverrides overrides;
 
   factory ChatProject.fromJson(Map<String, dynamic> value) => ChatProject(
     id: value['id'] as String,
     name: value['name'] as String,
     systemPrompt: value['systemPrompt'] as String? ?? '',
+    overrides: value['overrides'] is Map
+        ? GenerationOverrides.fromJson(value['overrides'] as Map)
+        : const GenerationOverrides(),
   );
 
   Map<String, dynamic> toJson() => {
     'id': id,
     'name': name,
     'systemPrompt': systemPrompt,
+    if (!overrides.isEmpty) 'overrides': overrides.toJson(),
   };
 }
 

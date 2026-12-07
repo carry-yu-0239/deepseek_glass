@@ -5,10 +5,13 @@ import 'package:prism_ui/icons/icons.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../models/workspace.dart';
+import '../models/generation_overrides.dart';
+import '../models/generation_settings.dart';
 import '../storage/workspace_store.dart';
 import '../ui/glass_chip.dart';
 import '../ui/glass_controls.dart';
 import '../ui/prism_motion.dart';
+import 'generation_preferences_sheet.dart';
 
 class WorkspaceSelection {
   const WorkspaceSelection(this.projectId);
@@ -25,6 +28,7 @@ Future<WorkspaceSelection?> showGlassWorkspaces(
   required WorkspaceSnapshot initial,
   String? activeProjectId,
   bool showLibrary = false,
+  GenerationSettings globalDefaults = const GenerationSettings(search: true),
   ValueChanged<WorkspaceSnapshot>? onChanged,
 }) => prism.showFormSheet<WorkspaceSelection>(
   context: context,
@@ -33,6 +37,7 @@ Future<WorkspaceSelection?> showGlassWorkspaces(
     initial: initial,
     activeProjectId: activeProjectId,
     showLibrary: showLibrary,
+    globalDefaults: globalDefaults,
     onChanged: onChanged,
   ),
 );
@@ -83,10 +88,12 @@ class WorkspacesSheet extends StatefulWidget {
     required this.initial,
     this.activeProjectId,
     this.showLibrary = false,
+    this.globalDefaults = const GenerationSettings(search: true),
     this.onChanged,
     this.pickFiles,
   });
 
+  final GenerationSettings globalDefaults;
   final WorkspaceStore store;
   final WorkspaceSnapshot initial;
   final String? activeProjectId;
@@ -145,16 +152,23 @@ class _WorkspacesSheetState extends State<WorkspacesSheet> {
   }
 
   Future<void> _edit(ChatProject? project) async {
-    final value = await prism.showFormSheet<({String name, String prompt})>(
-      context: context,
-      builder: (_) => _ProjectEditor(project: project),
-    );
+    final value = await prism
+        .showFormSheet<
+          ({String name, String prompt, GenerationOverrides overrides})
+        >(
+          context: context,
+          builder: (_) => _ProjectEditor(
+            project: project,
+            globalDefaults: widget.globalDefaults,
+          ),
+        );
     if (value == null || !mounted) return;
     await _run(() async {
       await widget.store.saveProject(
         id: project?.id,
         name: value.name,
         systemPrompt: value.prompt,
+        overrides: value.overrides,
       );
     }, '无法保存项目');
   }
@@ -766,8 +780,9 @@ class _WorkspaceEmpty extends StatelessWidget {
 }
 
 class _ProjectEditor extends StatefulWidget {
-  const _ProjectEditor({this.project});
+  const _ProjectEditor({this.project, required this.globalDefaults});
   final ChatProject? project;
+  final GenerationSettings globalDefaults;
 
   @override
   State<_ProjectEditor> createState() => _ProjectEditorState();
@@ -779,11 +794,31 @@ class _ProjectEditorState extends State<_ProjectEditor> {
     text: widget.project?.systemPrompt,
   );
   final _promptFocus = FocusNode();
+  late var _overrides =
+      widget.project?.overrides ?? const GenerationOverrides();
+
+  Future<void> _editDefaults() async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    final result = await showGenerationPreferences(
+      context,
+      title: '项目默认配置',
+      initial: _overrides,
+      resolve: (value) => GenerationOverrides.resolve(
+        global: widget.globalDefaults,
+        project: value,
+      ),
+    );
+    if (mounted && result != null) setState(() => _overrides = result);
+  }
 
   void _submit() {
     final name = _name.text.trim();
     if (name.isEmpty) return;
-    Navigator.pop(context, (name: name, prompt: _prompt.text.trim()));
+    Navigator.pop(context, (
+      name: name,
+      prompt: _prompt.text.trim(),
+      overrides: _overrides,
+    ));
   }
 
   @override
@@ -843,6 +878,18 @@ class _ProjectEditorState extends State<_ProjectEditor> {
           decoration: const prism.InputDecoration(
             hintText: '项目提示词',
             border: prism.AppShape.input,
+          ),
+        ),
+        const SizedBox(height: 10),
+        Align(
+          alignment: AlignmentDirectional.centerStart,
+          child: GlassChip(
+            key: const ValueKey('project-generation-defaults'),
+            label: _overrides.isEmpty ? '默认配置 · 继承' : '默认配置',
+            glass: prism.LiquidGlassStyle.pill(
+              prism.Theme.of(context).colorScheme,
+            ),
+            onTap: _editDefaults,
           ),
         ),
         const SizedBox(height: 10),

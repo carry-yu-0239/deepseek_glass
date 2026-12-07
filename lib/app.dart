@@ -45,11 +45,14 @@ import 'storage/classroom_store.dart';
 import 'screens/classroom_sheet.dart';
 import 'models/workspace.dart';
 import 'models/generation_settings.dart';
+import 'models/generation_overrides.dart';
 import 'models/reply_failure.dart';
 import 'models/project_citation.dart';
 import 'models/request_evidence.dart';
 import 'models/usage.dart';
 import 'screens/settings_sheet.dart';
+import 'screens/generation_preferences_sheet.dart';
+import 'screens/generation_tasks_sheet.dart';
 import 'screens/history_sheet.dart';
 import 'ui/glass_chip.dart';
 import 'ui/glass_controls.dart';
@@ -143,6 +146,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   String? _classroomSheetSession;
   bool _classroomPicking = false;
   bool _classroomPreparing = false;
+  ({String id, ChatSession owner, Completer<void> abort})? _classroomSend;
   int _classroomEpoch = 0;
   Future<void>? _classroomStopping;
   Timer? _classroomTimer;
@@ -220,6 +224,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   bool get _canNavigateDuringHistoryWrite =>
       !_importingDraft &&
       !_classroomPreparing &&
+      !_deferredSends.values.any((task) => task.owner.classroomMode) &&
       !_classroomPicking &&
       _classroomSheetSession == null &&
       !_restoring &&
@@ -250,6 +255,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   Completer<void>? get _activeProjectPreparation =>
       _projectPreparations[_activeSession.id];
   final _uploads = <String, _UploadRun>{};
+  final _deferredSends = <String, _DeferredSend>{};
+  _DeferredSend? get _activeDeferredSend => _deferredSends[_activeSession.id];
   final _sendErrors = <String, String>{};
   final _useFlashOnce = <String>{};
   bool get _hasImageDraft =>
@@ -266,6 +273,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       _historyMutationBarrier == null &&
       !_busy &&
       !_classroomPreparing &&
+      _activeDeferredSend == null &&
       _activeProjectPreparation == null &&
       !_importingDraft &&
       !_uploading &&
@@ -362,6 +370,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     if (state == AppLifecycleState.hidden ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
+      for (final task in _deferredSends.values) {
+        task.revoke();
+      }
       for (final id in _classroomManualResume.keys.toList()) {
         _classroomQueue.cancelUploads(id);
       }
@@ -606,6 +617,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         _focus.hasFocus &&
         _chatVisible &&
         !_busy &&
+        _activeDeferredSend == null &&
         !_uploading &&
         _canNavigate &&
         _activeMention(_input.value) == null &&
@@ -639,6 +651,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       initial: _workspace,
       activeProjectId: _activeSession.projectId,
       showLibrary: library,
+      globalDefaults: _settings.withTools(search: true, thinking: true),
       onChanged: _workspaceChanged,
     );
     if (mounted && _canNavigate && result != null)
@@ -719,6 +732,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             classroomMode: session.classroomMode,
             hasClassroomRecord: session.hasClassroomRecord,
             classroomBinding: session.classroomBinding,
+            overrides: session.overrides,
           );
         }
         final hadRevokedDrafts =
@@ -2117,24 +2131,25 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     ComposerSendMode mode, {
     ChatSession? session,
     bool? classroomPrompt,
+    GenerationOverrides? preview,
   }) {
     final owner = session ?? _activeSession;
-    final thinking =
-        mode == ComposerSendMode.standard ||
-        mode == ComposerSendMode.reasoningOnly;
-    final online =
-        mode == ComposerSendMode.webOnly ||
-        (mode == ComposerSendMode.standard && !owner.classroomMode);
-    final projectPrompt =
-        _workspace.project(owner.projectId)?.systemPrompt.trim() ?? '';
+    final project = _workspace.project(owner.projectId);
+    final projectPrompt = project?.systemPrompt.trim() ?? '';
+    final next = GenerationOverrides.resolve(
+      global: _settings.withTools(search: true, thinking: true),
+      project: project?.overrides ?? const GenerationOverrides(),
+      chat: preview ?? owner.overrides,
+      classroom: owner.classroomMode,
+      turnThinking: mode == ComposerSendMode.standard
+          ? null
+          : mode == ComposerSendMode.reasoningOnly,
+      turnSearch: mode == ComposerSendMode.standard
+          ? null
+          : mode == ComposerSendMode.webOnly,
+    );
     return GenerationSettings.fromJson({
-      ..._settings
-          .withTools(
-            thinking: thinking,
-            search: online,
-            readLinks: online && _settings.readLinks,
-          )
-          .toJson(),
+      ...next.toJson(),
       if (classroomPrompt ?? owner.classroomMode)
         'system': ClassroomTutorPrompt.compose(
           projectPrompt.isEmpty ? _settings.system : projectPrompt,
@@ -2142,6 +2157,57 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       else if (projectPrompt.isNotEmpty)
         'system': projectPrompt,
     });
+  }
+
+  Future<void> _openConversationPreferences() async {
+    if (!_canNavigate || _storageReadOnly || _storageUnavailable) return;
+    _endComposerEditing();
+    final owner = _activeSession;
+    if (!_requireProjectContext(owner)) return;
+    final before = owner.overrides;
+    final projectId = owner.projectId;
+    final next = await showGenerationPreferences(
+      context,
+      title: '对话配置',
+      initial: before,
+      resolve: (preview) => _resolveMode(
+        ComposerSendMode.standard,
+        session: owner,
+        preview: preview,
+      ),
+    );
+    if (!mounted ||
+        next == null ||
+        next == before ||
+        !_canNavigate ||
+        !isCurrentSession(owner) ||
+        owner.overrides != before ||
+        owner.projectId != projectId ||
+        !_projectContextAvailable(owner))
+      return;
+    final barrier = Completer<void>();
+    setState(() => _historyMutationBarrier = barrier);
+    try {
+      final staged = owner.historySnapshot(overrides: next);
+      _dirtySessions.add(owner.id);
+      await _save(
+        historyOverride: [
+          for (final item in _sessions) identical(item, owner) ? staged : item,
+        ],
+        historyTransaction: true,
+      );
+      if (!mounted) return;
+      setState(() => owner.overrides = next);
+    } catch (_) {
+      _setSendError(owner, '无法保存对话配置');
+    } finally {
+      _historyMutationBarrier = null;
+      barrier.complete();
+      if (mounted) {
+        setState(() {});
+        scheduleMicrotask(_drainPendingNavigation);
+      }
+    }
   }
 
   void _setSendError(ChatSession owner, String? message) {
@@ -2276,20 +2342,52 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       return references.every((file) => permitted.contains(file.id));
     }
 
+    final undoEnabled =
+        sendingSession.overrides.undoSend ??
+        _workspace.project(originalProjectId)?.overrides.undoSend ??
+        false;
+    if (undoEnabled) {
+      if (isCurrentSession(sendingSession)) _rememberDraft();
+      final wait = _DeferredSend(operationId, sendingSession);
+      _predictions.clear();
+      setState(() => _deferredSends[sendingSession.id] = wait);
+      unawaited(_saveSafely());
+      final dispatch = await wait.completion.future;
+      if (identical(_deferredSends[sendingSession.id], wait)) {
+        _deferredSends.remove(sendingSession.id);
+      }
+      wait.dispose();
+      if (mounted) setState(() {});
+      if (!dispatch ||
+          !mounted ||
+          (classroomEnabled && !isCurrentSession(sendingSession)))
+        return;
+      if (!authorized()) {
+        _setSendError(sendingSession, '设置或资料权限已变化，请重新发送');
+        return;
+      }
+    }
+
     String? classroomEvidence;
     ClassroomCoverage? coverage;
     ClassroomTurnManifest? classroomManifest;
     if (sendingSession.classroomMode) {
+      final seal = (
+        id: operationId,
+        owner: sendingSession,
+        abort: Completer<void>(),
+      );
       final wait = needsLive && captureToken != null
           ? ClassroomFreshnessWait()
           : null;
       setState(() {
+        _classroomSend = seal;
         _classroomPreparing = true;
         _classroomWait = wait;
       });
       try {
         await _readClassroom(sendingSession.id);
-        if (wait != null && captureToken != null) {
+        if (!seal.abort.isCompleted && wait != null && captureToken != null) {
           await _refreshLiveClassroom(
             sendingSession,
             wait,
@@ -2299,19 +2397,24 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           );
         }
       } finally {
+        _classroomSend = null;
         _classroomPreparing = false;
         _classroomWait = null;
         if (mounted) setState(() {});
       }
       if (!mounted ||
+          seal.abort.isCompleted ||
           !isCurrentSession(sendingSession) ||
           !_ready ||
-          !sendingSession.classroomMode ||
-          enteredText != _input.text.trim() ||
+          !sendingSession.classroomMode)
+        return;
+      if (enteredText != _input.text.trim() ||
           !listEquals(files, _files) ||
           !listEquals(references, _references.values.toList()) ||
-          !listEquals(quotes, _activeClassroomQuotes))
+          !listEquals(quotes, _activeClassroomQuotes)) {
+        if (undoEnabled) _setSendError(sendingSession, '草稿已更新，请重新发送');
         return;
+      }
       if (_classroomErrors[sendingSession.id] == '无法读取课堂资料') {
         setState(() => _error = '无法读取课堂资料');
         return;
@@ -3435,6 +3538,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       classroomBinding: binding,
       hasClassroomRecord: binding != null && origin.hasClassroomRecord,
       classroomMode: origin.classroomMode,
+      overrides: origin.overrides,
       projectId: origin.projectId,
       messages: _messages
           .take(index)
@@ -3525,7 +3629,205 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     await _generate(options: options);
   }
 
+  void _stopClassroomSend(String operation) {
+    final pending = _classroomSend;
+    if (pending == null || pending.id != operation || pending.abort.isCompleted)
+      return;
+    pending.abort.complete();
+    _classroomWait?.useExisting();
+  }
+
+  int get _liveTaskCount =>
+      _runs.length +
+      _deferredSends.length +
+      _uploads.length +
+      _dictations.length +
+      _projectPreparations.length +
+      (_classroomSend == null ? 0 : 1) +
+      (_classroomRecordingSession == null ? 0 : 1);
+
+  void _openTaskOwner(ChatSession owner) {
+    if (!mounted || !_canNavigate || !_sessions.contains(owner)) return;
+    if (owner.projectId != _activeSession.projectId &&
+        !_projectContextAvailable(owner))
+      return;
+    _activate(owner);
+    _showConversation();
+  }
+
+  void _showGenerationTasks() {
+    if (!mounted || _restoring || _storageUnavailable) return;
+    _endComposerEditing();
+    unawaited(
+      prism.showFormSheet<void>(
+        context: context,
+        builder: (_) => GenerationTasksSheet(readRows: _generationTaskRows),
+      ),
+    );
+  }
+
+  List<GenerationTaskRow> _generationTaskRows() {
+    if (!mounted) return const [];
+    final rows = <GenerationTaskRow>[];
+    final recent = <(ChatSession, ChatMessage)>[];
+    for (final owner in _sessions) {
+      final open = _canNavigate ? () => _openTaskOwner(owner) : null;
+      final title = _shortLine(owner.title, 54);
+      if (_deferredSends[owner.id] case final task?) {
+        rows.add(
+          GenerationTaskRow(
+            id: task.id,
+            title: title,
+            detail: '待发送 · ${task.seconds.value} 秒',
+            open: open,
+            stopLabel: '撤销',
+            stop: task.revoke,
+          ),
+        );
+      }
+
+      if (_runs[owner.id] case final run?) {
+        final seconds = run.watch.elapsed.inSeconds;
+        rows.add(
+          GenerationTaskRow(
+            id: run.reply.versionId,
+            title: title,
+            detail:
+                '${run.reply.generation?.isPro == true ? 'Pro' : 'Flash'} · '
+                '${run.abort.isCompleted ? '正在停止' : run.phase} · $seconds 秒',
+            open: open,
+            stop: run.abort.isCompleted
+                ? null
+                : () {
+                    if (identical(_runs[owner.id], run) &&
+                        !run.abort.isCompleted)
+                      run.abort.complete();
+                  },
+          ),
+        );
+      } else if (owner.messages.lastOrNull case final reply?
+          when !reply.isUser) {
+        if (reply.status == MessageStatus.failed ||
+            reply.status == MessageStatus.completed ||
+            reply.status == MessageStatus.interrupted)
+          recent.add((owner, reply));
+      }
+      if (_uploads[owner.id] case final task?) {
+        rows.add(
+          GenerationTaskRow(
+            id: task.id,
+            title: title,
+            detail: task.abort.isCompleted
+                ? '正在取消上传'
+                : task.processing
+                ? '正在处理附件'
+                : '上传附件 · ${(task.progress.clamp(0.0, 1.0) * 100).round()}%',
+            open: open,
+            stop: task.abort.isCompleted
+                ? null
+                : () {
+                    if (identical(_uploads[owner.id], task) &&
+                        !task.abort.isCompleted)
+                      task.abort.complete();
+                  },
+          ),
+        );
+      }
+      if (_dictations[owner.id] case final task?) {
+        rows.add(
+          GenerationTaskRow(
+            id: 'dictation-${owner.id}',
+            title: title,
+            detail: task.abort.isCompleted ? '正在取消识别' : '正在识别语音',
+            open: open,
+            stop: task.abort.isCompleted
+                ? null
+                : () {
+                    if (identical(_dictations[owner.id], task) &&
+                        !task.abort.isCompleted)
+                      task.abort.complete();
+                  },
+          ),
+        );
+      }
+      if (_projectPreparations[owner.id] case final task?) {
+        rows.add(
+          GenerationTaskRow(
+            id: 'project-${owner.id}',
+            title: title,
+            detail: task.isCompleted ? '正在取消检索' : '正在查找项目资料',
+            open: open,
+            stop: task.isCompleted
+                ? null
+                : () {
+                    if (identical(_projectPreparations[owner.id], task) &&
+                        !task.isCompleted)
+                      task.complete();
+                  },
+          ),
+        );
+      }
+    }
+
+    if (_classroomSend case final pending?) {
+      rows.add(
+        GenerationTaskRow(
+          id: pending.id,
+          title: _shortLine(pending.owner.title, 54),
+          detail: pending.abort.isCompleted ? '正在取消发送' : '正在整理课堂片段',
+          stop: pending.abort.isCompleted
+              ? null
+              : () => _stopClassroomSend(pending.id),
+        ),
+      );
+    }
+
+    if (_classroomRecordingSession case final owner?) {
+      final stopping = _classroomPhase == ClassroomPhase.stopping;
+      final queued = _classroomPendingCounts[owner.id] ?? 0;
+      rows.add(
+        GenerationTaskRow(
+          id: 'classroom-${owner.id}',
+          title: _shortLine(owner.title, 54),
+          detail: stopping ? '正在停止课堂录音' : '课堂录音 · $queued 段待转录',
+          open: _canNavigate ? () => _openTaskOwner(owner) : null,
+          stop: stopping
+              ? null
+              : () {
+                  if (identical(_classroomRecordingSession, owner))
+                    unawaited(_pauseClassroom());
+                },
+        ),
+      );
+    }
+    recent.sort((a, b) => b.$2.createdAt.compareTo(a.$2.createdAt));
+    for (final (owner, reply) in recent.take(5)) {
+      final detail =
+          reply.failure?.message ??
+          (reply.status == MessageStatus.completed ? '已生成' : '生成中断');
+      rows.add(
+        GenerationTaskRow(
+          id: 'recent-${reply.versionId}',
+          title: _shortLine(owner.title, 54),
+          detail: detail,
+          isActive: false,
+          open: _canNavigate ? () => _openTaskOwner(owner) : null,
+        ),
+      );
+    }
+    return rows;
+  }
+
   void _stop() {
+    if (_activeDeferredSend case final task?) {
+      task.revoke();
+      return;
+    }
+    if (_classroomSend case final pending?
+        when identical(pending.owner, _activeSession)) {
+      _stopClassroomSend(pending.id);
+      return;
+    }
     final abort =
         _activeUpload?.abort ??
         _activeDictation?.abort ??
@@ -4312,6 +4614,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
 
   @override
   void dispose() {
+    for (final task in _deferredSends.values) {
+      task.revoke();
+    }
     _classroomTimer?.cancel();
     final owner = _classroomRecordingSession;
     if (owner != null) {
@@ -4431,6 +4736,13 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                               tooltip: '更多',
                               enabled: _canNavigate,
                               items: [
+                                prism.PopupMenuItem(
+                                  label: _liveTaskCount > 0
+                                      ? '生成任务 · $_liveTaskCount'
+                                      : '生成任务',
+                                  glyph: ChatGlyphs.thinking,
+                                  onPressed: _showGenerationTasks,
+                                ),
                                 prism.PopupMenuItem(
                                   label: '课堂模式',
                                   glyph: ChatGlyphs.reference,
@@ -4875,7 +5187,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     prism.ColorScheme scheme,
   ) {
     final isChat = !phone || _phoneTab == 1;
-    final model = _settings.model;
+    final nextSettings = _resolveMode(ComposerSendMode.standard);
+    final model = _useFlashOnce.contains(_activeSession.id) && _hasImageDraft
+        ? 'deepseek-flash'
+        : nextSettings.model;
     final label = switch (model) {
       'deepseek-v4-pro' || 'deepseek-pro' => 'Pro',
       'deepseek-v4-flash' || 'deepseek-flash' => 'Flash',
@@ -4899,21 +5214,43 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           style: prism.AppTextStyle.headline.of(context, emphasized: true),
         ),
         if (isChat)
-          Text(
-            [
-              if (_project case final p?) p.name,
-              label,
-              if (_activeSession.classroomMode) '课堂',
-              if (_classroomRecordingSession?.id == _activeSession.id &&
-                  _classroomPhase == ClassroomPhase.recording)
-                '正在转录',
-              if (branch) '分支',
-            ].join(' · '),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: prism.AppTextStyle.caption1
-                .of(context)
-                .copyWith(color: scheme.onSurfaceVariant),
+          ElasticControl(
+            enabled: _canNavigate && !_storageReadOnly,
+            child: Semantics(
+              button: true,
+              label: '对话配置',
+              child: GestureDetector(
+                key: const ValueKey('conversation-settings'),
+                behavior: HitTestBehavior.opaque,
+                onTap: _canNavigate && !_storageReadOnly
+                    ? _openConversationPreferences
+                    : null,
+                child: Text(
+                  [
+                    if (_project case final p?) p.name,
+                    label,
+                    if (nextSettings.thinking)
+                      switch (nextSettings.effort) {
+                        'low' => '低推理',
+                        'max' => '最高推理',
+                        _ => '高推理',
+                      },
+                    if (nextSettings.search) '联网',
+                    if (!nextSettings.thinking && !nextSettings.search) '节省',
+                    if (_activeSession.classroomMode) '课堂',
+                    if (_classroomRecordingSession?.id == _activeSession.id &&
+                        _classroomPhase == ClassroomPhase.recording)
+                      '正在转录',
+                    if (branch) '分支',
+                  ].join(' · '),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: prism.AppTextStyle.caption1
+                      .of(context)
+                      .copyWith(color: scheme.onSurfaceVariant),
+                ),
+              ),
+            ),
           ),
       ],
     );
@@ -4926,6 +5263,13 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       icon: const GlyphIcon(ChatGlyphs.folder),
       onPressed: _canNavigate ? () => _openWorkspaces() : null,
     ),
+    if (_liveTaskCount > 0)
+      prism.IconButton(
+        key: const ValueKey('active-generation-tasks'),
+        tooltip: '生成任务',
+        icon: const GlyphIcon(ChatGlyphs.thinking),
+        onPressed: _showGenerationTasks,
+      ),
     if (!phone || _phoneTab != 2)
       prism.IconButton(
         key: const ValueKey('new-chat'),
@@ -5251,7 +5595,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                     for (final file in _references.values)
                       (name: file.name, draft: null, saved: null),
                   ],
-                  onRemove: _uploading
+                  onRemove: _uploading || _activeDeferredSend != null
                       ? null
                       : (i) async {
                           final owner = _activeSession.id;
@@ -5397,6 +5741,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                     hasContent: hasInput,
                     enabled:
                         _busy ||
+                        _classroomPreparing ||
+                        _activeDeferredSend != null ||
                         _uploading ||
                         _activeProjectPreparation != null ||
                         _transcribing ||
@@ -5412,12 +5758,18 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                     recording: _recording,
                     onStop:
                         _busy ||
+                            _classroomPreparing ||
+                            _activeDeferredSend != null ||
                             _uploading ||
                             _activeProjectPreparation != null ||
                             _transcribing
                         ? _stop
                         : null,
-                    stopLabel: _uploading
+                    stopLabel: _activeDeferredSend != null
+                        ? '撤销发送'
+                        : _classroomPreparing
+                        ? '取消本轮发送'
+                        : _uploading
                         ? '取消上传'
                         : _activeProjectPreparation != null
                         ? '取消检索'
@@ -5436,6 +5788,22 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                   return Column(
                     mainAxisSize: MainAxisSize.min,
                     children: [
+                      if (_activeDeferredSend case final task?)
+                        Padding(
+                          padding: const EdgeInsets.only(bottom: 5),
+                          child: Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: ValueListenableBuilder<int>(
+                              valueListenable: task.seconds,
+                              builder: (context, seconds, _) => GlassChip(
+                                key: const ValueKey('undo-send'),
+                                label: '待发送 · $seconds 秒 · 撤销',
+                                glass: glass,
+                                onTap: task.revoke,
+                              ),
+                            ),
+                          ),
+                        ),
                       if (_classroomWait case final wait?)
                         Align(
                           alignment: AlignmentDirectional.centerStart,
@@ -5460,7 +5828,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                             ],
                           ),
                         ),
-                      if (_settings.isPro && _hasImageDraft && !_uploading)
+                      if (_resolveMode(ComposerSendMode.standard).isPro &&
+                          _hasImageDraft &&
+                          !_uploading)
                         Align(
                           alignment: AlignmentDirectional.centerStart,
                           child: GlassChip(
@@ -5563,6 +5933,35 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       ),
     ),
   );
+}
+
+class _DeferredSend {
+  _DeferredSend(this.id, this.owner) {
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (seconds.value <= 1) {
+        _timer.cancel();
+        if (!completion.isCompleted) completion.complete(true);
+      } else {
+        seconds.value--;
+      }
+    });
+  }
+
+  final String id;
+  final ChatSession owner;
+  final seconds = ValueNotifier<int>(3);
+  final completion = Completer<bool>();
+  late final Timer _timer;
+
+  void revoke() {
+    _timer.cancel();
+    if (!completion.isCompleted) completion.complete(false);
+  }
+
+  void dispose() {
+    _timer.cancel();
+    seconds.dispose();
+  }
 }
 
 class _DictationRun {
