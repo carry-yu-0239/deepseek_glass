@@ -5,10 +5,12 @@ import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 import 'package:uuid/uuid.dart';
 import '../models/chat_message.dart';
+import '../models/context_manifest.dart';
 import '../models/generation_settings.dart';
 import '../models/reply_failure.dart';
 import '../models/usage.dart';
 import 'request_history.dart';
+import 'context_compiler.dart';
 
 class DeepSeekClient {
   DeepSeekClient({http.Client? client}) : _client = client ?? http.Client();
@@ -23,6 +25,7 @@ class DeepSeekClient {
   void Function(String title)? onTitle;
   void Function(DeepSeekUsage latest)? onUsage;
   void Function(GenerationSettings settings)? onEffectiveSettings;
+  void Function(ContextManifest manifest)? onContextCompiled;
 
   /// Fast path for UI state. Text fragments come from [streamReply] itself.
   void Function(DeepSeekBlockUpdate update)? onBlockUpdate;
@@ -87,8 +90,28 @@ class DeepSeekClient {
     void Function(List<Map<String, dynamic>> blocks)? onProgress,
     void Function(String? reason)? onStop,
   }) async* {
+    final CompiledContext context;
+    try {
+      context = const ContextCompiler().compile(
+        history,
+        settings,
+        prefix: prefix,
+      );
+    } on ContextLimit catch (error) {
+      throw switch (error.reason) {
+        ContextLimitReason.currentImage => const DeepSeekFailure(
+          '图片需要使用 DeepSeek Flash',
+          kind: ReplyFailureKind.attachment,
+        ),
+        ContextLimitReason.mandatoryOverBudget => const DeepSeekFailure(
+          '本轮内容超出上限',
+          kind: ReplyFailureKind.contextLimit,
+        ),
+      };
+    }
+    onContextCompiled?.call(context.manifest);
     final messages = requestHistory(
-      history,
+      context.history,
       prefix: prefix,
       thinking: thinking,
     );

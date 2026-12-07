@@ -8,6 +8,7 @@ import 'package:prism_ui/icons/icons.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/chat_message.dart';
+import '../models/project_citation.dart';
 import 'appearance_scope.dart';
 import 'attachment_preview.dart';
 import 'glass_chip.dart';
@@ -23,6 +24,7 @@ class MessageBubble extends StatefulWidget {
     this.onRetryOriginal,
     this.onContinue,
     this.onSelectVersion,
+    this.onProjectCitation,
     this.onEdit,
     this.onSpeak,
     this.speaking = false,
@@ -35,6 +37,7 @@ class MessageBubble extends StatefulWidget {
   final prism.ColorScheme scheme;
   final VoidCallback? onRetry, onRetryOriginal, onContinue, onEdit, onSpeak;
   final ValueChanged<String>? onSelectVersion;
+  final ValueChanged<ProjectCitation>? onProjectCitation;
   final bool speaking, sourceRestricted;
   // Optional independently updated phase and timing, shown by the badge.
   final Widget? liveStatus;
@@ -190,32 +193,75 @@ class MessageBubbleState extends State<MessageBubble> {
     String two(int value) => value.toString().padLeft(2, '0');
     await prism.showFormSheet<void>(
       context: context,
-      builder: (context) => Padding(
-        padding: const EdgeInsets.all(20),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text('回复详情', style: prism.AppTextStyle.headline.of(context)),
-            const SizedBox(height: 8),
-            Text(config.isPro ? 'DeepSeek V4 Pro' : 'DeepSeek Flash'),
-            Text(
-              config.thinking
-                  ? '推理：${switch (config.effort) {
-                      'low' => '低',
-                      'max' => '最高',
-                      _ => '高',
-                    }}'
-                  : '推理：关',
-            ),
-            Text('联网：${config.search ? '开' : '关'}'),
-            if (config.maxTokens case final limit?) Text('输出上限：$limit Token'),
-            Text(
-              '${when.month}月${when.day}日 ${two(when.hour)}:${two(when.minute)}',
-            ),
-            if (used != null && used.requests > 0)
-              Text('输入 ${used.input} · 输出 ${used.output} Token'),
-          ],
+      builder: (context) => SingleChildScrollView(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('回复详情', style: prism.AppTextStyle.headline.of(context)),
+              const SizedBox(height: 8),
+              Text(config.isPro ? 'DeepSeek V4 Pro' : 'DeepSeek Flash'),
+              Text(
+                config.thinking
+                    ? '推理：${switch (config.effort) {
+                        'low' => '低',
+                        'max' => '最高',
+                        _ => '高',
+                      }}'
+                    : '推理：关',
+              ),
+              Text('联网：${config.search ? '开' : '关'}'),
+              if (config.maxTokens case final limit?) Text('输出上限：$limit Token'),
+              Text(
+                '${when.month}月${when.day}日 ${two(when.hour)}:${two(when.minute)}',
+              ),
+              if (message.projectCitations.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                const Text('项目资料'),
+                for (final citation in message.projectCitations)
+                  ElasticControl(
+                    child: prism.TextButton(
+                      onPressed: widget.onProjectCitation == null
+                          ? null
+                          : () => widget.onProjectCitation!(citation),
+                      child: Text(
+                        '[${citation.label}] ${citation.name} · 摘录 ${citation.passage}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+              ],
+              if (message.classroomCoverage case final coverage?) ...[
+                const SizedBox(height: 8),
+                const Text('转录范围'),
+                if (coverage.latestSuccessfulAt case final time?)
+                  Text(
+                    '最新转写 ${two(time.toLocal().hour)}:${two(time.toLocal().minute)}:${two(time.toLocal().second)}',
+                  )
+                else
+                  const Text('本轮无可用转写'),
+                if (coverage.latestMayBeIncomplete) const Text('提问时还有录音未就绪'),
+                if (coverage.terminalGaps > 0)
+                  Text('已知缺口 ${coverage.terminalGaps} 段'),
+              ],
+              if (message.contextManifest case final budget?) ...[
+                Text(
+                  '输入估算：${budget.estimatedInput} / ${budget.inputLimit} Token',
+                ),
+                if (budget.historyOmitted > 0)
+                  Text('未带入 ${budget.historyOmitted} 轮旧对话'),
+                if (budget.imagesArchived + budget.documentsArchived > 0)
+                  Text(
+                    '历史附件 ${budget.imagesArchived + budget.documentsArchived} 份未发送原件',
+                  ),
+              ],
+              if (used != null && used.requests > 0)
+                Text('输入 ${used.input} · 输出 ${used.output} Token'),
+            ],
+          ),
         ),
       ),
     );

@@ -8,6 +8,7 @@ enum ReplyFailureKind {
   response,
   storage,
   scopeChanged,
+  contextLimit,
   service,
   unknown,
 }
@@ -38,6 +39,7 @@ class ReplyFailure {
     ReplyFailureKind.attachment => '当前模型不支持这类附件',
     ReplyFailureKind.response => '未收到完整回复，请重试',
     ReplyFailureKind.scopeChanged => '设置或项目权限已变化，请重新发送',
+    ReplyFailureKind.contextLimit => '本轮内容超出上限，请缩小引用范围或分次发送',
     ReplyFailureKind.storage => '无法保存本次回复，请重试',
     ReplyFailureKind.service => '服务暂不可用，请稍后重试',
     ReplyFailureKind.unknown => '生成失败，请重试',

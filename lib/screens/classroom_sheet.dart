@@ -60,6 +60,7 @@ class ClassroomViewState {
     this.canEditFiles = true,
     this.pinnedEvidence = false,
     this.canJoinLive = false,
+    this.latestReadyAt,
   });
 
   final ClassroomPhase phase;
@@ -67,6 +68,7 @@ class ClassroomViewState {
   final List<ClassroomFile> files;
   final String? error;
   final int pendingCount, gapCount;
+  final DateTime? latestReadyAt;
   final bool canStart, canEditFiles, modeEnabled, pinnedEvidence, canJoinLive;
 }
 
@@ -375,6 +377,16 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                                       ),
                                     ),
                                   ],
+                                  if (state.latestReadyAt case final latest?)
+                                    Padding(
+                                      padding: const EdgeInsets.only(top: 8),
+                                      child: Text(
+                                        '最新转写 ${_coverageClock(latest.toLocal())}',
+                                        style: prism.AppTextStyle.footnote.of(
+                                          context,
+                                        ),
+                                      ),
+                                    ),
                                   if (state.pendingCount > 0 ||
                                       state.gapCount > 0) ...[
                                     const SizedBox(height: 8),
@@ -773,3 +785,9 @@ class _EmptyCaption extends StatelessWidget {
     ),
   );
 }
+
+String _coverageClock(DateTime value) => [
+  value.hour,
+  value.minute,
+  value.second,
+].map((part) => part.toString().padLeft(2, '0')).join(':');

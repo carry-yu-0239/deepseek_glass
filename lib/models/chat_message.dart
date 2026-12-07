@@ -3,7 +3,10 @@ import 'dart:convert';
 import 'package:uuid/uuid.dart';
 
 import 'classroom.dart';
+import 'classroom_coverage.dart';
+import 'context_manifest.dart';
 import 'generation_settings.dart';
+import 'project_citation.dart';
 import 'reply_failure.dart';
 import 'request_evidence.dart';
 import 'sent_attachment.dart';
@@ -30,7 +33,10 @@ class ChatMessage {
     this.usage,
     this.classroomEvidence,
     this.requestEvidence,
+    this.contextManifest,
+    Iterable<ProjectCitation> projectCitations = const [],
     this.classroomInput,
+    this.classroomCoverage,
     this.workspaceSourceRevoked = false,
     this.isolatedFromClassroom = false,
     Map<String, String>? attachmentImages,
@@ -40,6 +46,7 @@ class ChatMessage {
   }) : id = id ?? const Uuid().v4(),
        versionId = versionId ?? const Uuid().v4(),
        previousReplies = List.unmodifiable(previousReplies),
+       projectCitations = List.unmodifiable(projectCitations),
        createdAt = createdAt ?? DateTime.now(),
        blocks = blocks ?? [],
        attachments = attachments ?? [],
@@ -67,7 +74,10 @@ class ChatMessage {
   DeepSeekUsage? usage;
   final String? classroomEvidence;
   final RequestEvidence? requestEvidence;
+  final ContextManifest? contextManifest;
+  final List<ProjectCitation> projectCitations;
   final ClassroomEvidenceBinding? classroomInput;
+  final ClassroomCoverage? classroomCoverage;
   final bool workspaceSourceRevoked;
 
   /// The client prepared this ordinary turn with a classroom-safe history.
@@ -128,7 +138,13 @@ class ChatMessage {
     if (usage != null) 'usage': usage!.toJson(),
     if (classroomEvidence != null) 'classroomEvidence': classroomEvidence,
     if (requestEvidence case final proof?) 'requestEvidence': proof.toJson(),
+    if (projectCitations.isNotEmpty)
+      'projectCitations': [for (final cite in projectCitations) cite.toJson()],
+    if (contextManifest case final manifest?)
+      'contextManifest': manifest.toJson(),
     if (classroomInput case final input?) 'classroomInput': input.toJson(),
+    if (classroomCoverage case final value?)
+      'classroomCoverage': value.toJson(),
     if (workspaceSourceRevoked) 'workspaceSourceRevoked': true,
     if (isolatedFromClassroom) 'isolatedFromClassroom': true,
   };
@@ -157,8 +173,17 @@ class ChatMessage {
       role: role,
       content: content,
       classroomEvidence: json['classroomEvidence'] as String?,
+      projectCitations: (json['projectCitations'] as List? ?? const []).map(
+        (entry) => ProjectCitation.fromJson(entry as Map),
+      ),
+      contextManifest: json['contextManifest'] is Map
+          ? ContextManifest.fromJson(json['contextManifest'] as Map)
+          : null,
       requestEvidence: json['requestEvidence'] is Map
           ? RequestEvidence.fromJson(json['requestEvidence'] as Map)
+          : null,
+      classroomCoverage: json['classroomCoverage'] is Map
+          ? ClassroomCoverage.fromJson(json['classroomCoverage'] as Map)
           : null,
       classroomInput: json['classroomInput'] is Map
           ? ClassroomEvidenceBinding.fromJson(json['classroomInput'] as Map)

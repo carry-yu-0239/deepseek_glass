@@ -415,8 +415,18 @@ class ClassroomStore {
     );
   });
 
-  Future<ClassroomSnapshot> importDocument(
-    String chatId,
+  static bool supportsDocumentExtraction(String extension, int bytes) {
+    final limit = const {'pdf', 'docx', 'pptx'}.contains(extension)
+        ? maxImportBytes
+        : _maxPlainBytes;
+    return supportedExtensions.contains(extension) &&
+        bytes > 0 &&
+        bytes <= limit;
+  }
+
+  /// Uses the same parser and size/ZIP guards without creating a classroom
+  /// record. Authorized project indexing can use the result in memory.
+  Future<({String name, List<String> chunks})> parseDocument(
     PlatformFile source,
   ) async {
     final name = source.name
@@ -461,6 +471,14 @@ class ClassroomStore {
     if (chunks.length > _maxChunksPerDocument) {
       throw const ClassroomException('资料段落过多，请拆分后再导入');
     }
+    return (name: name, chunks: List<String>.unmodifiable(chunks));
+  }
+
+  Future<ClassroomSnapshot> importDocument(
+    String chatId,
+    PlatformFile source,
+  ) async {
+    final (name: name, chunks: chunks) = await parseDocument(source);
     return _enqueue(() async {
       final target = await _path(chatId);
       final state = await _read(target, chatId);

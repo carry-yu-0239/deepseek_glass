@@ -87,7 +87,9 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('send-stop')));
     await tester.pumpAndSettle();
 
-    expect(sent.single, contains('wire-kept'));
+    expect(sent.single, contains('独立的早期回复'));
+    expect(sent.single, isNot(contains('wire-kept')));
+    expect(history.chat.messages.last.requestEvidence?.workspaceIds, {'kept'});
     expect(sent.single, contains('独立新问题'));
     expect(sent.single, isNot(contains('wire-removed')));
     expect(sent.single, isNot(contains('来自已撤销资料的正文')));

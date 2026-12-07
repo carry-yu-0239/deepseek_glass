@@ -31,6 +31,72 @@ Future<void> _waitFor(WidgetTester tester, bool Function() done) async {
 }
 
 void main() {
+  testWidgets(
+    'a picture offers a one-turn model switch without changing preferences',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(430, 844);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final root = Directory.systemTemp.createTempSync(
+        'glassseek-image-model-',
+      );
+      addTearDown(() => root.deleteSync(recursive: true));
+      DraftAssetStore assets() => DraftAssetStore(
+        supportDirectory: () async => root,
+        temporaryDirectory: () async => Directory('${root.path}/temp'),
+      );
+      await tester.runAsync(() async {
+        final file = File('${root.path}/sample.png')
+          ..writeAsBytesSync(
+            base64Decode(
+              'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jG90AAAAASUVORK5CYII=',
+            ),
+          );
+        final attachment = await assets().importFile(
+          'image-chat',
+          PlatformFile(
+            name: 'sample.png',
+            size: file.lengthSync(),
+            path: file.path,
+          ),
+        );
+        final store = LocalStore()
+          ..draftSnapshots = {
+            'image-chat': DraftSnapshot(attachments: [attachment]),
+          };
+        await store.saveApiKey('fixture');
+        await store.saveGenerationSettings(
+          const GenerationSettings(model: 'deepseek-v4-pro'),
+        );
+        await store.saveSessions([ChatSession(id: 'image-chat')], 'image-chat');
+      });
+      final models = <String>[];
+      await tester.pumpWidget(
+        buildGlassSeekApp(
+          liquidGlass: null,
+          draftAssetStore: assets(),
+          clientFactory: () => _Client([], models: models),
+        ),
+      );
+      final switcher = find.byKey(const ValueKey('composer-image-model'));
+      await _waitFor(tester, () => switcher.evaluate().isNotEmpty);
+      expect(find.text('图片需用 Flash · 切换本轮'), findsOneWidget);
+      await tester.tap(switcher);
+      await tester.pumpAndSettle();
+      expect(find.text('本轮 Flash'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('send-stop')));
+      await _waitFor(tester, () => models.isNotEmpty);
+      expect(models, ['deepseek-flash']);
+      final persisted = await tester.runAsync(
+        () => LocalStore().readGenerationSettings(),
+      );
+      expect(persisted?.model, 'deepseek-v4-pro');
+    },
+  );
+
   testWidgets('deleting a conversation preserves assets shared by a branch', (
     tester,
   ) async {
@@ -394,8 +460,9 @@ class _Picker extends FilePicker {
 }
 
 class _Client extends DeepSeekClient {
-  _Client(this.uploads);
+  _Client(this.uploads, {this.models});
   final List<String> uploads;
+  final List<String>? models;
   @override
   Future<Map<String, dynamic>> uploadFile({
     required String key,
@@ -405,9 +472,13 @@ class _Client extends DeepSeekClient {
     required bool image,
     Future<void>? abortTrigger,
   }) async {
-    uploads.add(await utf8.decoder.bind(bytes).join());
+    uploads.add(
+      await (image ? const Utf8Decoder(allowMalformed: true) : utf8.decoder)
+          .bind(bytes)
+          .join(),
+    );
     return {
-      'type': 'document',
+      'type': image ? 'image' : 'document',
       'source': {'type': 'file', 'file_id': 'fixture-${uploads.length}'},
     };
   }
@@ -425,6 +496,7 @@ class _Client extends DeepSeekClient {
     void Function(List<Map<String, dynamic>> blocks)? onProgress,
     void Function(String? reason)? onStop,
   }) async* {
+    models?.add(settings.model);
     yield '测试回复';
     onStop?.call('end_turn');
     onComplete?.call([
