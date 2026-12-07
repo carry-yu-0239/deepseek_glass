@@ -2,6 +2,7 @@ import 'package:deepseek_glass/main.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
 import 'package:deepseek_glass/models/generation_settings.dart';
 import 'package:deepseek_glass/storage/local_store.dart';
+import 'package:deepseek_glass/screens/history_sheet.dart';
 import 'package:deepseek_glass/ui/glass_controls.dart';
 import 'package:deepseek_glass/ui/prism_motion.dart';
 import 'package:flutter/widgets.dart';
@@ -37,6 +38,49 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
   }
+
+  testWidgets('undo restores history without committing a pending deletion', (
+    tester,
+  ) async {
+    phone(tester);
+    final store = _MotionStore();
+    await tester.pumpWidget(buildGlassSeekApp(liquidGlass: null, store: store));
+    await tester.pumpAndSettle();
+    final dock = find.byKey(const ValueKey('native-chat-dock'));
+    await tester.tap(
+      find.descendant(of: dock, matching: find.text('历史')).first,
+    );
+    await tester.pumpAndSettle();
+    final menu = tester
+        .widgetList<GlassActionMenu>(find.byType(GlassActionMenu))
+        .singleWhere(
+          (item) =>
+              item.buttonKey == const ValueKey('chat-options-motion-fixture'),
+        );
+    menu.items.singleWhere((item) => item.label == '删除').onPressed!();
+    await tester.pumpAndSettle();
+    final confirm = find.descendant(
+      of: find.byType(ConfirmDelete),
+      matching: find.text('删除'),
+    );
+    await tester.tap(confirm);
+    await tester.pumpAndSettle();
+    final undo = find.byKey(const ValueKey('undo-history-deletion'));
+    expect(undo, findsOneWidget);
+    expect(
+      find.byKey(const ValueKey('chat-options-motion-fixture')),
+      findsNothing,
+    );
+    await tester.tap(undo);
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(seconds: 6));
+    expect(
+      find.byKey(const ValueKey('chat-options-motion-fixture')),
+      findsOneWidget,
+    );
+    expect(find.text('植物观察'), findsOneWidget);
+    expect(undo, findsNothing);
+  });
 
   testWidgets(
     'native dock supports tap and drag without losing the composer draft',

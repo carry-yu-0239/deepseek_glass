@@ -172,6 +172,8 @@ void main() {
         await tester.tap(confirm);
         await Future<void>.delayed(const Duration(milliseconds: 80));
       });
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 6));
     }
 
     store.failNext = true;

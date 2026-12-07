@@ -4,6 +4,7 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../api/deepseek_client.dart';
 import '../models/usage.dart';
+import '../models/usage_budget.dart';
 import '../ui/glass_controls.dart';
 import '../ui/prism_motion.dart';
 
@@ -12,12 +13,16 @@ Future<void> showUsageSheet(
   required String apiKey,
   required Iterable<DeepSeekUsage> records,
   DeepSeekClient Function()? clientFactory,
+  double? dailyBudget,
+  Future<void> Function(double?)? onBudget,
 }) => prism.showFormSheet<void>(
   context: context,
   builder: (_) => UsageSheet(
     apiKey: apiKey,
     usage: DeepSeekUsage(records.expand((item) => item.records)),
     clientFactory: clientFactory,
+    dailyBudget: dailyBudget,
+    onBudget: onBudget,
   ),
 );
 
@@ -27,11 +32,15 @@ class UsageSheet extends StatefulWidget {
     required this.apiKey,
     required this.usage,
     this.clientFactory,
+    this.dailyBudget,
+    this.onBudget,
   });
 
   final String apiKey;
   final DeepSeekUsage usage;
   final DeepSeekClient Function()? clientFactory;
+  final double? dailyBudget;
+  final Future<void> Function(double?)? onBudget;
 
   @override
   State<UsageSheet> createState() => _UsageSheetState();
@@ -42,6 +51,36 @@ class _UsageSheetState extends State<UsageSheet> {
   DeepSeekBalance? _balance;
   String? _balanceError;
   var _loading = false;
+  late double? _dailyBudget = widget.dailyBudget;
+  late final _limit = TextEditingController(
+    text: _dailyBudget?.toStringAsFixed(2) ?? '',
+  );
+  bool _savingBudget = false;
+  String? _budgetError;
+
+  Future<void> _saveBudget() async {
+    final save = widget.onBudget;
+    if (save == null || _savingBudget) return;
+    final input = _limit.text.trim();
+    final next = input.isEmpty ? null : double.tryParse(input);
+    if (input.isNotEmpty &&
+        (next == null || !next.isFinite || next <= 0 || next > 100000)) {
+      setState(() => _budgetError = '请输入大于 0 的金额');
+      return;
+    }
+    setState(() {
+      _savingBudget = true;
+      _budgetError = null;
+    });
+    try {
+      await save(next);
+      if (mounted) setState(() => _dailyBudget = next);
+    } catch (_) {
+      if (mounted) setState(() => _budgetError = '无法保存提醒');
+    } finally {
+      if (mounted) setState(() => _savingBudget = false);
+    }
+  }
 
   @override
   void initState() {
@@ -79,12 +118,18 @@ class _UsageSheetState extends State<UsageSheet> {
   void dispose() {
     _client?.close();
     _client = null;
+    _limit.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
     final usage = widget.usage;
+    final budget = DailyUsageBudget.evaluate(
+      usage,
+      _dailyBudget,
+      day: DateTime.now(),
+    );
     final theme = prism.Theme.of(context).colorScheme;
     final style = prism.LiquidGlassStyle.menu(theme);
     final titleStyle = prism.AppTextStyle.title2.of(context, emphasized: true);
@@ -151,6 +196,51 @@ class _UsageSheetState extends State<UsageSheet> {
                   ],
                 ),
                 const SizedBox(height: 12),
+                if (widget.onBudget != null) ...[
+                  _group(
+                    context,
+                    style,
+                    headline: '每日用量提醒',
+                    action: ElasticControl(
+                      child: prism.TextButton(
+                        key: const ValueKey('save-usage-budget'),
+                        onPressed: _savingBudget ? null : _saveBudget,
+                        child: const Text('保存'),
+                      ),
+                    ),
+                    children: [
+                      prism.TextField(
+                        key: const ValueKey('daily-usage-limit'),
+                        controller: _limit,
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        decoration: const prism.InputDecoration(
+                          hintText: '人民币（元），留空关闭',
+                        ),
+                      ),
+                      if (_budgetError case final error?)
+                        Text(error, style: TextStyle(color: theme.error)),
+                      if (_dailyBudget case final limit?)
+                        _line(context, '提醒金额', '¥${limit.toStringAsFixed(2)}'),
+                      if (budget.cost case final cost?)
+                        _line(context, '今日已知 Token 费用', _displayCost(cost))
+                      else
+                        const Text('今日暂无可估费用'),
+                      if (budget.unknownRequests > 0)
+                        _line(
+                          context,
+                          '价格或用量不完整',
+                          '${budget.unknownRequests} 次',
+                        ),
+                      if (budget.state == BudgetState.reached)
+                        Text('今日已达到提醒金额', style: TextStyle(color: theme.error))
+                      else if (budget.state == BudgetState.possiblyReached)
+                        const Text('今日费用可能达到提醒金额'),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 _group(
                   context,
                   style,

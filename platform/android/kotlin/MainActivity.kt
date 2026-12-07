@@ -27,6 +27,7 @@ class MainActivity : FlutterActivity() {
     private val audioJobs = Executors.newSingleThreadExecutor()
     private val incoming = ArrayDeque<Map<String, Any>>()
     private var sessionToOpen: String? = null
+    private var messageLinkToOpen: String? = null
     private var classroom: ClassroomCapture? = null
     private var awaitingClassroom: MethodChannel.Result? = null
     private var awaitingClassroomOwner: ClassroomSpool.Owner? = null
@@ -129,6 +130,11 @@ class MainActivity : FlutterActivity() {
                 val session = sessionToOpen
                 sessionToOpen = null
                 result.success(session)
+            }
+            "takeMessageLink" -> {
+                val link = messageLinkToOpen
+                messageLinkToOpen = null
+                result.success(link)
             }
             "capturePhoto" -> camera.start(result)
             "pasteClipboardImage" -> pasteClipboardImage(result)
@@ -443,6 +449,13 @@ class MainActivity : FlutterActivity() {
         val intent = source ?: return
         try {
             when (intent.action) {
+                Intent.ACTION_VIEW -> {
+                    val link = intent.data
+                    if (link?.scheme == "glassseek" && link.host == "message") {
+                        messageLinkToOpen = link.toString().takeIf { it.length <= 512 }
+                        if (messageLinkToOpen != null) channel?.invokeMethod("messageLinkAvailable", null)
+                    }
+                }
                 GenerationService.OPEN -> {
                     sessionToOpen = intent.getStringExtra(GenerationService.SESSION)
                         ?.takeIf { it.isNotBlank() && it.length <= 160 }

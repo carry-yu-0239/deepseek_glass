@@ -9,7 +9,12 @@ import 'package:flutter/gestures.dart' show kPrimaryButton;
 import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart'
-    show TextCapitalization, SystemUiOverlayStyle, LogicalKeyboardKey;
+    show
+        TextCapitalization,
+        SystemUiOverlayStyle,
+        LogicalKeyboardKey,
+        Clipboard,
+        ClipboardData;
 import 'package:prism_ui/icons/icons.dart';
 import 'package:uuid/uuid.dart';
 
@@ -25,6 +30,7 @@ import 'api/request_history.dart';
 import 'api/request_policy.dart';
 import 'models/chat_message.dart';
 import 'models/message_quote.dart';
+import 'models/message_location_link.dart';
 import 'screens/message_quote_sheet.dart';
 import 'screens/draft_editor.dart';
 import 'ui/draft_text_history.dart';
@@ -60,6 +66,7 @@ import 'models/reply_failure.dart';
 import 'models/project_citation.dart';
 import 'models/request_evidence.dart';
 import 'models/usage.dart';
+import 'models/usage_budget.dart';
 import 'screens/settings_sheet.dart';
 import 'screens/generation_preferences_sheet.dart';
 import 'screens/generation_tasks_sheet.dart';
@@ -181,6 +188,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   void _observeAuxiliaryUsage(DeepSeekUsageRecord record) {
     if (!mounted || _storageUnavailable || _storageReadOnly) return;
     _store.usageLedger = _store.usageLedger.plus(DeepSeekUsage([record]));
+    _updateBudgetState();
     unawaited(_saveSafely());
   }
 
@@ -203,8 +211,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     return false;
   }
 
-  List<ChatSession> get _workspaceSessions =>
-      _sessions.where((s) => s.projectId == _activeSession.projectId).toList();
+  List<ChatSession> get _workspaceSessions => _sessions
+      .where(
+        (s) => s.projectId == _activeSession.projectId && !_deletionPending(s),
+      )
+      .toList();
   int get _attachmentCount => _files.length + _references.length;
   final _input = TextEditingController();
   final _scroll = ScrollController(keepScrollOffset: false);
@@ -234,9 +245,13 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       identical(_activeSession, session);
   String? _apiKey;
   final _runs = <String, _GenerationRun>{};
+  _PendingHistoryDeletion? _pendingHistoryDeletion;
+  bool _deletionPending(ChatSession owner) =>
+      identical(_pendingHistoryDeletion?.owner, owner);
   final _draftTextHistories = <String, DraftTextHistory>{};
   final _predictionMuted = <String>{};
   bool _editorOpen = false;
+  bool _readingFocus = false;
   final _drafts = <String, ({String text, List<PlatformFile> files})>{};
   _GenerationRun? get _activeRun => _runs[_activeSession.id];
   bool get _busy => _activeRun != null;
@@ -328,6 +343,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   }
 
   bool get _ready =>
+      !_deletionPending(_activeSession) &&
       !_editorOpen &&
       _historyMutationBarrier == null &&
       !_busy &&
@@ -344,10 +360,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       !_storageUnavailable;
   static const _images = {'jpg', 'jpeg', 'png', 'gif', 'webp'};
   static const _rich = {'pdf', 'doc', 'docx', 'ppt', 'pptx'};
+  double? _dailyBudget;
+  int _budgetRevision = 0;
+  BudgetState _budgetState = BudgetState.disabled;
   String? _error;
   late final _speech = widget.speech ?? DeepSeekSpeech();
   StreamSubscription<AndroidIncomingShare>? _shares;
-  StreamSubscription<String>? _openSession;
+  StreamSubscription<String>? _openSession, _openMessageLink;
+  MessageLocationLink? _queuedMessageLink;
   ChatSession? _recordingSession;
   bool _startingRecording = false;
   String? _requestedSession;
@@ -407,6 +427,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     }
     _shares = AndroidBridge.incoming.listen(_receiveShare);
     _openSession = AndroidBridge.openSession.listen(_openFromNotification);
+    _openMessageLink = AndroidBridge.messageLinks.listen(_openLocationLink);
     unawaited(
       _restore().then((_) async {
         if (!mounted) return;
@@ -417,6 +438,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         if (target != null) _requestedSession = target;
         _queuedShares.addAll(pending);
         _drainPendingNavigation();
+        unawaited(
+          AndroidBridge.takeMessageLink().then((link) {
+            if (link != null) _openLocationLink(link);
+          }),
+        );
       }),
     );
   }
@@ -425,6 +451,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     if (!mounted || !_canNavigate || _picking) return;
     final target = _requestedSession;
     if (target != null) _openFromNotification(target);
+    if (_queuedMessageLink case final link?)
+      _openLocationLink(link.uri.toString());
     final queued = List.of(_queuedShares);
     _queuedShares.clear();
     for (final share in queued) {
@@ -434,7 +462,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _refreshPredictions();
+    if (state == AppLifecycleState.resumed) {
+      _updateBudgetState();
+      _refreshPredictions();
+    }
     if (state == AppLifecycleState.hidden ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
@@ -688,6 +719,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         isCurrentSession(owner) &&
         key == _apiKey &&
         _settings.remotePredictionsEnabled &&
+        !_deletionPending(owner) &&
+        !_readingFocus &&
         !_predictionMuted.contains(owner.id) &&
         _nextContext[owner.id]?.isNotEmpty != true &&
         !owner.classroomMode &&
@@ -1052,6 +1085,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         _restoring = false;
       });
       _scheduleFollow();
+      unawaited(_loadDailyBudget());
       unawaited(_reconcileProjectDeletions());
     } catch (_) {
       if (mounted)
@@ -1724,6 +1758,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     bool authorized(AudioJob job) =>
         _hasClassroomOwner(job.classroomId) &&
         job.classroomId == session.id &&
+        !_deletionPending(session) &&
         isCurrentSession(session) &&
         session.classroomMode &&
         _classroomForeground &&
@@ -2699,6 +2734,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     bool projectUnchanged() =>
         mounted &&
         _sessions.contains(sendingSession) &&
+        !_deletionPending(sendingSession) &&
         !_storageReadOnly &&
         !_storageUnavailable &&
         credential == _apiKey &&
@@ -3441,6 +3477,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     final questionIndex = session.messages.length - (replaceTail ? 2 : 1);
     if (!mounted ||
         !_sessions.contains(session) ||
+        _deletionPending(session) ||
         _runs.containsKey(session.id) ||
         _projectPreparations.containsKey(session.id) ||
         !_requireProjectContext(session) ||
@@ -3806,6 +3843,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     };
     client.onUsage = (latest) {
       _store.usageLedger = _store.usageLedger.plus(latest);
+      _updateBudgetState();
       assistant.usage = previousUsage?.plus(latest) ?? latest;
       _dirtySessions.add(session.id);
     };
@@ -3909,6 +3947,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         );
         if (mounted && isCurrent() && _chatVisible) run.statusRevision.value++;
       });
+      final wireClock = Stopwatch()..start();
       await for (final part in client.streamReply(
         apiKey: key,
         history: history,
@@ -3924,7 +3963,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         onStop: (reason) => assistant.stopReason = reason,
       )) {
         if (!mounted || run.abort.isCompleted) break;
-        run.firstTextAt ??= run.watch.elapsed;
+        if (part.isNotEmpty && run.firstTextAt == null) {
+          run.firstTextAt = run.watch.elapsed;
+          assistant.firstResponseMs = wireClock.elapsedMilliseconds;
+        }
         run.phase = '正在生成';
         buffer.write(part);
         _dirtySessions.add(session.id);
@@ -4430,15 +4472,22 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     });
   }
 
-  DraftTextHistory _draftHistory() => _draftTextHistories.putIfAbsent(
-    _activeSession.id,
-    () => DraftTextHistory(
-      TextEditingValue(
-        text: _lastDraftText,
-        selection: TextSelection.collapsed(offset: _lastDraftText.length),
-      ),
-    ),
-  );
+  DraftTextHistory _draftHistory() {
+    final id = _activeSession.id;
+    final recent =
+        _draftTextHistories.remove(id) ??
+        DraftTextHistory(
+          TextEditingValue(
+            text: _lastDraftText,
+            selection: TextSelection.collapsed(offset: _lastDraftText.length),
+          ),
+        );
+    _draftTextHistories[id] = recent;
+    if (_draftTextHistories.length > 12) {
+      _draftTextHistories.remove(_draftTextHistories.keys.first)?.dispose();
+    }
+    return recent;
+  }
 
   void _changeDraftHistory({required bool redo}) {
     final history = _draftHistory();
@@ -4486,6 +4535,59 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         scheduleMicrotask(_drainPendingNavigation);
       }
     }
+  }
+
+  void _toggleReadingFocus() {
+    if (_messages.isEmpty || !_chatVisible || _recording || _startingRecording)
+      return;
+    final enabling = !_readingFocus;
+    if (enabling) {
+      _endComposerEditing();
+      _predictions.clear();
+    }
+    setState(() => _readingFocus = enabling);
+    if (!enabling) _measureComposer();
+    _scheduleFollow();
+  }
+
+  Future<void> _showDesktopCommands() async {
+    if (!_canNavigate || _editorOpen) return;
+    _endComposerEditing();
+    final actions = <(String, VoidCallback)>[
+      ('新对话', _newChat),
+      if (_ready) ('展开草稿', _openDraftEditor),
+      if (_messages.isNotEmpty) ('在对话中搜索', _searchConversation),
+      if (_messages.isNotEmpty)
+        (_readingFocus ? '退出专注阅读' : '专注阅读', _toggleReadingFocus),
+      ('生成任务', _showGenerationTasks),
+      ('打开定位链接', _pasteLocationLink),
+      ('设置', _configure),
+    ];
+    final index = await prism.showFormSheet<int>(
+      context: context,
+      builder: (context) => SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (prism.ScaffoldSurface.of(context).hasDragHandle)
+              const Center(child: prism.SheetDragHandle()),
+            Text('命令面板', style: prism.AppTextStyle.title2.of(context)),
+            for (final (i, entry) in actions.indexed)
+              ElasticControl(
+                child: prism.TextButton(
+                  onPressed: () => Navigator.pop(context, i),
+                  child: Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: Text(entry.$1),
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+    if (mounted && index != null && _canNavigate) actions[index].$2();
   }
 
   void _toggleDraftPrediction() {
@@ -4580,7 +4682,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     bool remember = true,
     bool committedHistoryWrite = false,
   }) {
-    if (identical(session, _activeSession) ||
+    if (_deletionPending(session) ||
+        identical(session, _activeSession) ||
         !(committedHistoryWrite
             ? _canNavigateDuringHistoryWrite
             : _canNavigate))
@@ -4610,6 +4713,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     _runs[session.id]?.syncDisplay();
     setState(() {
       _activeSession = session;
+      _readingFocus = false;
       _error = _sendErrors[session.id];
       _restoringDraft = true;
       _input.text = draft?.text ?? '';
@@ -4677,7 +4781,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   }
 
   Future<void> _removeSession(ChatSession session) async {
-    if (!_canNavigate || _storageReadOnly || _historyMutationBarrier != null)
+    if (!_canNavigate ||
+        _storageReadOnly ||
+        _historyMutationBarrier != null ||
+        _pendingHistoryDeletion != null)
       return;
     if (_runs.containsKey(session.id) ||
         _uploads.containsKey(session.id) ||
@@ -4697,8 +4804,40 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         (_runs.containsKey(session.id) ||
             _uploads.containsKey(session.id) ||
             _dictations.containsKey(session.id) ||
-            _projectPreparations.containsKey(session.id)))
+            _projectPreparations.containsKey(session.id)) ||
+        _pendingHistoryDeletion != null ||
+        !_sessions.contains(session))
       return;
+    final pending = _PendingHistoryDeletion(session);
+    if (isCurrentSession(session)) {
+      _endComposerEditing();
+      _predictions.clear();
+      if (_speaking != null) {
+        _speechEpoch++;
+        _speaking = null;
+        unawaited(_speech.stopSpeaking().catchError((Object _) {}));
+      }
+    }
+    _classroomManualResume.remove(session.id);
+    _classroomQueue.cancelUploads(session.id);
+    setState(() => _pendingHistoryDeletion = pending);
+    if (_classroomRecordingSession?.id == session.id)
+      unawaited(_pauseClassroom());
+    try {
+      if (!await pending.decision.future || !mounted) return;
+      while (mounted && _historyMutationBarrier != null) {
+        await _historyMutationBarrier!.future;
+      }
+      if (mounted) await _commitHistoryDeletion(session);
+    } finally {
+      pending.dispose();
+      if (mounted && identical(_pendingHistoryDeletion, pending)) {
+        setState(() => _pendingHistoryDeletion = null);
+      }
+    }
+  }
+
+  Future<void> _commitHistoryDeletion(ChatSession session) async {
     if (_classroomRecordingSession?.id == session.id) await _pauseClassroom();
     // The last owner may intentionally delete the classroom. Removing one
     // branch must not discard captured audio belonging to a shared classroom.
@@ -4854,6 +4993,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         !_canNavigate ||
         _storageReadOnly ||
         !_sessions.contains(session) ||
+        _deletionPending(session) ||
         _historyMutationBarrier != null) {
       throw StateError('对话暂时不可修改');
     }
@@ -5079,11 +5219,48 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       _insertDraftText(value);
   }
 
+  Future<void> _loadDailyBudget() async {
+    final revision = _budgetRevision;
+    try {
+      final value = await _store.readDailyUsageBudget();
+      if (mounted && revision == _budgetRevision && value != _dailyBudget) {
+        setState(() {
+          _dailyBudget = value;
+          _budgetState = _currentBudgetState();
+        });
+      }
+    } catch (_) {
+      // A reminder preference never delays or locks access to chat history.
+    }
+  }
+
+  BudgetState _currentBudgetState() => DailyUsageBudget.evaluate(
+    _store.usageLedger,
+    _dailyBudget,
+    day: DateTime.now(),
+  ).state;
+
+  void _updateBudgetState() {
+    if (!mounted) return;
+    final current = _currentBudgetState();
+    if (current != _budgetState) setState(() => _budgetState = current);
+  }
+
   void _showUsage() {
     unawaited(
       showUsageSheet(
         context,
         apiKey: _apiKey ?? '',
+        dailyBudget: _dailyBudget,
+        onBudget: (limit) async {
+          _budgetRevision++;
+          await _store.saveDailyUsageBudget(limit);
+          if (!mounted) return;
+          setState(() {
+            _dailyBudget = limit;
+            _budgetState = _currentBudgetState();
+          });
+        },
         records: [
           _store.usageLedger,
           ..._sessions
@@ -5095,6 +5272,89 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     );
   }
 
+  Future<void> _copyLocationLink(ChatSession owner, ChatMessage message) async {
+    if (!owner.messages.contains(message)) return;
+    final link = MessageLocationLink(owner.id, message.id, message.versionId);
+    if (MessageLocationLink.parse(link.uri.toString()) == null) return;
+    await Clipboard.setData(ClipboardData(text: link.uri.toString()));
+  }
+
+  Future<void> _pasteLocationLink() async {
+    if (!_canNavigate) return;
+    _endComposerEditing();
+    final clip = await Clipboard.getData(Clipboard.kTextPlain);
+    if (!mounted) return;
+    final text = clip?.text;
+    if (text == null || MessageLocationLink.parse(text) == null) {
+      _setSendError(_activeSession, '剪贴板没有可用的对话定位链接');
+      return;
+    }
+    _openLocationLink(text);
+  }
+
+  void _openLocationLink(String raw) {
+    if (!mounted) return;
+    final link = MessageLocationLink.parse(raw);
+    if (link == null) return;
+    if (!_canNavigate) {
+      _queuedMessageLink = link;
+      return;
+    }
+    _queuedMessageLink = null;
+    final owner = _sessions
+        .where((item) => item.id == link.sessionId && !_deletionPending(item))
+        .firstOrNull;
+    final message = owner == null ? null : link.resolve(owner);
+    if (message == null || owner == null) {
+      _setSendError(_activeSession, '对话或原回复版本已不存在');
+      return;
+    }
+    FocusManager.instance.primaryFocus?.unfocus();
+    _activate(owner);
+    if (!isCurrentSession(owner)) return;
+    _showConversation();
+    if (message.content.isEmpty) {
+      if (message.attachments.isEmpty) return;
+      _moveSearchHit([
+        HistoryHit(
+          ContentAnchor(
+            messageId: message.id,
+            revision: message.versionId,
+            start: 0,
+            end: 0,
+            attachment: message.attachments.first,
+          ),
+          '',
+          '',
+          '',
+        ),
+      ], 0);
+      return;
+    }
+    final offset = link.offset;
+    final start = message.content.codeUnitAt(offset);
+    final end =
+        offset +
+        (start >= 0xd800 &&
+                start <= 0xdbff &&
+                offset + 1 < message.content.length
+            ? 2
+            : 1);
+    _moveSearchHit([
+      HistoryHit(
+        ContentAnchor(
+          messageId: message.id,
+          revision: message.versionId,
+          start: offset,
+          end: end,
+        ),
+        '',
+        '',
+        '',
+      ),
+    ], 0);
+  }
+
   void _openFromNotification(String id) {
     if (!mounted) return;
     if (!_canNavigate) {
@@ -5103,7 +5363,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     }
     _requestedSession = null;
     final session = _sessions
-        .where((candidate) => candidate.id == id)
+        .where(
+          (candidate) => candidate.id == id && !_deletionPending(candidate),
+        )
         .firstOrNull;
     if (session != null) {
       _activate(session);
@@ -5351,7 +5613,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   }
 
   Future<void> _readAloud(ChatMessage message) async {
-    if (_classroomRecordingSession != null) return;
+    if (_classroomRecordingSession != null || _deletionPending(_activeSession))
+      return;
     final index = _messages.indexOf(message);
     if (!canReplayClassroomSafeTurn(_messages, index - 1) ||
         !_policyFor(_activeSession).allowsReplay(_messages, index - 1)) {
@@ -5378,6 +5641,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
 
   @override
   void dispose() {
+    _pendingHistoryDeletion?.dispose();
     for (final task in _deferredSends.values) {
       task.revoke();
     }
@@ -5405,6 +5669,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     _classroomWait?.useExisting();
     _shares?.cancel();
     _openSession?.cancel();
+    _openMessageLink?.cancel();
     if (_recording || _startingRecording) {
       unawaited(_speech.cancelRecording().catchError((Object _) {}));
     }
@@ -5463,8 +5728,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         _scheduleFollow();
       }
     }
-    final showDock = phone && MediaQuery.viewInsetsOf(context).bottom == 0;
-    return PopScope<void>(
+    final showDock =
+        phone && !_readingFocus && MediaQuery.viewInsetsOf(context).bottom == 0;
+    final composerInset = _readingFocus ? 0.0 : _composerHeight;
+    final page = PopScope<void>(
       canPop: !phone || _phoneTab == 1,
       onPopInvokedWithResult: (didPop, _) {
         if (!didPop && phone && _phoneTab != 1) _selectPhoneTab(1);
@@ -5497,7 +5764,17 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                         child: Row(
                           mainAxisSize: MainAxisSize.min,
                           children: [
-                            GlassToolGroup(children: _barActions(phone)),
+                            if (_readingFocus)
+                              GlassIconAction(
+                                buttonKey: const ValueKey(
+                                  'leave-reading-focus',
+                                ),
+                                tooltip: '退出专注阅读',
+                                icon: const GlyphIcon(Glyphs.close),
+                                onPressed: _toggleReadingFocus,
+                              )
+                            else
+                              GlassToolGroup(children: _barActions(phone)),
                             const SizedBox(width: 4),
                             GlassActionMenu(
                               buttonKey: const ValueKey('chat-more'),
@@ -5527,6 +5804,23 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                         : '暂停提示词预测',
                                     glyph: ChatGlyphs.sparkle,
                                     onPressed: _toggleDraftPrediction,
+                                  ),
+                                if (!phone)
+                                  prism.PopupMenuItem(
+                                    label: '命令面板',
+                                    glyph: ChatGlyphs.context,
+                                    onPressed: _showDesktopCommands,
+                                  ),
+                                prism.PopupMenuItem(
+                                  label: '打开定位链接',
+                                  glyph: ChatGlyphs.reference,
+                                  onPressed: _pasteLocationLink,
+                                ),
+                                if (_messages.isNotEmpty && visible)
+                                  prism.PopupMenuItem(
+                                    label: _readingFocus ? '退出专注阅读' : '专注阅读',
+                                    glyph: ChatGlyphs.reference,
+                                    onPressed: _toggleReadingFocus,
                                   ),
                                 if (_messages.isNotEmpty)
                                   prism.PopupMenuItem(
@@ -5656,7 +5950,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                                           18,
                                                           12,
                                                           18,
-                                                          _composerHeight + 24,
+                                                          composerInset + 24,
                                                         ),
                                                     itemCount: _messages.length,
                                                     itemBuilder: (_, i) {
@@ -5708,6 +6002,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                                                   message,
                                                                 )
                                                               : null,
+                                                          onCopyLocation: () =>
+                                                              _copyLocationLink(
+                                                                ownerSession,
+                                                                message,
+                                                              ),
                                                           onOpenQuote:
                                                               _showQuotedMessage,
                                                           quoteAvailable:
@@ -5891,12 +6190,12 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                     ),
                                   ),
                                   Positioned(
-                                    bottom: _composerHeight + 16,
+                                    bottom: composerInset + 16,
                                     left: 18,
                                     child: _searchNavigation(),
                                   ),
                                   Positioned(
-                                    bottom: _composerHeight + 16,
+                                    bottom: composerInset + 16,
                                     right: 18,
                                     child: ValueListenableBuilder<bool>(
                                       valueListenable: _showLatest,
@@ -5909,70 +6208,95 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                             ),
                                     ),
                                   ),
-                                  Positioned(
-                                    bottom: 8,
-                                    left: 0,
-                                    right: 0,
-                                    child:
-                                        NotificationListener<
-                                          SizeChangedLayoutNotification
-                                        >(
-                                          onNotification: (_) {
-                                            _measureComposer();
-                                            return false;
-                                          },
-                                          child: SizeChangedLayoutNotifier(
-                                            child: Column(
-                                              key: _composerKey,
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                prism.AnimatedEntries(
-                                                  children: [
-                                                    if (_error != null)
-                                                      Padding(
-                                                        key: const ValueKey(
-                                                          'chat-error',
+                                  if (!_readingFocus)
+                                    Positioned(
+                                      bottom: 8,
+                                      left: 0,
+                                      right: 0,
+                                      child:
+                                          NotificationListener<
+                                            SizeChangedLayoutNotification
+                                          >(
+                                            onNotification: (_) {
+                                              _measureComposer();
+                                              return false;
+                                            },
+                                            child: SizeChangedLayoutNotifier(
+                                              child: Column(
+                                                key: _composerKey,
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  prism.AnimatedEntries(
+                                                    children: [
+                                                      if (_budgetState ==
+                                                              BudgetState
+                                                                  .reached ||
+                                                          _budgetState ==
+                                                              BudgetState
+                                                                  .possiblyReached)
+                                                        Align(
+                                                          key: const ValueKey(
+                                                            'daily-budget-reminder',
+                                                          ),
+                                                          alignment:
+                                                              AlignmentDirectional
+                                                                  .centerEnd,
+                                                          child: GlassChip(
+                                                            label:
+                                                                _budgetState ==
+                                                                    BudgetState
+                                                                        .reached
+                                                                ? '今日用量已达提醒金额'
+                                                                : '今日用量可能达提醒金额',
+                                                            glass: glass,
+                                                            onTap: _showUsage,
+                                                          ),
                                                         ),
-                                                        padding:
-                                                            const EdgeInsets.fromLTRB(
-                                                              18,
-                                                              0,
-                                                              18,
-                                                              8,
-                                                            ),
-                                                        child: Text(
-                                                          _error!,
-                                                          style: prism
-                                                              .AppTextStyle
-                                                              .footnote
-                                                              .of(context)
-                                                              .copyWith(
-                                                                color: scheme
-                                                                    .error,
+                                                      if (_error != null)
+                                                        Padding(
+                                                          key: const ValueKey(
+                                                            'chat-error',
+                                                          ),
+                                                          padding:
+                                                              const EdgeInsets.fromLTRB(
+                                                                18,
+                                                                0,
+                                                                18,
+                                                                8,
                                                               ),
+                                                          child: Text(
+                                                            _error!,
+                                                            style: prism
+                                                                .AppTextStyle
+                                                                .footnote
+                                                                .of(context)
+                                                                .copyWith(
+                                                                  color: scheme
+                                                                      .error,
+                                                                ),
+                                                          ),
                                                         ),
-                                                      ),
-                                                  ],
-                                                ),
-                                                if (_storageReadOnly ||
-                                                    _storageUnavailable)
-                                                  _historyRecoveryNotice(
-                                                    context,
-                                                    glass,
-                                                  )
-                                                else
-                                                  TextFieldTapRegion(
-                                                    child: _composer(
+                                                    ],
+                                                  ),
+                                                  if (_storageReadOnly ||
+                                                      _storageUnavailable)
+                                                    _historyRecoveryNotice(
                                                       context,
                                                       glass,
-                                                      scheme,
+                                                    )
+                                                  else
+                                                    TextFieldTapRegion(
+                                                      child: _composer(
+                                                        context,
+                                                        glass,
+                                                        scheme,
+                                                      ),
                                                     ),
-                                                  ),
-                                              ],
+                                                ],
+                                              ),
                                             ),
                                           ),
-                                        ),
-                                  ),
+                                    ),
                                 ],
                               ),
                             ),
@@ -5990,6 +6314,18 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                 : _settingsPanel(inline: true),
                           ),
                         ),
+                        if (_pendingHistoryDeletion case final pending?
+                            when !pending.decision.isCompleted)
+                          Positioned(
+                            right: 18,
+                            bottom: inset + 12,
+                            child: GlassChip(
+                              key: const ValueKey('undo-history-deletion'),
+                              label: '撤销删除',
+                              glass: glass,
+                              onTap: pending.cancel,
+                            ),
+                          ),
                         if (phone)
                           Positioned(
                             left: 0,
@@ -6010,6 +6346,20 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           ),
         ),
       ),
+    );
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(
+          LogicalKeyboardKey.keyP,
+          control: true,
+          shift: true,
+        ): _showDesktopCommands,
+        const SingleActivator(LogicalKeyboardKey.keyP, meta: true, shift: true):
+            _showDesktopCommands,
+        if (_readingFocus)
+          const SingleActivator(LogicalKeyboardKey.escape): _toggleReadingFocus,
+      },
+      child: page,
     );
   }
 
@@ -6929,6 +7279,25 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       ),
     ),
   );
+}
+
+class _PendingHistoryDeletion {
+  _PendingHistoryDeletion(this.owner) {
+    _timer = Timer(const Duration(seconds: 5), () {
+      if (!decision.isCompleted) decision.complete(true);
+    });
+  }
+
+  final ChatSession owner;
+  final decision = Completer<bool>();
+  late final Timer _timer;
+
+  void cancel() {
+    _timer.cancel();
+    if (!decision.isCompleted) decision.complete(false);
+  }
+
+  void dispose() => cancel();
 }
 
 class _DeferredSend {

@@ -2,6 +2,8 @@ import 'package:deepseek_glass/main.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
 import 'package:deepseek_glass/models/draft_snapshot.dart';
 import 'package:deepseek_glass/models/reading_anchor.dart';
+import 'package:deepseek_glass/models/message_location_link.dart';
+import 'package:flutter/services.dart';
 import 'package:deepseek_glass/ui/rich_reply.dart';
 import 'package:deepseek_glass/storage/local_store.dart';
 import 'package:flutter/widgets.dart';
@@ -251,6 +253,14 @@ void main() {
     await tester.tap(find.byKey(const ValueKey('draft-editor-redo')));
     await tester.pumpAndSettle();
     expect(field.controller!.text, formatted);
+    await tester.tap(find.byKey(const ValueKey('draft-quick-templates')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('概念讲解'));
+    await tester.pumpAndSettle();
+    expect(field.controller!.text, contains('请用通俗语言解释'));
+    await tester.tap(find.byKey(const ValueKey('draft-editor-undo')));
+    await tester.pumpAndSettle();
+    expect(field.controller!.text, formatted);
     await tester.tap(find.byKey(const ValueKey('draft-editor-done')));
     await tester.pumpAndSettle();
     final composer = tester.widget<prism.TextField>(input);
@@ -258,6 +268,125 @@ void main() {
     expect(composer.focusNode!.hasFocus, isFalse);
     expect(tester.takeException(), isNull);
   });
+  testWidgets(
+    'reading focus hides the composer and restores the unsent draft',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(440, 850);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final chat = ChatSession(
+        id: 'focus-chat',
+        name: '阅读测试',
+        messages: [ChatMessage(role: 'user', content: '正常的历史消息')],
+      );
+      await tester.pumpWidget(
+        buildGlassSeekApp(liquidGlass: null, store: _FixtureStore([chat])),
+      );
+      await tester.pumpAndSettle();
+      final input = find.byKey(const ValueKey('composer-input'));
+      await tester.enterText(input, '暂时不发');
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('chat-more')));
+      await tester.pumpAndSettle();
+      final focus = find.text('专注阅读');
+      await tester.ensureVisible(focus);
+      await tester.tap(focus);
+      await tester.pumpAndSettle();
+      expect(input, findsNothing);
+      expect(find.text('正常的历史消息'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('leave-reading-focus')));
+      await tester.pumpAndSettle();
+      final field = tester.widget<prism.TextField>(input);
+      expect(field.controller!.text, '暂时不发');
+      expect(field.focusNode!.hasFocus, isFalse);
+    },
+  );
+  test(
+    'opaque links reject other schemes, paths, and replaced reply revisions',
+    () {
+      final turn = ChatMessage(
+        id: 'q1',
+        versionId: 'r2',
+        role: 'user',
+        content: 'a😀b',
+      );
+      final chat = ChatSession(id: 'chat', messages: [turn]);
+      final link = MessageLocationLink('chat', 'q1', 'r2', offset: 1);
+      expect(
+        MessageLocationLink.parse(link.uri.toString())?.resolve(chat),
+        same(turn),
+      );
+      expect(
+        const MessageLocationLink('chat', 'q1', 'r2', offset: 2).resolve(chat),
+        isNull,
+      );
+      expect(
+        const MessageLocationLink('chat', 'q1', 'r1').resolve(chat),
+        isNull,
+      );
+      expect(MessageLocationLink.parse('https://message/chat/q1?v=r2'), isNull);
+      expect(
+        MessageLocationLink.parse('glassseek://message/chat/q1?v=r2&send=1'),
+        isNull,
+      );
+    },
+  );
+
+  testWidgets(
+    'opening a local message link centers a nonrecent bubble without sending',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1050, 800);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final clip = const MessageLocationLink(
+        'link-chat',
+        'link-3',
+        'fixed',
+      ).uri.toString();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+            SystemChannels.platform,
+            (call) async =>
+                call.method == 'Clipboard.getData' ? {'text': clip} : null,
+          );
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      final chat = ChatSession(
+        id: 'link-chat',
+        name: '可链接笔记',
+        messages: [
+          for (var i = 0; i < 70; i++)
+            ChatMessage(
+              id: 'link-$i',
+              versionId: 'fixed',
+              role: 'user',
+              content: '第$i段说明。${'材料。' * 32}',
+            ),
+        ],
+      );
+      await tester.pumpWidget(
+        buildGlassSeekApp(liquidGlass: null, store: _FixtureStore([chat])),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('chat-more')));
+      await tester.pumpAndSettle();
+      final action = find.text('打开定位链接');
+      await tester.ensureVisible(action);
+      await tester.tap(action);
+      await tester.pumpAndSettle();
+      final target = find.byKey(const ValueKey('active-history-question-hit'));
+      expect(
+        tester.widget<Text>(target).textSpan!.toPlainText(),
+        startsWith('第3段'),
+      );
+      expect(chat.messages, hasLength(70));
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
 
 class _FixtureStore extends LocalStore {

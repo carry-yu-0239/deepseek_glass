@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/widgets.dart';
 import 'package:prism_ui/icons/icons.dart';
@@ -69,6 +71,218 @@ class ClassroomViewState {
   final bool canStart, canEditFiles, modeEnabled, pinnedEvidence, canJoinLive;
 }
 
+typedef ClassroomIndexEntry = ({String label, ClassroomSnippet source});
+
+String _localClock(DateTime instant) {
+  final local = instant.toLocal();
+  return '${local.hour.toString().padLeft(2, '0')}:${local.minute.toString().padLeft(2, '0')}';
+}
+
+/// Local-only index. Time entries point to recorded snippets, and terms
+/// are literal tokens occurring in the available transcript or documents.
+List<ClassroomIndexEntry> classroomIndex(
+  ClassroomViewState state, {
+  bool terms = false,
+  String query = '',
+}) {
+  final all = [
+    ...state.snippets,
+    for (final file in state.files) ...file.snippets,
+  ];
+  final target = query.trim().toLowerCase();
+  if (target.isNotEmpty) {
+    return [
+      for (final snippet
+          in all
+              .where(
+                (item) =>
+                    item.text.toLowerCase().contains(target) ||
+                    item.id.toLowerCase().contains(target) ||
+                    (item.displayLabel?.toLowerCase().contains(target) ??
+                        false) ||
+                    (item.id.startsWith('C') && _localClock(item.at) == target),
+              )
+              .take(100))
+        (
+          label:
+              snippet.displayLabel ??
+              '${snippet.approximateTime ? '约 ' : ''}${_localClock(snippet.at)}',
+          source: snippet,
+        ),
+    ];
+  }
+  if (!terms) {
+    final starts = <int, ClassroomSnippet>{};
+    for (final item in state.snippets) {
+      final bucket =
+          item.at.millisecondsSinceEpoch ~/
+          const Duration(minutes: 5).inMilliseconds;
+      final previous = starts[bucket];
+      if (previous == null || item.at.isBefore(previous.at))
+        starts[bucket] = item;
+    }
+    return [
+      for (final key in starts.keys.toList()..sort())
+        (
+          label:
+              '${starts[key]!.approximateTime ? '约 ' : ''}${_localClock(starts[key]!.at)}',
+          source: starts[key]!,
+        ),
+      for (final file in state.files)
+        if (file.snippets.isNotEmpty)
+          (label: file.title, source: file.snippets.first),
+    ];
+  }
+  final tokens = <String, (String, ClassroomSnippet, int)>{};
+  final termPattern = RegExp(
+    r'[A-Za-z][A-Za-z0-9_+-]{1,30}|[「“《]([^」”》\n]{2,14})[」”》]',
+  );
+  for (final snippet in all) {
+    final seen = <String>{};
+    final scan = snippet.text.length > 4000
+        ? snippet.text.substring(0, 4000)
+        : snippet.text;
+    for (final match in termPattern.allMatches(scan)) {
+      final label = match.group(1) ?? match[0]!;
+      final key = label.toLowerCase();
+      if (const {
+            'the',
+            'and',
+            'for',
+            'you',
+            'with',
+            'that',
+            'this',
+            'is',
+            'of',
+            'to',
+            'in',
+          }.contains(key) ||
+          !seen.add(key) ||
+          tokens.length >= 1600 && !tokens.containsKey(key))
+        continue;
+      final previous = tokens[key];
+      tokens[key] = (
+        previous?.$1 ?? label,
+        previous?.$2 ?? snippet,
+        (previous?.$3 ?? 0) + 1,
+      );
+    }
+  }
+  final ordered = tokens.values.toList()
+    ..sort(
+      (a, b) => a.$3 != b.$3 ? b.$3.compareTo(a.$3) : a.$1.compareTo(b.$1),
+    );
+  return [
+    for (final item in ordered.take(45)) (label: item.$1, source: item.$2),
+  ];
+}
+
+class _ClassroomIndexSheet extends StatefulWidget {
+  const _ClassroomIndexSheet(this.snapshot);
+  final ClassroomViewState snapshot;
+  @override
+  State<_ClassroomIndexSheet> createState() => _ClassroomIndexSheetState();
+}
+
+class _ClassroomIndexSheetState extends State<_ClassroomIndexSheet> {
+  bool _terms = false;
+  String _query = '';
+  Timer? _timer;
+  late List<ClassroomIndexEntry> _items = classroomIndex(widget.snapshot);
+  void _update({String? query, bool? terms}) {
+    if (!mounted) return;
+    setState(() {
+      _query = query ?? _query;
+      _terms = terms ?? _terms;
+      _items = classroomIndex(widget.snapshot, terms: _terms, query: _query);
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => SizedBox(
+    height: (MediaQuery.sizeOf(context).height * .67)
+        .clamp(180, 560)
+        .toDouble(),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (prism.ScaffoldSurface.of(context).hasDragHandle)
+          const Center(child: prism.SheetDragHandle()),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(16, 7, 16, 10),
+          child: Text('课堂索引', style: prism.AppTextStyle.title2.of(context)),
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 15),
+          child: prism.SearchField(
+            hintText: '搜索原文、时间或片段编号',
+            onChanged: (query) {
+              _timer?.cancel();
+              _timer = Timer(
+                const Duration(milliseconds: 220),
+                () => _update(query: query),
+              );
+            },
+          ),
+        ),
+        if (_query.trim().isEmpty)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(15, 6, 15, 5),
+            child: GlassChoices<bool>(
+              choices: const [(false, '目录'), (true, '术语')],
+              value: _terms,
+              onChanged: (value) => _update(terms: value),
+            ),
+          ),
+        if (_items.isEmpty)
+          const Padding(padding: EdgeInsets.all(16), child: Text('没有匹配的原文'))
+        else
+          Expanded(
+            child: ListView.builder(
+              padding: const EdgeInsets.symmetric(horizontal: 13),
+              itemCount: _items.length,
+              itemBuilder: (context, i) {
+                final entry = _items[i];
+                return prism.PressSurface(
+                  key: ValueKey((
+                    'classroom-nav',
+                    entry.source.id,
+                    entry.label,
+                  )),
+                  shape: prism.AppShape.md,
+                  fill: prism.Colors.transparent,
+                  padding: const EdgeInsets.all(10),
+                  onPressed: () => Navigator.pop(context, entry.source.id),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        entry.label,
+                        style: prism.AppTextStyle.headline.of(context),
+                      ),
+                      Text(
+                        entry.source.text,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ],
+                  ),
+                );
+              },
+            ),
+          ),
+      ],
+    ),
+  );
+}
+
 Future<void> showClassroom(
   BuildContext context, {
   required ValueListenable<ClassroomViewState> state,
@@ -131,6 +345,15 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
   late final _quotes = widget.initialQuotes.toList();
   String? _actionError;
   String? _inspectedFileId;
+  String? _focusSnippetId;
+
+  Future<void> _openIndex(ClassroomViewState state) async {
+    final id = await prism.showFormSheet<String>(
+      context: context,
+      builder: (_) => _ClassroomIndexSheet(state),
+    );
+    if (mounted && id != null) setState(() => _focusSnippetId = id);
+  }
 
   Future<void> _perform(
     Future<void> Function() action, {
@@ -198,6 +421,13 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
           final inspected = state.files
               .where((f) => f.id == _inspectedFileId)
               .firstOrNull;
+          final focusId = _focusSnippetId;
+          final focus = focusId == null
+              ? null
+              : [
+                  ...state.snippets,
+                  for (final file in state.files) ...file.snippets,
+                ].where((item) => item.id == focusId).firstOrNull;
           final active = state.phase == ClassroomPhase.recording;
           final intermediate =
               _recordPending ||
@@ -223,19 +453,26 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                   padding: const EdgeInsets.fromLTRB(18, 10, 11, 5),
                   child: Row(
                     children: [
-                      if (inspected != null) ...[
+                      if (inspected != null || focusId != null) ...[
                         GlassIconAction(
                           buttonKey: const ValueKey('classroom-inspector-back'),
                           tooltip: '返回课堂资料',
                           icon: const GlyphIcon(Glyphs.chevronBack),
-                          onPressed: () =>
-                              setState(() => _inspectedFileId = null),
+                          onPressed: () => setState(() {
+                            if (_focusSnippetId != null) {
+                              _focusSnippetId = null;
+                            } else {
+                              _inspectedFileId = null;
+                            }
+                          }),
                         ),
                         const SizedBox(width: 8),
                       ],
                       Expanded(
                         child: Text(
-                          inspected?.title ?? '课堂',
+                          focusId != null
+                              ? '原文 · $focusId'
+                              : inspected?.title ?? '课堂',
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: prism.AppTextStyle.title2.of(context),
@@ -250,6 +487,18 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                               ? null
                               : () => _perform(widget.onStop, error: '无法停止转写'),
                         ),
+                      if (focusId == null &&
+                          inspected == null &&
+                          (state.snippets.isNotEmpty ||
+                              state.files.any(
+                                (file) => file.snippets.isNotEmpty,
+                              )))
+                        GlassIconAction(
+                          buttonKey: const ValueKey('open-classroom-index'),
+                          tooltip: '目录与术语',
+                          icon: const GlyphIcon(ChatGlyphs.context),
+                          onPressed: () => _openIndex(state),
+                        ),
                       GlassIconAction(
                         buttonKey: const ValueKey('close-classroom'),
                         tooltip: '关闭',
@@ -262,12 +511,25 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                 Expanded(
                   child: CustomScrollView(
                     key: PageStorageKey(
-                      inspected == null
+                      focusId != null
+                          ? 'classroom-focus-$focusId'
+                          : inspected == null
                           ? 'classroom-${_section.name}'
                           : 'classroom-inspector-${inspected.id}',
                     ),
                     slivers: [
-                      if (inspected != null) ...[
+                      if (focusId != null) ...[
+                        if (focus == null)
+                          const SliverToBoxAdapter(
+                            child: _EmptyCaption(text: '来源已移除'),
+                          )
+                        else
+                          _snippetList(
+                            [focus],
+                            newestFirst: false,
+                            canQuote: state.modeEnabled,
+                          ),
+                      ] else if (inspected != null) ...[
                         if (inspected.snippets.isEmpty)
                           const SliverToBoxAdapter(
                             child: _EmptyCaption(text: '暂无可引用文本'),
@@ -468,7 +730,7 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                           sliver: SliverToBoxAdapter(
                             child: GlassChoices<_ClassroomSection>(
                               choices: const [
-                                (_ClassroomSection.transcript, '实时转写'),
+                                (_ClassroomSection.transcript, '课堂转写'),
                                 (_ClassroomSection.files, '课堂资料'),
                               ],
                               value: _section,

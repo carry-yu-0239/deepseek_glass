@@ -1,6 +1,7 @@
 import 'package:deepseek_glass/l10n.dart';
 import 'package:deepseek_glass/models/appearance_settings.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
+import 'package:deepseek_glass/models/reading_metrics.dart';
 import 'package:deepseek_glass/models/web_reply_citation.dart';
 import 'package:deepseek_glass/ui/appearance_scope.dart';
 import 'package:deepseek_glass/ui/message_bubble.dart';
@@ -187,6 +188,50 @@ void main() {
     await tester.pumpAndSettle();
     expect(scroll.position.pixels, greaterThan(0));
   });
+
+  test('reading time distinguishes words from CJK characters', () {
+    expect(estimatedReadingMinutes('海' * 421), 2);
+    expect(estimatedReadingMinutes('word ' * 221), 2);
+    expect(estimatedReadingMinutes('🙂 !'), 0);
+  });
+
+  test('Mermaid exports inert vector output and keeps the source label', () {
+    final svg = mermaidFlowchartSvg(
+      'flowchart LR\nA["输入 &lt;b&gt;"] --> B["输出"]\nclick A "https://invalid.example"',
+    )!;
+    expect(svg, startsWith('<svg'));
+    expect(svg, contains('marker-end="url(#arrow)"'));
+    expect(svg, contains('输入 &lt;b&gt;'));
+    expect(svg, isNot(contains('invalid.example')));
+    expect(svg, isNot(contains('<script')));
+  });
+
+  testWidgets(
+    'code wraps for narrow reading without changing the copy payload',
+    (tester) async {
+      String? copied;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+            if (call.method == 'Clipboard.setData')
+              copied = (call.arguments as Map)['text'] as String;
+            return null;
+          });
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      final code = 'final value = "${'content ' * 90}";';
+      await tester.pumpWidget(_host('```dart\n$code\n```'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('code-wrap-toggle')));
+      await tester.pumpAndSettle();
+      expect(find.text('取消换行'), findsOneWidget);
+      await tester.tap(find.text('复制代码'));
+      await tester.pumpAndSettle();
+      expect(copied, code);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   test('table copy produces CSV with quoting and inert spreadsheet formulas', () {
     final csv = replyTableCsv(

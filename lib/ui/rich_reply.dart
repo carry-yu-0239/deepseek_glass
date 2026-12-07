@@ -849,9 +849,19 @@ class _RichReplyState extends State<RichReply> {
                 if (part.kind == ReplyPartKind.table && !reasoning)
                   Align(
                     alignment: AlignmentDirectional.centerEnd,
-                    child: _CopyReadingValue(
-                      label: '复制 CSV',
-                      value: () => replyTableCsv(part.text),
+                    child: Wrap(
+                      children: [
+                        ElasticControl(
+                          child: prism.TextButton(
+                            onPressed: () => _chooseCell(context, part.text),
+                            child: const Text('复制单元格'),
+                          ),
+                        ),
+                        _CopyReadingValue(
+                          label: '复制 CSV',
+                          value: () => replyTableCsv(part.text),
+                        ),
+                      ],
                     ),
                   ),
                 if (webMarkers[part] case final markers?)
@@ -1184,43 +1194,93 @@ Widget _formula(String tex, TextStyle style, MathStyle mathStyle) {
   );
 }
 
-String replyTableCsv(String source) {
-  final document = md.Document(
+List<List<String>> replyTableCells(String source) {
+  final doc = md.Document(
     extensionSet: md.ExtensionSet.gitHubFlavored,
     encodeHtml: false,
   );
-  final rows = <String>[];
+  final rows = <List<String>>[];
   void visit(md.Node node) {
     if (node is! md.Element) return;
     if (node.tag == 'tr') {
-      rows.add(
-        (node.children ?? const [])
-            .whereType<md.Element>()
-            .where((cell) => cell.tag == 'td' || cell.tag == 'th')
-            .map((cell) {
-              final text = cell.textContent;
-              // Clipboard CSV is commonly pasted into spreadsheets. Keep
-              // untrusted textual formula prefixes inert; preserve negative numbers.
-              final safe = RegExp(r'^[=\t\r]|^[+@-][A-Za-z_]').hasMatch(text)
-                  ? "'$text"
-                  : text;
-              return '"${safe.replaceAll('"', '""')}"';
-            })
-            .join(','),
-      );
-      return;
-    }
-    if (const {'table', 'thead', 'tbody', 'tfoot'}.contains(node.tag)) {
+      rows.add([
+        for (final cell
+            in (node.children ?? const <md.Node>[]).whereType<md.Element>())
+          if (cell.tag == 'td' || cell.tag == 'th') cell.textContent,
+      ]);
+    } else if (const {'table', 'thead', 'tbody', 'tfoot'}.contains(node.tag)) {
       for (final child in node.children ?? const <md.Node>[]) {
         visit(child);
       }
     }
   }
 
-  for (final node in document.parseLines(source.split('\n'))) {
+  for (final node in doc.parseLines(source.split('\n'))) {
     visit(node);
   }
-  return rows.join('\r\n');
+  return rows;
+}
+
+String replyTableCsv(String source) {
+  String escape(String text) {
+    final safe = RegExp(r'^[=\t\r]|^[+@-][A-Za-z_]').hasMatch(text)
+        ? "'$text"
+        : text;
+    return '"${safe.replaceAll('"', '""')}"';
+  }
+
+  return replyTableCells(
+    source,
+  ).map((row) => row.map(escape).join(',')).join('\r\n');
+}
+
+Future<void> _chooseCell(BuildContext context, String source) async {
+  final cells = replyTableCells(source);
+  final selected = await prism.showFormSheet<String>(
+    context: context,
+    builder: (context) => SizedBox(
+      height: (MediaQuery.sizeOf(context).height * .62)
+          .clamp(160, 500)
+          .toDouble(),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (prism.ScaffoldSurface.of(context).hasDragHandle)
+            const Center(child: prism.SheetDragHandle()),
+          Padding(
+            padding: const EdgeInsets.all(14),
+            child: Text('复制单元格', style: prism.AppTextStyle.title2.of(context)),
+          ),
+          Expanded(
+            child: ListView.builder(
+              itemCount: cells.length,
+              itemBuilder: (_, index) => SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Row(
+                  children: [
+                    for (final cell in cells[index])
+                      SizedBox(
+                        width: 124,
+                        child: prism.TextButton(
+                          onPressed: () => Navigator.pop(context, cell),
+                          child: Text(
+                            cell,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+  if (selected != null) await Clipboard.setData(ClipboardData(text: selected));
 }
 
 class _CopyReadingValue extends StatefulWidget {
@@ -1314,7 +1374,7 @@ class _CodeBlock extends StatefulWidget {
 class _CodeBlockState extends State<_CodeBlock> {
   bool _copied = false, _saving = false;
   String? _saveError;
-  bool _source = false;
+  bool _source = false, _wrap = false;
   Timer? _timer;
   String? _lastSource;
   String? _lastLanguage;
@@ -1330,6 +1390,45 @@ class _CodeBlockState extends State<_CodeBlock> {
       if (mounted) setState(() => _copied = false);
     });
   }
+
+  Future<void> _saveDiagram() async {
+    if (_saving) return;
+    final data = mermaidFlowchartSvg(widget.part.text);
+    if (data == null) return;
+    setState(() {
+      _saving = true;
+      _saveError = null;
+    });
+    try {
+      await FilePicker.platform.saveFile(
+        fileName: '流程图.svg',
+        bytes: Uint8List.fromList(utf8.encode(data)),
+      );
+    } catch (_) {
+      if (mounted) setState(() => _saveError = '无法保存流程图');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _enlargeDiagram() => prism.showFormSheet<void>(
+    context: context,
+    builder: (context) => Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (prism.ScaffoldSurface.of(context).hasDragHandle)
+          const Center(child: prism.SheetDragHandle()),
+        MermaidFlowchart(
+          source: widget.part.text,
+          scheme: widget.scheme,
+          maxHeight: (MediaQuery.sizeOf(context).height * .63)
+              .clamp(120, 580)
+              .toDouble(),
+          fallback: const Text('此图仅支持查看源码'),
+        ),
+      ],
+    ),
+  );
 
   Future<void> _saveSource() async {
     if (_saving) return;
@@ -1437,6 +1536,22 @@ class _CodeBlockState extends State<_CodeBlock> {
                       onPressed: () => unawaited(_copy()),
                       child: Text(_copied ? '已复制' : '复制代码'),
                     ),
+                    if (graph && !widget.reasoning) ...[
+                      prism.TextButton(
+                        onPressed: _enlargeDiagram,
+                        child: const Text('放大'),
+                      ),
+                      prism.TextButton(
+                        onPressed: _saving ? null : _saveDiagram,
+                        child: const Text('保存 SVG'),
+                      ),
+                    ],
+                    if (!graph && part.closed)
+                      prism.TextButton(
+                        key: const ValueKey('code-wrap-toggle'),
+                        onPressed: () => setState(() => _wrap = !_wrap),
+                        child: Text(_wrap ? '取消换行' : '自动换行'),
+                      ),
                     if (!widget.reasoning && part.closed)
                       prism.TextButton(
                         onPressed: _saving ? null : _saveSource,
@@ -1508,32 +1623,37 @@ class _CodeBlockState extends State<_CodeBlock> {
       return _LazyCodeBody(
         source: part.text,
         language: part.closed ? part.language : '',
+        wrap: _wrap,
         scheme: scheme,
       );
     }
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      padding: const EdgeInsetsDirectional.fromSTEB(13, 10, 13, 13),
-      child: prism.SelectionArea(
-        child: Text.rich(
-          TextSpan(
-            style: TextStyle(
-              fontFamily: 'monospace',
-              fontSize: 13,
-              height: 1.5,
-              color: scheme.onSurface,
-            ),
-            children: [
-              if (part.closed && _parsed(part.text, part.language) != null)
-                for (final node in _nodes!) _token(node, scheme)
-              else
-                TextSpan(text: part.text),
-            ],
+    const inset = EdgeInsetsDirectional.fromSTEB(13, 10, 13, 13);
+    final code = prism.SelectionArea(
+      child: Text.rich(
+        TextSpan(
+          style: TextStyle(
+            fontFamily: 'monospace',
+            fontSize: 13,
+            height: 1.5,
+            color: scheme.onSurface,
           ),
-          softWrap: false,
+          children: [
+            if (part.closed && _parsed(part.text, part.language) != null)
+              for (final node in _nodes!) _token(node, scheme)
+            else
+              TextSpan(text: part.text),
+          ],
         ),
+        softWrap: _wrap,
       ),
     );
+    return _wrap
+        ? Padding(padding: inset, child: code)
+        : SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: inset,
+            child: code,
+          );
   }
 }
 
@@ -1545,9 +1665,11 @@ class _LazyCodeBody extends StatefulWidget {
     required this.source,
     required this.language,
     required this.scheme,
+    required this.wrap,
   });
 
   final String source, language;
+  final bool wrap;
   final prism.ColorScheme scheme;
 
   @override
@@ -1615,7 +1737,12 @@ class _LazyCodeBodyState extends State<_LazyCodeBody> {
       color: widget.scheme.onSurface,
     );
     if (_runs.isEmpty || text.isEmpty) {
-      return Text(text, maxLines: 1, softWrap: false, style: style);
+      return Text(
+        text,
+        maxLines: widget.wrap ? null : 1,
+        softWrap: widget.wrap,
+        style: style,
+      );
     }
     final end = start + text.length;
     var lo = 0, hi = _runs.length;
@@ -1649,8 +1776,8 @@ class _LazyCodeBodyState extends State<_LazyCodeBody> {
     if (end > cursor) spans.add(TextSpan(text: text.substring(cursor - start)));
     return Text.rich(
       TextSpan(children: spans),
-      maxLines: 1,
-      softWrap: false,
+      maxLines: widget.wrap ? null : 1,
+      softWrap: widget.wrap,
       style: style,
     );
   }
@@ -1685,6 +1812,18 @@ class _LazyCodeBodyState extends State<_LazyCodeBody> {
         final contentWidth = (_widest * size + 26)
             .clamp(box.maxWidth, double.infinity)
             .toDouble();
+        final rows = ListView.builder(
+          key: const ValueKey('lazy-code-viewport'),
+          controller: _scroll,
+          primary: false,
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          itemExtent: widget.wrap ? null : rowHeight,
+          itemCount: _rows.length,
+          itemBuilder: (_, i) => Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 13),
+            child: _line(i),
+          ),
+        );
         return SizedBox(
           height: (_rows.length * rowHeight + 20).clamp(56.0, 340.0).toDouble(),
           child: RawScrollbar(
@@ -1693,25 +1832,13 @@ class _LazyCodeBodyState extends State<_LazyCodeBody> {
             padding: const EdgeInsets.symmetric(horizontal: 3),
             thumbColor: widget.scheme.onSurface.withValues(alpha: .3),
             notificationPredicate: (note) => note.metrics.axis == Axis.vertical,
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              primary: false,
-              child: SizedBox(
-                width: contentWidth,
-                child: ListView.builder(
-                  key: const ValueKey('lazy-code-viewport'),
-                  controller: _scroll,
-                  primary: false,
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  itemExtent: rowHeight,
-                  itemCount: _rows.length,
-                  itemBuilder: (_, i) => Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 13),
-                    child: _line(i),
+            child: widget.wrap
+                ? rows
+                : SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    primary: false,
+                    child: SizedBox(width: contentWidth, child: rows),
                   ),
-                ),
-              ),
-            ),
           ),
         );
       },

@@ -4,8 +4,10 @@ import 'package:prism_ui/icons/icons.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../ui/draft_text_history.dart';
+import 'prompt_templates.dart';
 import '../ui/glass_chip.dart';
 import '../ui/glass_controls.dart';
+import '../ui/prism_motion.dart';
 
 class DraftEditor extends StatefulWidget {
   const DraftEditor({
@@ -30,7 +32,7 @@ class DraftEditor extends StatefulWidget {
 
 class _DraftEditorState extends State<DraftEditor> {
   late var _references = widget.references;
-  bool _pasting = false;
+  bool _pasting = false, _quickTemplates = false;
   String? _pasteStatus;
 
   Future<void> _paste() async {
@@ -46,6 +48,26 @@ class _DraftEditorState extends State<DraftEditor> {
       _pasteStatus = references.length > _references.length ? null : '没有添加图片';
       _references = references;
     });
+  }
+
+  void _insertTemplate(PromptTemplate template) {
+    final controller = widget.controller;
+    final value = controller.value;
+    final caret =
+        value.selection.isValid && value.selection.end <= value.text.length
+        ? value.selection.end
+        : value.text.length;
+    final before = value.text.substring(0, caret);
+    final after = value.text.substring(caret);
+    final insertion =
+        '${before.isEmpty || before.endsWith('\n') ? '' : '\n\n'}'
+        '${template.text}${after.isEmpty || after.startsWith('\n') ? '' : '\n\n'}';
+    widget.history.separate();
+    controller.value = TextEditingValue(
+      text: '$before$insertion$after',
+      selection: TextSelection.collapsed(offset: caret + insertion.length),
+    );
+    widget.history.separate();
   }
 
   void _markup(String prefix, String suffix) {
@@ -111,6 +133,14 @@ class _DraftEditorState extends State<DraftEditor> {
                         style: prism.AppTextStyle.title2.of(context),
                       ),
                     ),
+                    GlassIconAction(
+                      buttonKey: const ValueKey('draft-quick-templates'),
+                      tooltip: '常用模板',
+                      icon: const GlyphIcon(ChatGlyphs.sparkle),
+                      onPressed: () =>
+                          setState(() => _quickTemplates = !_quickTemplates),
+                    ),
+                    const SizedBox(width: 6),
                     GlassChip(
                       key: const ValueKey('draft-editor-done'),
                       label: '完成',
@@ -172,6 +202,26 @@ class _DraftEditorState extends State<DraftEditor> {
                   ],
                 ),
               ),
+              if (_quickTemplates)
+                SizedBox(
+                  height: 45,
+                  child: ListView(
+                    scrollDirection: Axis.horizontal,
+                    primary: false,
+                    padding: const EdgeInsets.symmetric(horizontal: 14),
+                    children: [
+                      for (final template in PromptTemplateBook.presets.take(3))
+                        Padding(
+                          padding: const EdgeInsetsDirectional.only(end: 6),
+                          child: GlassChip(
+                            label: template.name,
+                            glass: glass,
+                            onTap: () => _insertTemplate(template),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               if (_pasteStatus case final status?) Text(status),
               if (_references.isNotEmpty)
                 SizedBox(

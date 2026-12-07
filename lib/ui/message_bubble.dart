@@ -9,6 +9,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../models/chat_message.dart';
 import '../models/message_quote.dart';
+import '../models/reading_metrics.dart';
 import '../models/content_anchor.dart';
 import '../models/draft_snapshot.dart';
 import '../models/request_evidence.dart';
@@ -29,6 +30,7 @@ class MessageBubble extends StatefulWidget {
     this.onReadingAnchor,
     this.onQuote,
     this.onOpenQuote,
+    this.onCopyLocation,
     this.quoteAvailable,
     this.onRetry,
     this.onRetryOriginal,
@@ -49,6 +51,7 @@ class MessageBubble extends StatefulWidget {
   final int? readingStart;
   final ValueChanged<int>? onReadingAnchor;
   final VoidCallback? onQuote;
+  final Future<void> Function()? onCopyLocation;
   final ValueChanged<MessageQuote>? onOpenQuote;
   final bool Function(MessageQuote)? quoteAvailable;
   final prism.ColorScheme scheme;
@@ -165,6 +168,12 @@ class MessageBubbleState extends State<MessageBubble> {
     }
   }
 
+  static String _dateLabel(DateTime date) {
+    final time = date.toLocal();
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${time.month}月${time.day}日 ${two(time.hour)}:${two(time.minute)}:${two(time.second)}';
+  }
+
   Future<void> _userActions(ChatMessage message) async {
     final selection = await prism.showFloatingDialog<String>(
       context: context,
@@ -181,6 +190,20 @@ class MessageBubbleState extends State<MessageBubble> {
               onPressed: () => Navigator.pop(context, 'edit'),
               child: const Text('编辑提问'),
             ),
+          if (widget.onQuote != null)
+            prism.TextButton(
+              onPressed: () => Navigator.pop(context, 'quote'),
+              child: const Text('引用提问'),
+            ),
+          if (widget.onCopyLocation != null)
+            prism.TextButton(
+              onPressed: () => Navigator.pop(context, 'link'),
+              child: const Text('复制定位链接'),
+            ),
+          Padding(
+            padding: const EdgeInsets.all(8),
+            child: Text('发送于 ${_dateLabel(message.createdAt)}'),
+          ),
         ],
       ),
     );
@@ -189,6 +212,10 @@ class MessageBubbleState extends State<MessageBubble> {
       await _copy(message.content);
     } else if (selection == 'edit') {
       widget.onEdit?.call();
+    } else if (selection == 'quote') {
+      widget.onQuote?.call();
+    } else if (selection == 'link') {
+      await widget.onCopyLocation?.call();
     }
   }
 
@@ -250,6 +277,10 @@ class MessageBubbleState extends State<MessageBubble> {
               Text(
                 '${when.month}月${when.day}日 ${two(when.hour)}:${two(when.minute)}',
               ),
+              if (message.firstResponseMs case final delay?)
+                Text('本次首字：${(delay / 1000).toStringAsFixed(2)} 秒'),
+              if (message.content.length >= 800)
+                Text('预计阅读 ${estimatedReadingMinutes(message.content)} 分钟'),
               if (message.projectCitations.isNotEmpty) ...[
                 const SizedBox(height: 8),
                 const Text('项目资料'),
@@ -721,6 +752,15 @@ class MessageBubbleState extends State<MessageBubble> {
                     label: '继续生成',
                     onTap: widget.onContinue!,
                     glass: glass,
+                  ),
+                if (isLatest &&
+                    widget.onCopyLocation != null &&
+                    message.content.isNotEmpty)
+                  GlassIconAction(
+                    buttonKey: ValueKey(('copy-message-link', message.id)),
+                    tooltip: '复制定位链接',
+                    icon: const GlyphIcon(ChatGlyphs.context),
+                    onPressed: () => unawaited(widget.onCopyLocation!()),
                   ),
                 if (isLatest && widget.onQuote != null)
                   GlassIconAction(

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:deepseek_glass/api/deepseek_client.dart';
 import 'package:deepseek_glass/l10n.dart';
 import 'package:deepseek_glass/models/usage.dart';
+import 'package:deepseek_glass/models/usage_budget.dart';
 import 'package:deepseek_glass/screens/usage_sheet.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -11,6 +12,46 @@ import 'package:http/testing.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 void main() {
+  test(
+    'daily budget is based on known daily costs and counts unmetered calls',
+    () {
+      final day = DateTime(2026, 12, 7, 12);
+      final record = DeepSeekUsageRecord(
+        id: 'known',
+        model: 'deepseek-flash',
+        startedAt: day,
+        reportedAt: day,
+        uncachedInput: 500000,
+        complete: true,
+      );
+      final missing = DeepSeekUsageRecord(
+        id: 'unknown',
+        model: 'deepseek-flash',
+        startedAt: day,
+        reportedAt: day,
+        measured: false,
+      );
+      final usage = DeepSeekUsage([record, record, missing]);
+      final subtotal = record.cost!;
+      final cap = subtotal.minimumCny / 2;
+      final budget = DailyUsageBudget.evaluate(usage, cap, day: day);
+      expect(budget.state, BudgetState.reached);
+      expect(budget.cost?.minimumCny, subtotal.minimumCny);
+      expect(budget.unknownRequests, 1);
+      final next = DailyUsageBudget.evaluate(
+        usage,
+        cap,
+        day: day.add(const Duration(days: 1)),
+      );
+      expect(next.cost, isNull);
+      expect(next.state, BudgetState.below);
+      expect(
+        DailyUsageBudget.evaluate(usage, null, day: day).state,
+        BudgetState.disabled,
+      );
+    },
+  );
+
   testWidgets('opens balance and durable usage in a Prism sheet', (
     tester,
   ) async {

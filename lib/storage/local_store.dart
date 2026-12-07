@@ -103,6 +103,26 @@ class LocalStore {
     }
   }
 
+  static const _budgetName = 'glassseek_daily_usage_budget_cny';
+  Future<double?> readDailyUsageBudget() async {
+    final value = (await SharedPreferences.getInstance()).getDouble(
+      _budgetName,
+    );
+    return value != null && value.isFinite && value > 0 ? value : null;
+  }
+
+  Future<void> saveDailyUsageBudget(double? value) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (value == null) {
+      if (!await prefs.remove(_budgetName)) throw StateError('无法保存额度');
+    } else {
+      if (!value.isFinite || value <= 0 || value > 100000)
+        throw ArgumentError.value(value);
+      if (!await prefs.setDouble(_budgetName, value))
+        throw StateError('无法保存额度');
+    }
+  }
+
   Future<String?> readApiKey() => _secure.read(key: _keyName);
   Future<void> saveApiKey(String value) =>
       _secure.write(key: _keyName, value: value.trim());

@@ -141,6 +141,8 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pumpAndSettle();
       expect(find.text('共享课堂还有录音待转写，请先处理再删除'), findsOneWidget);
       expect(store.records.map((session) => session.id), ['source', 'pinned']);
       expect(native.checked, ['source']);
@@ -213,6 +215,8 @@ void main() {
           matching: find.text('删除'),
         ),
       );
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 6));
       await tester.pumpAndSettle();
       expect(store.records.map((session) => session.id), [branch.id]);
       expect(classroom.deleted, isEmpty);

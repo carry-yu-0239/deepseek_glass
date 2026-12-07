@@ -37,6 +37,7 @@ class ChatMessage {
     this.generationProjectId,
     this.generationScopeRecorded = false,
     this.usage,
+    this.firstResponseMs,
     Iterable<WebReplyCitation> webCitations = const [],
     this.classroomEvidence,
     this.requestEvidence,
@@ -87,6 +88,7 @@ class ChatMessage {
   final Map<String, String> attachmentImages;
   final Map<String, SentAttachmentReference> sentAttachments;
   DeepSeekUsage? usage;
+  int? firstResponseMs;
   List<WebReplyCitation> webCitations;
   final String? classroomEvidence;
   final RequestEvidence? requestEvidence;
@@ -156,6 +158,7 @@ class ChatMessage {
           item.key: item.value.toJson(),
       },
     if (usage != null) 'usage': usage!.toJson(),
+    if (firstResponseMs != null) 'firstResponseMs': firstResponseMs,
     if (webCitations.isNotEmpty)
       'webCitations': [for (final cite in webCitations) cite.toJson()],
     if (classroomEvidence != null) 'classroomEvidence': classroomEvidence,
@@ -256,6 +259,12 @@ class ChatMessage {
       generationProjectId:
           (json['generationScope'] as Map?)?['projectId'] as String?,
       generationScopeRecorded: json['generationScope'] is Map,
+      firstResponseMs: switch (json['firstResponseMs']) {
+        final int milliseconds
+            when milliseconds >= 0 && milliseconds <= 3600000 =>
+          milliseconds,
+        _ => null,
+      },
       usage: json['usage'] is Map<String, dynamic>
           ? DeepSeekUsage.fromJson(json['usage'] as Map<String, dynamic>)
           : null,

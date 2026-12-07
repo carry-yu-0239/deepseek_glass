@@ -85,6 +85,7 @@ class AndroidBridge {
   static const _channel = MethodChannel('glassseek/android');
   static final _shares = StreamController<AndroidIncomingShare>.broadcast();
   static final _sessions = StreamController<String>.broadcast();
+  static final _messageLinks = StreamController<String>.broadcast();
   static final _recordingFrames =
       StreamController<AndroidRecordingFrame>.broadcast();
   static final _lastProgress = <String, DateTime>{};
@@ -105,6 +106,11 @@ class AndroidBridge {
     return _sessions.stream;
   }
 
+  static Stream<String> get messageLinks {
+    if (available) _listen();
+    return _messageLinks.stream;
+  }
+
   static Stream<AndroidRecordingFrame> get recordingFrames {
     if (available) _listen();
     return _recordingFrames.stream;
@@ -121,6 +127,10 @@ class AndroidBridge {
           final session = await takeOpenSession();
           if (session != null) _sessions.add(session);
         }
+      } else if (call.method == 'messageLinkAvailable' &&
+          _messageLinks.hasListener) {
+        final link = await takeMessageLink();
+        if (link != null) _messageLinks.add(link);
       } else if (call.method == 'recordingFrame' &&
           _recordingFrames.hasListener) {
         final frame = AndroidRecordingFrame.fromPlatform(call.arguments);
@@ -171,6 +181,19 @@ class AndroidBridge {
     try {
       return await _channel.invokeMethod<String>('takeOpenSession');
     } on MissingPluginException {
+      return null;
+    }
+  }
+
+  static Future<String?> takeMessageLink() async {
+    if (!available) return null;
+    _listen();
+    try {
+      final raw = await _channel.invokeMethod<Object?>('takeMessageLink');
+      return raw is String ? raw : null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
       return null;
     }
   }
