@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'package:deepseek_glass/api/deepseek_client.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
 import 'package:deepseek_glass/models/generation_settings.dart';
+import 'package:deepseek_glass/models/reply_failure.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -232,6 +233,8 @@ void main() {
         }),
       );
       addTearDown(client.close);
+      final effective = <GenerationSettings>[];
+      client.onEffectiveSettings = effective.add;
       await client
           .streamReply(
             apiKey: 'test',
@@ -267,6 +270,11 @@ void main() {
           )
           .join();
       expect(count, 2);
+      expect(effective[0].readLinks, isTrue);
+      expect(effective[0].sampling, SamplingMode.automatic);
+      expect(effective[1].search, isFalse);
+      expect(effective[1].readLinks, isFalse);
+      expect(effective[1].thinking, isTrue);
     },
   );
 
@@ -321,7 +329,13 @@ void main() {
             webSearch: false,
           )
           .join(),
-      throwsFormatException,
+      throwsA(
+        isA<DeepSeekFailure>().having(
+          (e) => e.kind,
+          'kind',
+          ReplyFailureKind.connection,
+        ),
+      ),
     );
   });
 

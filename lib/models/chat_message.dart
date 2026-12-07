@@ -1,6 +1,10 @@
+import 'dart:convert';
+
 import 'package:uuid/uuid.dart';
 
+import 'classroom.dart';
 import 'generation_settings.dart';
+import 'reply_failure.dart';
 import 'sent_attachment.dart';
 import 'usage.dart';
 
@@ -10,11 +14,18 @@ class ChatMessage {
   ChatMessage({
     required this.role,
     required this.content,
+    String? id,
+    String? versionId,
+    Iterable<ReplyVersion> previousReplies = const [],
     DateTime? createdAt,
     this.status = MessageStatus.completed,
     List<Map<String, dynamic>>? blocks,
     this.stopReason,
+    this.failure,
     this.generation,
+    this.effectiveGeneration,
+    this.generationProjectId,
+    this.generationScopeRecorded = false,
     this.usage,
     this.classroomEvidence,
     this.isolatedFromClassroom = false,
@@ -22,7 +33,10 @@ class ChatMessage {
     Map<String, SentAttachmentReference>? sentAttachments,
     List<String>? attachments,
     List<String>? attachmentBlockLabels,
-  }) : createdAt = createdAt ?? DateTime.now(),
+  }) : id = id ?? const Uuid().v4(),
+       versionId = versionId ?? const Uuid().v4(),
+       previousReplies = List.unmodifiable(previousReplies),
+       createdAt = createdAt ?? DateTime.now(),
        blocks = blocks ?? [],
        attachments = attachments ?? [],
        attachmentBlockLabels = attachmentBlockLabels == null
@@ -30,13 +44,18 @@ class ChatMessage {
            : List.unmodifiable(attachmentBlockLabels),
        attachmentImages = attachmentImages ?? {},
        sentAttachments = Map.unmodifiable(sentAttachments ?? const {});
-  final String role;
+  final String role, id, versionId;
+  final List<ReplyVersion> previousReplies;
   String content;
   final DateTime createdAt;
   MessageStatus status;
   List<Map<String, dynamic>> blocks;
   String? stopReason;
+  ReplyFailure? failure;
   final GenerationSettings? generation;
+  GenerationSettings? effectiveGeneration;
+  final String? generationProjectId;
+  final bool generationScopeRecorded;
   final List<String> attachments;
   final List<String>? attachmentBlockLabels;
   final Map<String, String> attachmentImages;
@@ -48,7 +67,11 @@ class ChatMessage {
   final bool isolatedFromClassroom;
   bool get canContinue =>
       status == MessageStatus.interrupted &&
-      (stopReason == 'max_tokens' || stopReason == 'stopped') &&
+      (stopReason == 'max_tokens' ||
+          stopReason == 'stopped' ||
+          ((stopReason == 'process_restarted' ||
+                  stopReason == 'network_interrupted') &&
+              blocks.every((block) => block['type'] == 'text'))) &&
       content.trim().isNotEmpty &&
       !blocks.any(
         (b) =>
@@ -69,14 +92,23 @@ class ChatMessage {
     'content': blocks.isEmpty ? content : blocks,
   };
 
-  Map<String, dynamic> toJson() => {
+  Map<String, dynamic> toJson({bool includeVersions = true}) => {
+    'id': id,
+    'versionId': versionId,
+    if (includeVersions && previousReplies.isNotEmpty)
+      'previousReplies': [for (final reply in previousReplies) reply.toJson()],
     'role': role,
     'content': content,
     'createdAt': createdAt.toIso8601String(),
     'status': status.name,
     'blocks': blocks,
     'stopReason': stopReason,
+    if (failure case final value?) 'failure': value.toJson(),
     if (generation != null) 'generation': generation!.toJson(),
+    if (effectiveGeneration case final value?)
+      'effectiveGeneration': value.toJson(),
+    if (generationScopeRecorded)
+      'generationScope': {'projectId': generationProjectId},
     if (attachments.isNotEmpty) 'attachments': attachments,
     if (attachmentImages.isNotEmpty) 'attachmentImages': attachmentImages,
     if (attachmentBlockLabels case final labels?)
@@ -90,7 +122,7 @@ class ChatMessage {
     if (classroomEvidence != null) 'classroomEvidence': classroomEvidence,
     if (isolatedFromClassroom) 'isolatedFromClassroom': true,
   };
-  factory ChatMessage.fromJson(Map<String, dynamic> json) {
+  factory ChatMessage.fromJson(Map<String, dynamic> json, {String? legacyId}) {
     final role = json['role'] as String;
     final content = json['content'] as String;
     var status = MessageStatus.values.firstWhere(
@@ -99,21 +131,41 @@ class ChatMessage {
           ? MessageStatus.interrupted
           : MessageStatus.completed,
     );
+    var stopReason = json['stopReason'] as String?;
     if (status == MessageStatus.pending || status == MessageStatus.streaming) {
       status = MessageStatus.interrupted;
+      stopReason ??= 'process_restarted';
     }
+    final id = json['id'] as String? ?? legacyId ?? const Uuid().v4();
     return ChatMessage(
+      id: id,
+      versionId: json['versionId'] as String? ?? id,
+      previousReplies: (json['previousReplies'] as List? ?? const []).map(
+        (entry) =>
+            ReplyVersion.fromJson(Map<String, dynamic>.from(entry as Map)),
+      ),
       role: role,
       content: content,
       classroomEvidence: json['classroomEvidence'] as String?,
       isolatedFromClassroom: json['isolatedFromClassroom'] == true,
       status: status,
-      stopReason: json['stopReason'] as String?,
+      stopReason: stopReason,
+      failure: json['failure'] is Map
+          ? ReplyFailure.fromJson(json['failure'] as Map)
+          : null,
       generation: json['generation'] is Map<String, dynamic>
           ? GenerationSettings.fromJson(
               json['generation'] as Map<String, dynamic>,
             )
           : null,
+      effectiveGeneration: json['effectiveGeneration'] is Map<String, dynamic>
+          ? GenerationSettings.fromJson(
+              json['effectiveGeneration'] as Map<String, dynamic>,
+            )
+          : null,
+      generationProjectId:
+          (json['generationScope'] as Map?)?['projectId'] as String?,
+      generationScopeRecorded: json['generationScope'] is Map,
       usage: json['usage'] is Map<String, dynamic>
           ? DeepSeekUsage.fromJson(json['usage'] as Map<String, dynamic>)
           : null,
@@ -139,6 +191,35 @@ class ChatMessage {
   }
 }
 
+/// A previous immutable answer to the same stable message slot. It is never
+/// inserted into linear request history just because it is being inspected.
+class ReplyVersion {
+  ReplyVersion._(this.versionId, this._encoded);
+
+  factory ReplyVersion.freeze(ChatMessage reply) => ReplyVersion._(
+    reply.versionId,
+    jsonEncode(reply.toJson(includeVersions: false)),
+  );
+
+  factory ReplyVersion.fromJson(Map<String, dynamic> snapshot) {
+    if (snapshot['role'] != 'assistant' ||
+        snapshot['versionId'] is! String ||
+        snapshot.containsKey('previousReplies')) {
+      throw const FormatException('Invalid reply version');
+    }
+    return ReplyVersion._(
+      snapshot['versionId'] as String,
+      jsonEncode(snapshot),
+    );
+  }
+
+  final String versionId;
+  final String _encoded;
+
+  ChatMessage restore() => ChatMessage.fromJson(toJson());
+  Map<String, dynamic> toJson() => jsonDecode(_encoded) as Map<String, dynamic>;
+}
+
 class ChatSession {
   ChatSession({
     String? id,
@@ -151,6 +232,7 @@ class ChatSession {
     this.archived = false,
     this.classroomMode = false,
     this.hasClassroomRecord = false,
+    this.classroomBinding,
   }) : id = id ?? const Uuid().v4(),
        messages = messages ?? [];
   final String id;
@@ -159,6 +241,23 @@ class ChatSession {
   final String? parentId;
   String? projectId;
   bool pinned, favorite, archived, classroomMode, hasClassroomRecord;
+  ClassroomBinding? classroomBinding;
+  // Legacy recordings keep their existing encrypted resource key.
+  String get classroomResourceId => classroomBinding?.classroomId ?? id;
+  ChatSession historySnapshot({List<ChatMessage>? messages}) => ChatSession(
+    id: id,
+    parentId: parentId,
+    messages: messages ?? this.messages,
+    name: name,
+    projectId: projectId,
+    pinned: pinned,
+    favorite: favorite,
+    archived: archived,
+    classroomMode: classroomMode,
+    hasClassroomRecord: hasClassroomRecord,
+    classroomBinding: classroomBinding,
+  );
+
   String get title {
     if (name case final title? when title.trim().isNotEmpty) return title;
     for (final m in messages) {
@@ -178,6 +277,8 @@ class ChatSession {
     if (archived) 'archived': true,
     if (classroomMode) 'classroomMode': true,
     if (hasClassroomRecord) 'hasClassroomRecord': true,
+    if (classroomBinding case final binding?)
+      'classroomBinding': binding.toJson(),
     'messages': messages.map((m) => m.toJson()).toList(),
   };
   factory ChatSession.fromJson(Map<String, dynamic> json) => ChatSession(
@@ -190,8 +291,21 @@ class ChatSession {
     archived: json['archived'] == true,
     classroomMode: json['classroomMode'] == true,
     hasClassroomRecord: json['hasClassroomRecord'] == true,
-    messages: (json['messages'] as List)
-        .map((e) => ChatMessage.fromJson(Map<String, dynamic>.from(e as Map)))
-        .toList(),
+    classroomBinding: switch (json['classroomBinding']) {
+      final Map binding => ClassroomBinding.fromJson(binding),
+      _ => null,
+    },
+    messages: [
+      for (final (index, entry) in (json['messages'] as List).indexed)
+        ChatMessage.fromJson(
+          Map<String, dynamic>.from(entry as Map),
+          legacyId: entry['id'] == null
+              ? const Uuid().v5(
+                  Namespace.url.value,
+                  'glassseek/chat/${json['id']}/message/$index',
+                )
+              : null,
+        ),
+    ],
   );
 }

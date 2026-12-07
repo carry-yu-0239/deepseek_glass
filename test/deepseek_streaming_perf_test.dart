@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:deepseek_glass/api/deepseek_client.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
+import 'package:deepseek_glass/models/reply_failure.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -125,7 +126,17 @@ void main() {
           thinking: true,
           webSearch: false,
         ),
-        emitsInOrder(['正文', '结束', emitsError(isA<FormatException>())]),
+        emitsInOrder([
+          '正文',
+          '结束',
+          emitsError(
+            isA<DeepSeekFailure>().having(
+              (e) => e.kind,
+              'kind',
+              ReplyFailureKind.connection,
+            ),
+          ),
+        ]),
       );
 
       expect(types, ['deepseek_read_url', 'deepseek_read_url']);

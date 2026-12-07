@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:prism_ui/icons/icons.dart';
@@ -30,6 +31,36 @@ class SettingsSheet extends StatefulWidget {
   State<SettingsSheet> createState() => _SettingsSheetState();
 }
 
+class _SettingsEditSnapshot {
+  _SettingsEditSnapshot(String key, String tokens, this.settings)
+    : key = key.trim(),
+      tokens = int.tryParse(tokens)?.toString() ?? tokens;
+
+  factory _SettingsEditSnapshot.saved(
+    String key,
+    GenerationSettings settings,
+  ) => _SettingsEditSnapshot(
+    key,
+    settings.maxTokens?.toString() ?? '',
+    settings,
+  );
+
+  final String key, tokens;
+  final GenerationSettings settings;
+
+  bool sameAs(_SettingsEditSnapshot other) =>
+      key == other.key &&
+      tokens == other.tokens &&
+      mapEquals(_controls(settings), _controls(other.settings));
+
+  // These two defaults are controlled by the composer, not the settings editor.
+  static Map<String, dynamic> _controls(GenerationSettings settings) =>
+      settings.toJson()
+        ..remove('thinking')
+        ..remove('search')
+        ..remove('maxTokens');
+}
+
 class _SettingsSheetState extends State<SettingsSheet> {
   late final _key = TextEditingController(text: widget.initialKey);
   late final _tokens = TextEditingController(
@@ -37,74 +68,193 @@ class _SettingsSheetState extends State<SettingsSheet> {
   );
   late final _system = TextEditingController(text: widget.initial.system);
   late var _draft = widget.initial;
+  late var _persisted = _SettingsEditSnapshot.saved(
+    widget.initialKey,
+    widget.initial,
+  );
   var _obscure = true;
-  var _busy = false;
-  String? _message;
-  bool _saved = false;
+  var _busy = false, _syncing = false, _confirming = false;
+  var _didSave = false;
+  String? _error;
+
+  _SettingsEditSnapshot get _edited => _SettingsEditSnapshot(
+    _key.text,
+    _tokens.text,
+    GenerationSettings.fromJson({..._draft.toJson(), 'system': _system.text}),
+  );
+  bool get _isDirty => !_edited.sameAs(_persisted);
+  (String, String, String) get _rawFields =>
+      (_key.text, _tokens.text, _system.text);
+  late var _observedFields = _rawFields;
+
+  @override
+  void initState() {
+    super.initState();
+    _observedFields = _rawFields;
+    for (final controller in [_key, _tokens, _system]) {
+      controller.addListener(_editedField);
+    }
+  }
+
+  void _editedField() {
+    final updated = _rawFields;
+    if (updated == _observedFields) return;
+    _observedFields = updated;
+    if (!_syncing && mounted) setState(() => _error = null);
+  }
+
+  @override
+  void didUpdateWidget(SettingsSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final old = _SettingsEditSnapshot.saved(
+      oldWidget.initialKey,
+      oldWidget.initial,
+    );
+    final next = _SettingsEditSnapshot.saved(widget.initialKey, widget.initial);
+    if (old.sameAs(next) || _persisted.sameAs(next)) return;
+    final preserveEdits = _isDirty || _busy;
+    _persisted = next;
+    if (!preserveEdits) {
+      _syncing = true;
+      _key.text = next.key;
+      _tokens.text = next.tokens;
+      _system.text = next.settings.system;
+      _draft = next.settings;
+      _syncing = false;
+      _error = null;
+      _didSave = false;
+    }
+  }
 
   void _change(String field, Object? value) => setState(() {
     _draft = GenerationSettings.fromJson({..._draft.toJson(), field: value});
-    _message = null;
-    _saved = false;
+    _error = null;
   });
 
   Future<void> _save() async {
-    final key = _key.text.trim();
-    final raw = _tokens.text;
-    final tokens = int.tryParse(raw);
-    if (raw.isNotEmpty && (tokens == null || tokens < 1 || tokens > 384000)) {
-      setState(() {
-        _saved = false;
-        _message = '输出上限须在 1 至 384,000 之间';
-      });
+    if (_busy || !_isDirty) return;
+    final edited = _edited;
+    final tokens = int.tryParse(edited.tokens);
+    if (edited.tokens.isNotEmpty &&
+        (tokens == null || tokens < 1 || tokens > 384000)) {
+      setState(() => _error = '输出上限须在 1 至 384,000 之间');
       return;
     }
     final next = GenerationSettings.fromJson({
-      ..._draft.toJson(),
+      ...edited.settings.toJson(),
       'maxTokens': tokens,
-      'system': _system.text,
       'thinking': true,
       'search': true,
     });
+    final verify = edited.key.isNotEmpty && edited.key != _persisted.key;
     setState(() {
       _busy = true;
-      _saved = false;
-      _message = null;
+      _error = null;
     });
     try {
-      if (key.isNotEmpty && key != widget.initialKey) {
+      if (verify) {
         final client = DeepSeekClient();
         try {
-          await client.verifyKey(key);
+          await client.verifyKey(edited.key);
         } finally {
           client.close();
         }
       }
-      await widget.onSave(key, next);
+      await widget.onSave(edited.key, next);
       if (!mounted) return;
-      if (widget.inline) {
-        FocusManager.instance.primaryFocus?.unfocus();
-        setState(() {
-          _saved = true;
-          _message = '已保存';
-        });
-      } else {
-        Navigator.pop(context);
+      setState(() {
+        _persisted = _SettingsEditSnapshot.saved(edited.key, next);
+        _didSave = true;
+      });
+      if (!_isDirty) {
+        if (widget.inline) {
+          FocusManager.instance.primaryFocus?.unfocus();
+        } else {
+          Navigator.pop(context);
+        }
       }
     } catch (_) {
-      if (mounted) setState(() => _message = '保存失败，请检查密钥和网络后重试');
+      if (mounted) setState(() => _error = '保存失败，请检查密钥和网络后重试');
     } finally {
       if (mounted) setState(() => _busy = false);
     }
   }
 
+  Future<void> _requestClose() async {
+    if (!mounted || _busy || _confirming) return;
+    if (!_isDirty) {
+      Navigator.pop(context);
+      return;
+    }
+    _confirming = true;
+    try {
+      final discard = await prism.showFloatingDialog<bool>(
+        context: context,
+        child: Builder(
+          builder: (context) {
+            final scheme = prism.Theme.of(context).colorScheme;
+            return Center(
+              child: Padding(
+                padding: const EdgeInsets.all(18),
+                child: SizedBox(
+                  width: 340,
+                  child: prism.LiquidGlass(
+                    style: prism.LiquidGlassStyle.alert(scheme),
+                    borderRadius: prism.AppRadius.xl,
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Text(
+                            '放弃未保存的设置？',
+                            style: prism.AppTextStyle.headline.of(context),
+                          ),
+                          const SizedBox(height: 10),
+                          Wrap(
+                            alignment: WrapAlignment.end,
+                            spacing: 6,
+                            children: [
+                              ElasticControl(
+                                child: prism.TextButton(
+                                  onPressed: () =>
+                                      Navigator.pop(context, false),
+                                  child: const Text('继续编辑'),
+                                ),
+                              ),
+                              ElasticControl(
+                                child: prism.FilledButton(
+                                  onPressed: () => Navigator.pop(context, true),
+                                  child: const Text('放弃更改'),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        ),
+      );
+      if (mounted && discard == true) Navigator.pop(context);
+    } finally {
+      _confirming = false;
+    }
+  }
+
   void _reset() {
     setState(() {
+      _syncing = true;
       _draft = const GenerationSettings();
       _tokens.clear();
       _system.clear();
-      _message = null;
-      _saved = false;
+      _syncing = false;
+      _error = null;
     });
   }
 
@@ -132,7 +282,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
             (canTopP && _draft.sampling == SamplingMode.topP)
         ? _draft.sampling
         : SamplingMode.automatic;
-    return Column(
+    final surface = Column(
       mainAxisSize: widget.inline ? MainAxisSize.max : MainAxisSize.min,
       children: [
         if (!widget.inline && prism.ScaffoldSurface.of(context).hasDragHandle)
@@ -154,7 +304,7 @@ class _SettingsSheetState extends State<SettingsSheet> {
                 GlassIconAction(
                   tooltip: '关闭',
                   icon: const GlyphIcon(Glyphs.close),
-                  onPressed: _busy ? null : () => Navigator.pop(context),
+                  onPressed: _busy ? null : _requestClose,
                   size: prism.TonalButtonSize.section,
                 ),
               ],
@@ -344,7 +494,15 @@ class _SettingsSheetState extends State<SettingsSheet> {
             ],
           ),
         ),
-        if (_message case final message?)
+        if ((_error ??
+                (_busy
+                    ? null
+                    : _isDirty
+                    ? '未保存'
+                    : _didSave
+                    ? '已保存'
+                    : null))
+            case final message?)
           Padding(
             padding: const EdgeInsets.fromLTRB(18, 0, 18, 10),
             child: Text(
@@ -352,12 +510,23 @@ class _SettingsSheetState extends State<SettingsSheet> {
               style: prism.AppTextStyle.footnote
                   .of(context)
                   .copyWith(
-                    color: _saved ? scheme.onSurfaceVariant : scheme.error,
+                    color: _error == null
+                        ? scheme.onSurfaceVariant
+                        : scheme.error,
                   ),
             ),
           ),
       ],
     );
+    return widget.inline
+        ? surface
+        : PopScope(
+            canPop: !_busy && !_isDirty,
+            onPopInvokedWithResult: (didPop, _) {
+              if (!didPop) _requestClose();
+            },
+            child: surface,
+          );
   }
 
   void _openShortcut(VoidCallback open) {
@@ -402,10 +571,10 @@ class _SettingsSheetState extends State<SettingsSheet> {
                     ),
                   ),
                 ElasticControl(
-                  enabled: !_busy,
+                  enabled: !_busy && _isDirty,
                   child: prism.FilledButton(
                     key: const ValueKey('settings-save'),
-                    onPressed: _busy ? null : _save,
+                    onPressed: _busy || !_isDirty ? null : _save,
                     child: Text(_busy ? '保存中…' : '保存'),
                   ),
                 ),

@@ -11,6 +11,7 @@ import '../models/chat_message.dart';
 import 'appearance_scope.dart';
 import 'attachment_preview.dart';
 import 'glass_chip.dart';
+import 'glass_controls.dart';
 import 'prism_motion.dart';
 import 'rich_reply.dart';
 
@@ -19,7 +20,9 @@ class MessageBubble extends StatefulWidget {
     required this.message,
     required this.scheme,
     this.onRetry,
+    this.onRetryOriginal,
     this.onContinue,
+    this.onSelectVersion,
     this.onEdit,
     this.onSpeak,
     this.speaking = false,
@@ -29,7 +32,8 @@ class MessageBubble extends StatefulWidget {
   });
   final ChatMessage message;
   final prism.ColorScheme scheme;
-  final VoidCallback? onRetry, onContinue, onEdit, onSpeak;
+  final VoidCallback? onRetry, onRetryOriginal, onContinue, onEdit, onSpeak;
+  final ValueChanged<String>? onSelectVersion;
   final bool speaking;
   // Optional independently updated phase and timing, shown by the badge.
   final Widget? liveStatus;
@@ -40,6 +44,7 @@ class MessageBubble extends StatefulWidget {
 }
 
 class MessageBubbleState extends State<MessageBubble> {
+  ChatMessage? _inspectedReply;
   bool _showThinking = false;
   bool _showSources = false;
   bool _copied = false;
@@ -152,6 +157,70 @@ class MessageBubbleState extends State<MessageBubble> {
   }
 
   @override
+  void didUpdateWidget(MessageBubble oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.message.id != widget.message.id ||
+        oldWidget.message.versionId != widget.message.versionId) {
+      _inspectedReply = null;
+      _showThinking = false;
+      _showSources = false;
+    }
+  }
+
+  void _inspectVersion() {
+    final replies = widget.message.previousReplies;
+    final at = replies.indexWhere(
+      (item) => item.versionId == _inspectedReply?.versionId,
+    );
+    setState(() {
+      _showThinking = false;
+      _showSources = false;
+      _inspectedReply = at + 1 < replies.length
+          ? replies[at + 1].restore()
+          : null;
+    });
+  }
+
+  Future<void> _showRequestDetails(ChatMessage message) async {
+    final config = message.effectiveGeneration ?? message.generation;
+    if (config == null) return;
+    final used = message.usage;
+    final when = message.createdAt.toLocal();
+    String two(int value) => value.toString().padLeft(2, '0');
+    await prism.showFormSheet<void>(
+      context: context,
+      builder: (context) => Padding(
+        padding: const EdgeInsets.all(20),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('回复详情', style: prism.AppTextStyle.headline.of(context)),
+            const SizedBox(height: 8),
+            Text(config.isPro ? 'DeepSeek V4 Pro' : 'DeepSeek Flash'),
+            Text(
+              config.thinking
+                  ? '推理：${switch (config.effort) {
+                      'low' => '低',
+                      'max' => '最高',
+                      _ => '高',
+                    }}'
+                  : '推理：关',
+            ),
+            Text('联网：${config.search ? '开' : '关'}'),
+            if (config.maxTokens case final limit?) Text('输出上限：$limit Token'),
+            Text(
+              '${when.month}月${when.day}日 ${two(when.hour)}:${two(when.minute)}',
+            ),
+            if (used != null && used.requests > 0)
+              Text('输入 ${used.input} · 输出 ${used.output} Token'),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
   void dispose() {
     _copyTimer?.cancel();
     super.dispose();
@@ -159,7 +228,10 @@ class MessageBubbleState extends State<MessageBubble> {
 
   @override
   Widget build(BuildContext context) {
-    final message = widget.message, scheme = widget.scheme;
+    final current = widget.message;
+    final message = _inspectedReply ?? current;
+    final isLatest = identical(message, current);
+    final scheme = widget.scheme;
     final glass = prism.LiquidGlassStyle.pill(scheme);
     final caption = prism.AppTextStyle.caption1
         .of(context)
@@ -358,21 +430,39 @@ class MessageBubbleState extends State<MessageBubble> {
                 message.status == MessageStatus.failed)
               Padding(
                 padding: const EdgeInsets.only(top: 8),
-                child: Text(switch (message.stopReason) {
-                  'max_tokens' => '已达输出上限',
-                  'stopped' => '已停止',
-                  _ =>
-                    message.status == MessageStatus.interrupted
-                        ? '回复已中断'
-                        : '生成失败',
-                }, style: caption),
+                child: Text(
+                  message.failure?.message ??
+                      switch (message.stopReason) {
+                        'max_tokens' => '已达输出上限',
+                        'stopped' => '已停止',
+                        'process_restarted' => '应用重启，回复已中断',
+                        _ =>
+                          message.status == MessageStatus.interrupted
+                              ? '回复已中断'
+                              : '生成失败',
+                      },
+                  style: caption,
+                ),
               ),
             Wrap(
               spacing: 4,
               runSpacing: 4,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                if (widget.onContinue != null)
+                if (current.previousReplies.isNotEmpty)
+                  GlassChip(
+                    label:
+                        '版本 ${isLatest ? current.previousReplies.length + 1 : current.previousReplies.indexWhere((item) => item.versionId == message.versionId) + 1}/${current.previousReplies.length + 1}',
+                    onTap: _inspectVersion,
+                    glass: glass,
+                  ),
+                if (!isLatest && widget.onSelectVersion != null)
+                  GlassChip(
+                    label: '使用此版本',
+                    onTap: () => widget.onSelectVersion!(message.versionId),
+                    glass: glass,
+                  ),
+                if (isLatest && widget.onContinue != null)
                   GlassChip(
                     label: '继续生成',
                     onTap: widget.onContinue!,
@@ -384,7 +474,9 @@ class MessageBubbleState extends State<MessageBubble> {
                     icon: GlyphIcon(_copied ? Glyphs.check : Glyphs.copy),
                     onPressed: () => _copy(message.content),
                   ),
-                if (widget.onSpeak != null && message.content.isNotEmpty)
+                if (isLatest &&
+                    widget.onSpeak != null &&
+                    message.content.isNotEmpty)
                   prism.IconButton(
                     tooltip: widget.speaking ? '停止朗读' : '朗读',
                     icon: GlyphIcon(
@@ -392,10 +484,33 @@ class MessageBubbleState extends State<MessageBubble> {
                     ),
                     onPressed: widget.onSpeak,
                   ),
-                if (widget.onRetry != null)
-                  prism.TextButton(
-                    onPressed: widget.onRetry,
-                    child: const Text('重新生成'),
+                if (isLatest && widget.onRetry != null)
+                  ElasticControl(
+                    child: prism.TextButton(
+                      onPressed: widget.onRetry,
+                      child: const Text('重新生成'),
+                    ),
+                  ),
+                if (isLatest && widget.onRetryOriginal != null)
+                  GlassActionMenu(
+                    tooltip: '重试选项',
+                    items: [
+                      prism.PopupMenuItem(
+                        label: '使用当前参数',
+                        onPressed: widget.onRetry,
+                      ),
+                      prism.PopupMenuItem(
+                        label: '按原参数重试',
+                        onPressed: widget.onRetryOriginal,
+                      ),
+                    ],
+                  ),
+                if ((message.effectiveGeneration ?? message.generation)
+                    case final config?)
+                  GlassChip(
+                    label: config.isPro ? 'V4 Pro' : 'Flash',
+                    onTap: () => unawaited(_showRequestDetails(message)),
+                    glass: glass,
                   ),
               ],
             ),

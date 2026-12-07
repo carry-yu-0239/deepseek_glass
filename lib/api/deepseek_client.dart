@@ -6,6 +6,7 @@ import 'package:http_parser/http_parser.dart';
 import 'package:uuid/uuid.dart';
 import '../models/chat_message.dart';
 import '../models/generation_settings.dart';
+import '../models/reply_failure.dart';
 import '../models/usage.dart';
 import 'request_history.dart';
 
@@ -21,6 +22,7 @@ class DeepSeekClient {
   bool generateTitle = false;
   void Function(String title)? onTitle;
   void Function(DeepSeekUsage latest)? onUsage;
+  void Function(GenerationSettings settings)? onEffectiveSettings;
 
   /// Fast path for UI state. Text fragments come from [streamReply] itself.
   void Function(DeepSeekBlockUpdate update)? onBlockUpdate;
@@ -98,7 +100,10 @@ class DeepSeekClient {
     final hasDocument = hasBlock('document');
     final hasImage = hasBlock('image');
     if (hasImage && settings.isPro) {
-      throw const DeepSeekFailure('图片需要使用 DeepSeek Flash');
+      throw const DeepSeekFailure(
+        '图片需要使用 DeepSeek Flash',
+        kind: ReplyFailureKind.attachment,
+      );
     }
     final link =
         settings.readLinks &&
@@ -171,6 +176,16 @@ class DeepSeekClient {
       if (!hasDocument) 'safety_check': {'level': 'high'},
       if (wantsTitle || !hasDocument) 'title': {'enabled': wantsTitle},
     };
+    onEffectiveSettings?.call(
+      GenerationSettings.fromJson({
+        ...settings.toJson(),
+        'thinking': thinking,
+        'search': !hasDocument && webSearch,
+        'readLinks': link,
+        'sampling': sampling.name,
+        if (sampling == SamplingMode.topP) 'topP': payload['top_p'],
+      }),
+    );
     final deadline = Completer<void>();
     final timer = Timer(totalTimeout, () => deadline.complete());
     final request =
@@ -218,7 +233,10 @@ class DeepSeekClient {
         final body = await response.stream.bytesToString().timeout(
           connectionTimeout,
         );
-        throw Exception(_decodeError(body, response.statusCode));
+        throw DeepSeekFailure(
+          _decodeError(body, response.statusCode),
+          statusCode: response.statusCode,
+        );
       }
       if (!(response.headers['content-type'] ?? '').toLowerCase().contains(
         'text/event-stream',
@@ -254,7 +272,17 @@ class DeepSeekClient {
             event['type'] == 'error' ||
             event.containsKey('error')) {
           final error = event['error'];
-          throw Exception(error is Map ? error['message'] ?? '服务端异常' : '服务端异常');
+          final category = error is Map ? error['type'] : null;
+          throw DeepSeekFailure(
+            '服务端异常',
+            kind: switch (category) {
+              'authentication_error' ||
+              'permission_error' => ReplyFailureKind.authentication,
+              'rate_limit_error' => ReplyFailureKind.rateLimited,
+              'overloaded_error' || 'api_error' => ReplyFailureKind.service,
+              _ => ReplyFailureKind.response,
+            },
+          );
         }
         final index = event['index'];
         switch (event['type']) {
@@ -348,9 +376,17 @@ class DeepSeekClient {
             return;
         }
       }
-      throw const FormatException('连接在回复完成前断开，请重试。');
+      throw const DeepSeekFailure(
+        '连接在回复完成前断开，请重试。',
+        kind: ReplyFailureKind.connection,
+      );
     } on TimeoutException {
-      throw Exception('网络连接或响应超时，请重试。');
+      throw const DeepSeekFailure(
+        '网络连接或响应超时，请重试。',
+        kind: ReplyFailureKind.timeout,
+      );
+    } on http.ClientException {
+      throw const DeepSeekFailure('网络连接已断开', kind: ReplyFailureKind.connection);
     } finally {
       timer.cancel();
       if (!deadline.isCompleted) deadline.complete();
@@ -518,8 +554,10 @@ class _FragmentBuffer {
 }
 
 class DeepSeekFailure implements Exception {
-  const DeepSeekFailure(this.message);
+  const DeepSeekFailure(this.message, {this.statusCode, this.kind});
   final String message;
+  final int? statusCode;
+  final ReplyFailureKind? kind;
   @override
   String toString() => message;
 }

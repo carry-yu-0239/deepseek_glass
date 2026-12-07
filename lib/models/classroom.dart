@@ -140,3 +140,80 @@ class ClassroomSnapshot {
   // answer never cites a newly imported document by the same ID.
   final int nextSegment, nextDocument;
 }
+
+/// A conversation's authorization to the source classroom. Live bindings have
+/// no ceilings; descendants inherit only the evidence committed at the fork.
+class ClassroomBinding {
+  const ClassroomBinding.live(this.classroomId)
+    : segmentLimit = null,
+      documentLimit = null;
+
+  const ClassroomBinding._(
+    this.classroomId,
+    this.segmentLimit,
+    this.documentLimit,
+  );
+
+  final String classroomId;
+  final int? segmentLimit, documentLimit;
+  bool get isPinned => segmentLimit != null;
+
+  factory ClassroomBinding.fromJson(Map json) {
+    final id = json['id'] as String;
+    final segment = json['segments'] as int?;
+    final document = json['documents'] as int?;
+    if (id.isEmpty ||
+        id.length > 128 ||
+        (segment == null) != (document == null) ||
+        (segment != null && (segment < 1 || document! < 1))) {
+      throw const FormatException('Invalid classroom binding');
+    }
+    return ClassroomBinding._(id, segment, document);
+  }
+
+  Map<String, Object?> toJson() => {
+    'id': classroomId,
+    if (segmentLimit case final value?) 'segments': value,
+    if (documentLimit case final value?) 'documents': value,
+  };
+
+  ClassroomBinding inherit(ClassroomSnapshot snapshot) => isPinned
+      ? this
+      : ClassroomBinding._(
+          classroomId,
+          snapshot.nextSegment,
+          snapshot.nextDocument,
+        );
+
+  ClassroomSnapshot viewOf(ClassroomSnapshot source) {
+    final segmentsUpTo = segmentLimit;
+    final documentsUpTo = documentLimit;
+    if (segmentsUpTo == null || documentsUpTo == null) return source;
+    bool within(String id, String prefix, int ceiling) {
+      if (!id.startsWith(prefix)) return false;
+      final value = int.tryParse(id.substring(prefix.length));
+      return value != null && value > 0 && value < ceiling;
+    }
+
+    final segments = source.segments
+        .where((segment) => within(segment.id, 'C', segmentsUpTo))
+        .toList(growable: false);
+    final segmentIds = segments.map((item) => item.id).toSet();
+    return ClassroomSnapshot(
+      segments: segments,
+      documents: source.documents
+          .where((document) => within(document.id, 'D', documentsUpTo))
+          .toList(growable: false),
+      // Unattributed gaps cannot be proven to have existed at the fork.
+      audioReceipts: source.audioReceipts
+          .where(
+            (receipt) =>
+                receipt.segmentIds.isNotEmpty &&
+                receipt.segmentIds.every(segmentIds.contains),
+          )
+          .toList(growable: false),
+      nextSegment: segmentsUpTo,
+      nextDocument: documentsUpTo,
+    );
+  }
+}

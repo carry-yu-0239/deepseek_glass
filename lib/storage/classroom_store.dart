@@ -267,9 +267,17 @@ class ClassroomStore {
   /// Records a result or durable gap and its immutable capture identity in the
   /// same atomic write. If the worker crashes before releasing the audio,
   /// reapplying the job cannot allocate new citation IDs.
-  Future<ClassroomSnapshot> commitAudioJob(AudioJob job) => _enqueue(() async {
-    final target = await _path(job.classroomId);
-    final state = await _read(target, job.classroomId);
+  Future<ClassroomSnapshot> commitAudioJob(AudioJob job) =>
+      commitAudioJobForResource(job.classroomId, job);
+
+  // The queue remains keyed to the capture-owning conversation. Authentication
+  // of evidence bytes is bound to the shared classroom resource instead.
+  Future<ClassroomSnapshot> commitAudioJobForResource(
+    String resourceId,
+    AudioJob job,
+  ) => _enqueue(() async {
+    final target = await _path(resourceId);
+    final state = await _read(target, resourceId);
     final previous = state.audioReceipts
         .where((r) => r.chunkId == job.chunkId)
         .firstOrNull;
@@ -337,7 +345,7 @@ class ClassroomStore {
       });
     return _write(
       target,
-      job.classroomId,
+      resourceId,
       ClassroomSnapshot(
         segments: List.unmodifiable(segments),
         documents: state.documents,

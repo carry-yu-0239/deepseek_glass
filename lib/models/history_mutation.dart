@@ -22,18 +22,7 @@ class HistoryMutation {
   final Object _value;
 
   ChatSession preview(ChatSession original) {
-    final snapshot = ChatSession(
-      id: original.id,
-      parentId: original.parentId,
-      messages: original.messages,
-      name: original.name,
-      projectId: original.projectId,
-      pinned: original.pinned,
-      favorite: original.favorite,
-      archived: original.archived,
-      classroomMode: original.classroomMode,
-      hasClassroomRecord: original.hasClassroomRecord,
-    );
+    final snapshot = original.historySnapshot();
     apply(snapshot);
     return snapshot;
   }

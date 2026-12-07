@@ -58,6 +58,8 @@ class ClassroomViewState {
     this.gapCount = 0,
     this.canStart = true,
     this.canEditFiles = true,
+    this.pinnedEvidence = false,
+    this.canJoinLive = false,
   });
 
   final ClassroomPhase phase;
@@ -65,7 +67,7 @@ class ClassroomViewState {
   final List<ClassroomFile> files;
   final String? error;
   final int pendingCount, gapCount;
-  final bool canStart, canEditFiles, modeEnabled;
+  final bool canStart, canEditFiles, modeEnabled, pinnedEvidence, canJoinLive;
 }
 
 Future<void> showClassroom(
@@ -74,6 +76,7 @@ Future<void> showClassroom(
   required Future<void> Function() onStart,
   Future<void> Function()? onResumePending,
   Future<void> Function()? onEnter,
+  Future<void> Function()? onJoinLive,
   required Future<void> Function() onStop,
   required Future<void> Function() onAddFiles,
   required Future<void> Function(String id) onRemoveFile,
@@ -85,6 +88,7 @@ Future<void> showClassroom(
     onStart: onStart,
     onResumePending: onResumePending,
     onEnter: onEnter,
+    onJoinLive: onJoinLive,
     onStop: onStop,
     onAddFiles: onAddFiles,
     onRemoveFile: onRemoveFile,
@@ -99,6 +103,7 @@ class ClassroomSheet extends StatefulWidget {
     required this.onStart,
     this.onResumePending,
     this.onEnter,
+    this.onJoinLive,
     required this.onStop,
     required this.onAddFiles,
     required this.onRemoveFile,
@@ -107,7 +112,7 @@ class ClassroomSheet extends StatefulWidget {
 
   final ValueListenable<ClassroomViewState> state;
   final Future<void> Function() onStart, onStop, onAddFiles;
-  final Future<void> Function()? onResumePending, onEnter;
+  final Future<void> Function()? onResumePending, onEnter, onJoinLive;
   final Future<void> Function(String id) onRemoveFile;
   final void Function(ClassroomQuote) onQuote;
 
@@ -316,7 +321,27 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                                       ),
                                     ),
                                   ],
+                                  if (state.pinnedEvidence &&
+                                      widget.onJoinLive != null) ...[
+                                    const SizedBox(height: 10),
+                                    ElasticControl(
+                                      child: prism.TextButton(
+                                        key: const ValueKey(
+                                          'classroom-join-live',
+                                        ),
+                                        onPressed:
+                                            !state.canJoinLive || intermediate
+                                            ? null
+                                            : () => _perform(
+                                                widget.onJoinLive!,
+                                                error: '无法关联课堂',
+                                              ),
+                                        child: const Text('关联当前课堂进度'),
+                                      ),
+                                    ),
+                                  ],
                                   if (state.modeEnabled &&
+                                      !state.pinnedEvidence &&
                                       state.phase == ClassroomPhase.idle) ...[
                                     const SizedBox(height: 8),
                                     Text(
@@ -329,6 +354,7 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                                     ),
                                   ],
                                   if (state.modeEnabled &&
+                                      !state.pinnedEvidence &&
                                       (state.phase == ClassroomPhase.idle ||
                                           resumable)) ...[
                                     const SizedBox(height: 10),

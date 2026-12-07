@@ -32,6 +32,8 @@ ChatMessage revokeProjectAttachments(
   }
   if (revoke.isEmpty) return question;
   return ChatMessage(
+    id: question.id,
+    versionId: question.versionId,
     role: question.role,
     content: question.content,
     createdAt: question.createdAt,
