@@ -20,14 +20,19 @@ if ! details="$("$build_tools/apksigner" verify --verbose --print-certs "$apk")"
   printf '%s\n' "$details" >&2
   fail 'apksigner could not verify APK integrity'
 fi
+# Recent build-tools identify the signing scheme (e.g. "V2 Signer:"),
+# whereas older builds print a numbered signer without a scheme.
+signer_count="$(awk '/^Number of signers: / {print $NF}' <<< "$details" | tr -d '\r')"
+[[ -z "$signer_count" || "$signer_count" == 1 ]] ||
+  fail "Expected one signer, got: $signer_count"
 fingerprints="$(awk '
   { sub(/\r$/, "") }
-  /^[[:space:]]*Signer #[0-9]+ certificate SHA-256 digest:[[:space:]]*/ {
-    sub(/^[[:space:]]*Signer #[0-9]+ certificate SHA-256 digest:[[:space:]]*/, "")
+  /^[[:space:]]*(Signer #[0-9]+|V[0-9]+([.][0-9]+)? Signer( #[0-9]+)?:) certificate SHA-256 digest:[[:space:]]*/ {
+    sub(/^[[:space:]]*(Signer #[0-9]+|V[0-9]+([.][0-9]+)? Signer( #[0-9]+)?:) certificate SHA-256 digest:[[:space:]]*/, "")
     gsub(/[:[:space:]]/, "")
     print tolower($0)
   }
-' <<< "$details")"
+' <<< "$details" | sort -u)"
 if [[ ! "$fingerprints" =~ ^[0-9a-f]{64}$ ]]; then
   printf '%s\n' "$details" >&2
   fail 'Expected exactly one SHA-256 signing certificate'
