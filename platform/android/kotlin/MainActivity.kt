@@ -28,6 +28,8 @@ class MainActivity : FlutterActivity() {
     private var sessionToOpen: String? = null
     private var classroom: ClassroomCapture? = null
     private var awaitingClassroom: MethodChannel.Result? = null
+    private var awaitingClassroomOwner: ClassroomSpool.Owner? = null
+    private val classroomSpool by lazy { ClassroomSpool(File(filesDir, "glassseek-classroom-handoff-v1")) }
     private val classroomJobs = Executors.newSingleThreadExecutor()
     private var awaitingMic: MethodChannel.Result? = null
     private var capture: WavCapture? = null
@@ -52,6 +54,7 @@ class MainActivity : FlutterActivity() {
         classroom?.stop()
         awaitingClassroom?.error("MIC_CANCELLED", "转录已取消", null)
         awaitingClassroom = null
+        awaitingClassroomOwner = null
         super.onStop()
     }
 
@@ -103,6 +106,7 @@ class MainActivity : FlutterActivity() {
         discardRecording()
         awaitingClassroom?.error("MIC_CANCELLED", "转录已取消", null)
         awaitingClassroom = null
+        awaitingClassroomOwner = null
         classroom?.discard()
         classroom = null
         classroomJobs.shutdown()
@@ -127,25 +131,72 @@ class MainActivity : FlutterActivity() {
             }
             "capturePhoto" -> camera.start(result)
             "classroomStart" -> {
+                val ownerId = call.argument<String>("classroomId")
+                val epoch = call.argument<String>("captureEpoch")
+                val owner = try {
+                    if (ownerId == null && epoch == null) null
+                    else ClassroomSpool.Owner(ownerId ?: "", epoch ?: "")
+                } catch (_: IllegalArgumentException) {
+                    return result.error("AUDIO_OWNER", "无效的课堂录音会话", null)
+                }
+                if (classroom?.hasFinished() == true) classroom = null
                 if (awaitingClassroom != null || awaitingMic != null || capture != null || finishingCapture != null || classroom != null) {
                     result.error("MIC_BUSY", "麦克风正在使用", null)
                 } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                     awaitingClassroom = result
+                    awaitingClassroomOwner = owner
                     requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_CLASSROOM_MIC)
-                } else startClassroom(result)
+                } else startClassroom(result, owner)
             }
-            "classroomTake" -> result.success(classroom?.take() ?: mapOf("ended" to true))
-            "classroomFlush" -> {
-                val current = classroom ?: return result.success(mapOf("ended" to true))
-                classroomJobs.execute {
-                    val value = try { current.flush() } catch (_: Exception) { mapOf("error" to true) }
-                    runOnUiThread { result.success(value) }
+            "classroomTake" -> {
+                val owner = call.argument<String>("classroomId")
+                val current = classroom
+                if (owner == null) {
+                    result.success(current?.take() ?: mapOf("ended" to true))
+                } else classroomIo(result) {
+                    if (current != null && current.belongsTo(owner)) current.take()
+                    else mapOf("chunks" to classroomSpool.peek(owner), "ended" to true)
                 }
             }
+            "classroomFlush" -> {
+                val owner = call.argument<String>("classroomId")
+                val current = classroom
+                classroomIo(result) {
+                    if (current != null && (owner == null || current.belongsTo(owner))) current.flush()
+                    else if (owner != null) mapOf("chunks" to classroomSpool.peek(owner), "ended" to true)
+                    else mapOf("ended" to true)
+                }
+            }
+            "classroomFence" -> {
+                val owner = call.argument<String>("classroomId")
+                val current = classroom
+                result.success(if (owner != null && current?.belongsTo(owner) == true) current.fence() else null)
+            }
+            "classroomAck" -> {
+                val owner = call.argument<String>("classroomId") ?: return result.error("AUDIO_OWNER", "缺少课堂会话", null)
+                val ids = call.argument<List<String>>("chunkIds") ?: return result.error("AUDIO_OWNER", "缺少录音分片", null)
+                classroomIo(result) { classroomSpool.acknowledge(owner, ids); null }
+            }
+            "classroomDeletePending" -> {
+                val owner = call.argument<String>("classroomId") ?: return result.error("AUDIO_OWNER", "缺少课堂会话", null)
+                if (classroom?.belongsTo(owner) == true || awaitingClassroomOwner?.classroomId == owner) {
+                    return result.error("MIC_BUSY", "请先停止课堂录音", null)
+                }
+                classroomIo(result) { classroomSpool.deleteClassroom(owner); null }
+            }
             "classroomStop" -> {
-                awaitingClassroom?.error("MIC_CANCELLED", "转录已取消", null)
-                awaitingClassroom = null
-                val current = classroom ?: return result.success(mapOf("ended" to true))
+                val owner = call.argument<String>("classroomId")
+                val pendingOwner = awaitingClassroomOwner?.classroomId
+                if (owner == null || owner == pendingOwner) {
+                    awaitingClassroom?.error("MIC_CANCELLED", "转录已取消", null)
+                    awaitingClassroom = null
+                    awaitingClassroomOwner = null
+                }
+                val current = classroom
+                if (current == null || (owner != null && !current.belongsTo(owner))) {
+                    if (owner == null) return result.success(mapOf("ended" to true))
+                    return classroomIo(result) { mapOf("chunks" to classroomSpool.peek(owner), "ended" to true) }
+                }
                 current.stop()
                 classroomJobs.execute {
                     val value = try { current.finish() } catch (_: Exception) {
@@ -153,7 +204,7 @@ class MainActivity : FlutterActivity() {
                         mapOf("ended" to true, "error" to true)
                     }
                     runOnUiThread {
-                        if (classroom === current) classroom = null
+                        if (classroom === current && current.hasFinished()) classroom = null
                         result.success(value)
                     }
                 }
@@ -280,7 +331,9 @@ class MainActivity : FlutterActivity() {
         if (requestCode == REQUEST_CLASSROOM_MIC) {
             val pending = awaitingClassroom ?: return
             awaitingClassroom = null
-            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startClassroom(pending)
+            val owner = awaitingClassroomOwner
+            awaitingClassroomOwner = null
+            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startClassroom(pending, owner)
             else pending.error("MIC_PERMISSION", "未授予麦克风权限", null)
             return
         }
@@ -294,14 +347,25 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun startClassroom(result: MethodChannel.Result) {
+    private fun classroomIo(result: MethodChannel.Result, work: () -> Any?) {
+        classroomJobs.execute {
+            try {
+                val response = work()
+                runOnUiThread { result.success(response) }
+            } catch (_: Exception) {
+                runOnUiThread { result.error("AUDIO_STORAGE", "无法读取或保存课堂录音", null) }
+            }
+        }
+    }
+
+    private fun startClassroom(result: MethodChannel.Result, owner: ClassroomSpool.Owner?) {
         if (!GenerationService.appVisible || capture != null || finishingCapture != null || classroom != null) {
             result.error("MIC_BUSY", "请在前台启动转录", null)
             return
         }
         try {
             val dir = File(cacheDir, CLASSROOM_DIR).apply { mkdirs() }
-            classroom = ClassroomCapture.start(dir)
+            classroom = ClassroomCapture.start(dir, if (owner == null) null else classroomSpool, owner)
             result.success(null)
         } catch (_: Exception) {
             result.error("AUDIO", "无法打开麦克风", null)

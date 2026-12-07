@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:file_picker/file_picker.dart';
@@ -9,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/workspace.dart';
+import 'encrypted_file_blob.dart';
 
 class WorkspaceException implements Exception {
   const WorkspaceException(this.message);
@@ -53,7 +53,6 @@ class WorkspaceStore {
   static const _dirName = 'glassseek-workspace-v1';
   static const _stageName = 'glassseek-workspace-send-v1';
   static const _indexName = 'workspace.index';
-  static const _blockSize = 128 * 1024;
   static const _overhead = 28;
   static const _maxIndexSize = 8 * 1024 * 1024;
   static Future<void> _tail = Future.value();
@@ -436,42 +435,16 @@ class WorkspaceStore {
     SecretKey key,
     File file,
   ) async {
-    final target = await file.open(mode: FileMode.write);
-    var position = 0, used = 0, index = 0;
-    final buffer = Uint8List(_blockSize);
-    Future<void> emit() async {
-      final box = await _cipher.encrypt(
-        Uint8List.sublistView(buffer, 0, used),
-        secretKey: key,
-        aad: _aad(item, index++, used),
-      );
-      await target.writeFrom(box.concatenation());
-      used = 0;
-    }
-
     try {
-      await for (final data in _source(source)) {
-        if (data.length > item.size - position) {
-          throw const WorkspaceException('文件大小已变化，请重新选择');
-        }
-        position += data.length;
-        for (var offset = 0; offset < data.length;) {
-          final available = _blockSize - used;
-          final count = data.length - offset < available
-              ? data.length - offset
-              : available;
-          buffer.setRange(used, used + count, data, offset);
-          used += count;
-          offset += count;
-          if (used == _blockSize) await emit();
-        }
-      }
-      if (position != item.size)
-        throw const WorkspaceException('文件大小已变化，请重新选择');
-      if (used != 0) await emit();
-      await target.flush();
-    } finally {
-      await target.close();
+      await EncryptedFileBlob(_cipher).write(
+        source: _source(source),
+        size: item.size,
+        key: key,
+        file: file,
+        aad: (chunk, size) => _aad(item, chunk, size),
+      );
+    } on FormatException {
+      throw const WorkspaceException('文件大小已变化，请重新选择');
     }
   }
 
@@ -482,40 +455,21 @@ class WorkspaceStore {
     File plain,
   ) async {
     RandomAccessFile? target;
-    RandomAccessFile? source;
     try {
-      final expected =
-          item.size + ((item.size + _blockSize - 1) ~/ _blockSize) * _overhead;
-      if (await file.length() != expected) throw const FormatException();
-      source = await file.open();
       target = await plain.open(mode: FileMode.write);
-      var count = 0;
-      for (var offset = 0; offset < item.size; offset += _blockSize) {
-        final remaining = item.size - offset;
-        final bytes = remaining < _blockSize ? remaining : _blockSize;
-        final encrypted = await source.read(bytes + _overhead);
-        if (encrypted.length != bytes + _overhead)
-          throw const FormatException();
-        final chunk = await _cipher.decrypt(
-          SecretBox.fromConcatenation(
-            encrypted,
-            nonceLength: 12,
-            macLength: 16,
-          ),
-          secretKey: key,
-          aad: _aad(item, count++, bytes),
-        );
-        await target.writeFrom(chunk);
+      await for (final bytes in EncryptedFileBlob(_cipher).read(
+        file: file,
+        size: item.size,
+        key: key,
+        aad: (chunk, size) => _aad(item, chunk, size),
+      )) {
+        await target.writeFrom(bytes);
       }
       await target.flush();
     } on Object {
       throw const WorkspaceException('资料缺失或已损坏');
     } finally {
-      try {
-        await target?.close();
-      } finally {
-        await source?.close();
-      }
+      await target?.close();
     }
   }
 

@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:collection';
 
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/foundation.dart' show kIsWeb, listEquals;
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, kIsWeb, listEquals;
 import 'package:flutter/gestures.dart' show kPrimaryButton;
 import 'package:flutter/rendering.dart' show ScrollDirection;
 import 'package:flutter/widgets.dart';
@@ -18,6 +19,7 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 import 'api/deepseek_client.dart';
 import 'api/request_history.dart';
 import 'models/chat_message.dart';
+import 'models/draft_snapshot.dart';
 import 'models/classroom.dart';
 import 'services/classroom_context.dart';
 import 'services/classroom_audio.dart';
@@ -33,6 +35,7 @@ import 'ui/glass_controls.dart';
 import 'ui/composer_send_control.dart';
 import 'ui/message_bubble.dart';
 import 'storage/local_store.dart';
+import 'storage/draft_asset_store.dart';
 import 'storage/workspace_store.dart';
 import 'services/android_bridge.dart';
 import 'services/android_speech.dart';
@@ -53,12 +56,14 @@ class GlassSeekApp extends StatefulWidget {
     this.clientFactory,
     this.predictionFactory,
     this.store,
+    this.draftAssetStore,
     this.workspaceStore,
     this.classroomStore,
   });
   final DeepSeekClient Function()? clientFactory;
   final PromptPredictionController Function()? predictionFactory;
   final LocalStore? store;
+  final DraftAssetStore? draftAssetStore;
   final WorkspaceStore? workspaceStore;
   final ClassroomStore? classroomStore;
   @override
@@ -68,6 +73,7 @@ class GlassSeekApp extends StatefulWidget {
 class _GlassSeekAppState extends State<GlassSeekApp>
     with WidgetsBindingObserver {
   late final _store = widget.store ?? LocalStore();
+  late final _draftAssets = widget.draftAssetStore ?? DraftAssetStore();
   late final _workspaceStore = widget.workspaceStore ?? WorkspaceStore();
   late final _classroomStore =
       widget.classroomStore ??
@@ -95,6 +101,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   bool _workspaceFailed = false;
   final _references = <String, WorkspaceFile>{};
   final _referenceDrafts = <String, Map<String, WorkspaceFile>>{};
+  final _restoredReferenceIds = <String, List<String>>{};
+  final _draftUpdatedAt = <String, DateTime>{};
+  bool _workspaceReady = false;
   late final _predictions =
       widget.predictionFactory?.call() ?? PromptPredictionController();
   ChatProject? get _project => _workspace.project(_activeSession.projectId);
@@ -128,6 +137,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   bool get _busy => _activeRun != null;
   bool get _canNavigate =>
       !_uploading &&
+      !_importingDraft &&
       !_classroomPreparing &&
       !_classroomPicking &&
       _classroomSheetSession == null &&
@@ -141,11 +151,22 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   GenerationSettings _settings = const GenerationSettings();
   final _files = <PlatformFile>[];
   final _focus = FocusNode();
-  bool _picking = false;
+  bool get _usesSoftKeyboard =>
+      defaultTargetPlatform == TargetPlatform.android ||
+      defaultTargetPlatform == TargetPlatform.iOS;
+
+  // End an explicit editing session before navigation or a modal route.
+  // Pure draft updates never begin one.
+  void _endComposerEditing() {
+    if (_focus.hasFocus) _focus.unfocus();
+  }
+
+  bool _picking = false, _importingDraft = false;
   bool _uploading = false;
   bool get _hasKey => _apiKey?.isNotEmpty ?? false;
   bool get _ready =>
       !_busy &&
+      !_importingDraft &&
       !_uploading &&
       !_recording &&
       !_startingRecording &&
@@ -197,6 +218,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           .catchError((Object _) {}),
     );
     unawaited(_restoreWorkspace());
+    if (!kIsWeb) {
+      unawaited(_draftAssets.purgeSendCopies().catchError((Object _) {}));
+    }
     _shares = AndroidBridge.incoming.listen(_receiveShare);
     _openSession = AndroidBridge.openSession.listen(_openFromNotification);
     unawaited(
@@ -214,7 +238,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   }
 
   void _drainPendingNavigation() {
-    if (!mounted || !_canNavigate) return;
+    if (!mounted || !_canNavigate || _picking) return;
     final target = _requestedSession;
     if (target != null) _openFromNotification(target);
     final queued = List.of(_queuedShares);
@@ -250,9 +274,40 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     try {
       final snapshot = await _workspaceStore.read();
       if (!mounted) return;
-      setState(() => _workspace = snapshot);
+      setState(() {
+        _workspace = snapshot;
+        _workspaceFailed = false;
+        _workspaceReady = true;
+        _resolveRestoredReferences();
+      });
     } catch (_) {
       if (mounted) setState(() => _workspaceFailed = true);
+    }
+  }
+
+  void _resolveRestoredReferences() {
+    if (!_workspaceReady || _workspaceFailed) return;
+    for (final session in _sessions) {
+      final allowed = {
+        for (final file in _workspace.filesFor(session.projectId))
+          file.id: file,
+      };
+      final pending = _restoredReferenceIds[session.id];
+      if (pending == null) continue;
+      final resolved = <String, WorkspaceFile>{
+        for (final id in pending)
+          if (allowed[id] case final file?) id: file,
+      };
+      if (resolved.isNotEmpty) {
+        (_referenceDrafts[session.id] ??= {}).addAll(resolved);
+        if (isCurrentSession(session)) _references.addAll(resolved);
+      }
+      final missing = pending.where((id) => !resolved.containsKey(id)).toList();
+      if (missing.isEmpty) {
+        _restoredReferenceIds.remove(session.id);
+      } else {
+        _restoredReferenceIds[session.id] = missing;
+      }
     }
   }
 
@@ -284,7 +339,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       setState(() => _error = '无法读取资料库');
       return;
     }
-    _focus.unfocus();
+    _endComposerEditing();
     final result = await showGlassWorkspaces(
       context,
       store: _workspaceStore,
@@ -368,13 +423,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       }
     }
     _refreshPredictions();
-    _focus.requestFocus();
+    _persistDraftChange();
   }
 
   Future<void> _pickWorkspaceReference() async {
     if (!_ready || _attachmentCount >= 5) return;
     final opening = _activeSession;
     final before = _input.value;
+    _endComposerEditing();
     final selected = await showWorkspaceFilePicker(
       context,
       snapshot: _workspace,
@@ -393,6 +449,12 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       final preferences = await _store.readGenerationSettings();
       final saved = await _store.readSessions();
       if (!mounted) return;
+      final committedDrafts = _store.draftSnapshots;
+      if (!kIsWeb) {
+        unawaited(
+          _draftAssets.sweepUnowned(committedDrafts).catchError((Object _) {}),
+        );
+      }
       setState(() {
         _apiKey = key;
         _settings = preferences;
@@ -405,11 +467,38 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             orElse: () => _sessions.first,
           );
         }
-        _drafts.addAll(
-          _store.draftTexts.map(
-            (id, text) => MapEntry(id, (text: text, files: <PlatformFile>[])),
-          ),
-        );
+        final snapshots = {
+          for (final entry in _store.draftTexts.entries)
+            entry.key: DraftSnapshot(text: entry.value),
+          ...committedDrafts,
+        };
+        for (final session in _sessions) {
+          final draft = snapshots[session.id];
+          if (draft == null) continue;
+          _drafts[session.id] = (
+            text: draft.text,
+            files: [
+              if (!kIsWeb)
+                for (final attachment in draft.attachments)
+                  _draftAssets.forComposer(session.id, attachment),
+            ],
+          );
+          if (draft.updatedAt case final updated?) {
+            _draftUpdatedAt[session.id] = updated;
+          }
+          if (draft.references.isNotEmpty) {
+            _restoredReferenceIds[session.id] = draft.references;
+          }
+          if (draft.quote case final quote?) {
+            _classroomQuotes[session.id] = ClassroomQuote(
+              snippetId: quote.snippetId,
+              text: quote.text,
+              at: quote.at ?? DateTime.fromMillisecondsSinceEpoch(0),
+            );
+          }
+        }
+        _resolveRestoredReferences();
+        _files.addAll(_drafts[_activeSession.id]?.files ?? const []);
         _readingOffsets.addAll(_store.readingOffsets);
         _pendingOffset = _readingOffsets[_activeSession.id];
         _following = _pendingOffset == null;
@@ -437,9 +526,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       _runs[id]?.checkpointData();
     }
     _dirtySessions.clear();
+    _rememberDraft();
     _store
-      ..draftTexts = {
-        for (final item in _drafts.entries) item.key: item.value.text,
+      ..draftSnapshots = {
+        for (final session in _sessions) session.id: _draftSnapshot(session.id),
       }
       ..readingOffsets = _readingOffsets
       ..dirtySessionIds = dirty;
@@ -449,6 +539,30 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       _dirtySessions.addAll(dirty);
       rethrow;
     }
+  }
+
+  DraftSnapshot _draftSnapshot(String id) {
+    final draft = _drafts[id];
+    final quote = _classroomQuotes[id];
+    return DraftSnapshot(
+      text: draft?.text ?? '',
+      attachments: [
+        for (final file in draft?.files ?? const <PlatformFile>[])
+          if (DraftAssetStore.metadata(file) case final asset?) asset,
+      ],
+      references: {
+        ...?_referenceDrafts[id]?.keys,
+        ...?_restoredReferenceIds[id],
+      },
+      quote: quote == null
+          ? null
+          : DraftClassroomQuote(
+              snippetId: quote.snippetId,
+              text: quote.text,
+              at: quote.at,
+            ),
+      updatedAt: _draftUpdatedAt[id],
+    );
   }
 
   Future<bool> _saveSafely() async {
@@ -469,6 +583,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         _startingRecording ||
         _transcribing)
       return;
+    _endComposerEditing();
     await prism.showFormSheet<void>(
       context: context,
       builder: (_) => _settingsPanel(),
@@ -532,7 +647,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       _predictions.clear();
       unawaited(_saveSafely());
     }
-    _focus.unfocus();
+    _endComposerEditing();
     _publishClassroom(session.id);
     unawaited(_readClassroom(session.id));
     try {
@@ -557,16 +672,12 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         onQuote: (quote) {
           if (!mounted || !isCurrentSession(session)) return;
           setState(() => _classroomQuotes[session.id] = quote);
+          _persistDraftChange();
         },
       );
     } finally {
       _classroomSheetSession = null;
       if (mounted) scheduleMicrotask(_drainPendingNavigation);
-      if (mounted &&
-          isCurrentSession(session) &&
-          _classroomQuotes.containsKey(session.id)) {
-        _focus.requestFocus();
-      }
     }
   }
 
@@ -867,6 +978,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     final session = _activeSession;
     _picking = true;
     try {
+      _endComposerEditing();
       final file = await AndroidBridge.capturePhoto();
       if (file == null || !mounted || !isCurrentSession(session) || !_ready)
         return;
@@ -874,17 +986,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         setState(() => _error = '照片未添加，请检查文件大小或附件数量');
         return;
       }
-      setState(() {
-        _files.add(file);
-        _error = null;
-      });
-      _refreshPredictions();
+      await _importDraftFiles(session, [file]);
     } catch (_) {
       if (mounted && isCurrentSession(session)) {
         setState(() => _error = '无法拍照，请检查系统相机');
       }
     } finally {
       _picking = false;
+      if (mounted) scheduleMicrotask(_drainPendingNavigation);
     }
   }
 
@@ -912,6 +1021,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     final openingSession = _activeSession;
     _picking = true;
     try {
+      _endComposerEditing();
       final result = await FilePicker.platform.pickFiles(
         allowMultiple: true,
         type: FileType.custom,
@@ -954,17 +1064,87 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           )
           .toList();
       final accepted = chosen.take(5 - _attachmentCount).toList();
-      setState(() {
-        _files.addAll(accepted);
-        _error = accepted.length < result.files.length
-            ? '部分附件未添加：请检查大小、数量或重复文件'
-            : null;
-      });
+      await _importDraftFiles(
+        openingSession,
+        accepted,
+        rejected: accepted.length < result.files.length,
+      );
     } catch (_) {
       if (mounted) setState(() => _error = '无法打开附件');
     } finally {
       _picking = false;
+      if (mounted) scheduleMicrotask(_drainPendingNavigation);
     }
+  }
+
+  Future<void> _importDraftFiles(
+    ChatSession owner,
+    List<PlatformFile> sources, {
+    bool rejected = false,
+  }) async {
+    if (!mounted || !isCurrentSession(owner)) return;
+    setState(() => _importingDraft = true);
+    try {
+      final imported = <PlatformFile>[];
+      for (final file in sources) {
+        if (!mounted || !isCurrentSession(owner)) break;
+        try {
+          imported.add(
+            kIsWeb
+                ? file
+                : _draftAssets.forComposer(
+                    owner.id,
+                    await _draftAssets.importFile(owner.id, file),
+                  ),
+          );
+        } catch (_) {
+          rejected = true;
+        }
+      }
+      if (!mounted || !isCurrentSession(owner)) {
+        await _releaseDraftFiles(owner.id, imported);
+        return;
+      }
+      final capacity = (5 - _attachmentCount).clamp(0, imported.length);
+      setState(() {
+        _files.addAll(imported.take(capacity));
+        _error = rejected || capacity < imported.length
+            ? '部分附件未添加，请检查文件和可用空间'
+            : null;
+      });
+      _refreshPredictions();
+      _draftUpdatedAt[owner.id] = DateTime.now();
+      await _saveSafely();
+      await _releaseDraftFiles(owner.id, imported.skip(capacity));
+    } finally {
+      _importingDraft = false;
+      if (mounted) {
+        setState(() {});
+        _refreshPredictions();
+        scheduleMicrotask(_drainPendingNavigation);
+      }
+    }
+  }
+
+  Future<void> _releaseDraftFiles(
+    String owner,
+    Iterable<PlatformFile> files,
+  ) async {
+    for (final file in files) {
+      if (DraftAssetStore.metadata(file) case final asset?) {
+        try {
+          await _draftAssets.remove(owner, asset);
+        } catch (_) {
+          // Keep failed cleanup encrypted and unreachable.
+        }
+      }
+    }
+  }
+
+  void _persistDraftChange() {
+    _draftUpdatedAt[_activeSession.id] = DateTime.now();
+    _rememberDraft();
+    if (!_restoring && !_storageUnavailable) unawaited(_saveSafely());
   }
 
   bool _isValidAttachment(PlatformFile file) =>
@@ -1035,6 +1215,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     final sendingSession = _activeSession;
     final selectedSettings = _resolveMode(mode);
     final files = List<PlatformFile>.of(_files);
+    final draftFiles = List<PlatformFile>.of(files);
+    if (_restoredReferenceIds[sendingSession.id]?.isNotEmpty == true) {
+      setState(() => _error = '有资料引用无法读取，请重新选择');
+      return;
+    }
     final references = _references.values.toList();
     final quote = _classroomQuotes[sendingSession.id];
     String? classroomEvidence;
@@ -1069,6 +1254,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         selectedCitation: quote?.snippetId,
         near: quote?.snippetId.startsWith('C') == true ? quote?.at : null,
       );
+      if (quote != null &&
+          !context.snippets.any(
+            (snippet) =>
+                snippet.selected && snippet.citation == quote.snippetId,
+          )) {
+        setState(() => _error = '课堂引用已不可用，请重新选择');
+        return;
+      }
       classroomEvidence = context.userContent;
     }
     final projectId = _activeSession.projectId;
@@ -1100,6 +1293,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         return;
       }
       StagedWorkspaceFiles? staged;
+      DraftSendFiles? stagedDraft;
       final client = _client();
       final abort = Completer<void>();
       _activeClient = client;
@@ -1131,7 +1325,23 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         _error = null;
       });
       try {
-        if (references.isNotEmpty) {
+        final managed = [
+          for (final file in files)
+            if (DraftAssetStore.metadata(file) case final asset?) asset,
+        ];
+        if (managed.isNotEmpty) {
+          stagedDraft = await _draftAssets.stageForSend(
+            sendingSession.id,
+            managed,
+          );
+          var index = 0;
+          for (var i = 0; i < files.length; i++) {
+            if (DraftAssetStore.metadata(files[i]) != null) {
+              files[i] = stagedDraft.files[index++];
+            }
+          }
+        }
+        if (references.isNotEmpty && !abort.isCompleted && mounted) {
           staged = await _workspaceStore.stageFiles(
             references.map((file) => file.id),
             projectId: projectId,
@@ -1163,11 +1373,16 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             if (local != null) pictures[names[i]] = local;
           }
         }
-      } catch (_) {
+      } catch (error) {
         if (mounted && !abort.isCompleted)
-          setState(() => _error = '附件上传失败，请重试');
+          setState(
+            () => _error = error is DraftAssetException
+                ? error.message
+                : '附件上传失败，请重试',
+          );
         return;
       } finally {
+        await stagedDraft?.dispose();
         if (staged != null) {
           try {
             await staged.dispose();
@@ -1192,6 +1407,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       }
       if (text.isNotEmpty) blocks.add({'type': 'text', 'text': text});
     }
+    if (_usesSoftKeyboard) _endComposerEditing();
     playGlassFeedback(context, primary: true);
     _draftSaveTimer?.cancel();
     _restoringDraft = true;
@@ -1202,6 +1418,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     _references.clear();
     _referenceDrafts.remove(_activeSession.id);
     _drafts.remove(_activeSession.id);
+    _draftUpdatedAt.remove(_activeSession.id);
     if (sendingSession.classroomMode)
       _classroomQuotes.remove(sendingSession.id);
     final message = ChatMessage(
@@ -1217,6 +1434,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       ..add(message);
     _messages.add(message);
     await _generate(options: selectedSettings);
+    if (draftFiles.any((file) => DraftAssetStore.metadata(file) != null) &&
+        mounted &&
+        await _saveSafely()) {
+      await _releaseDraftFiles(sendingSession.id, draftFiles);
+    }
   }
 
   Future<void> _retry() async {
@@ -1508,6 +1730,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     String initial, {
     int lines = 1,
   }) async {
+    _endComposerEditing();
     return prism.showFloatingDialog<String>(
       context: context,
       child: TextDialog(title: title, initial: initial, lines: lines),
@@ -1651,6 +1874,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     _refreshPredictions();
     if (_lastDraftText == _input.text) return;
     _lastDraftText = _input.text;
+    _draftUpdatedAt[_activeSession.id] = DateTime.now();
     _rememberDraft();
     _draftSaveTimer?.cancel();
     _draftSaveTimer = Timer(const Duration(milliseconds: 350), () {
@@ -1679,7 +1903,6 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       text: current.text.replaceRange(caret, caret, addition),
       selection: TextSelection.collapsed(offset: caret + addition.length),
     );
-    _focus.requestFocus();
   }
 
   void _rememberDraft() {
@@ -1687,6 +1910,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       _drafts.remove(_activeSession.id);
     } else {
       _drafts[_activeSession.id] = (text: _input.text, files: List.of(_files));
+    }
+    if (_references.isEmpty) {
+      _referenceDrafts.remove(_activeSession.id);
+    } else {
+      _referenceDrafts[_activeSession.id] = Map.of(_references);
     }
   }
 
@@ -1696,14 +1924,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     bool remember = true,
   }) {
     if (identical(session, _activeSession) || !_canNavigate) return;
+    _endComposerEditing();
     if (_classroomRecordingSession != null) unawaited(_pauseClassroom());
     if (remember) {
       _rememberDraft();
-      if (_references.isEmpty) {
-        _referenceDrafts.remove(_activeSession.id);
-      } else {
-        _referenceDrafts[_activeSession.id] = Map.of(_references);
-      }
       if (!_following && _scroll.hasClients) {
         _readingOffsets[_activeSession.id] = _scroll.offset;
       } else {
@@ -1798,7 +2022,12 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       return;
     if (_classroomRecordingSession?.id == session.id) await _pauseClassroom();
     if (!mounted) return;
+    final released = isCurrentSession(session)
+        ? List<PlatformFile>.of(_files)
+        : _drafts[session.id]?.files ?? const <PlatformFile>[];
     _sessions.remove(session);
+    _draftUpdatedAt.remove(session.id);
+    _restoredReferenceIds.remove(session.id);
     _classroomQuotes.remove(session.id);
     _classrooms.remove(session.id);
     _classroomErrors.remove(session.id);
@@ -1818,6 +2047,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       setState(() {});
     }
     if (!await _saveSafely()) return;
+    await _releaseDraftFiles(session.id, released);
     if (session.hasClassroomRecord ||
         session.classroomMode ||
         session.messages.any((m) => m.classroomEvidence != null)) {
@@ -1876,6 +2106,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
 
   Future<void> _showTemplates() async {
     if (!_canNavigate) return;
+    _endComposerEditing();
     final value = await prism.showFormSheet<String>(
       context: context,
       builder: (_) => const PromptTemplatesSheet(),
@@ -1917,7 +2148,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
 
   void _receiveShare(AndroidIncomingShare share) {
     if (!mounted) return;
-    if (!_canNavigate) {
+    if (!_canNavigate || _picking) {
       _queuedShares.add(share);
       return;
     }
@@ -1934,11 +2165,19 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           ? '请解释这段文字：\n\n$text'
           : text;
       _input.selection = TextSelection.collapsed(offset: _input.text.length);
-      final valid = share.files.where(_isValidAttachment).take(5).toList();
-      _files.addAll(valid);
-      if (valid.length < share.files.length || share.rejectedFiles > 0)
-        _error = '部分附件未添加';
     });
+    final owner = _activeSession;
+    final valid = share.files.where(_isValidAttachment).take(5).toList();
+    if (valid.isNotEmpty || share.rejectedFiles > 0 || share.files.isNotEmpty) {
+      unawaited(
+        _importDraftFiles(
+          owner,
+          valid,
+          rejected:
+              valid.length < share.files.length || share.rejectedFiles > 0,
+        ),
+      );
+    }
     _showConversation();
     if (share.fromSelection && _input.text.isNotEmpty) {
       final session = _activeSession;
@@ -1948,8 +2187,6 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           unawaited(_quickQuestion(session, initial));
         }
       });
-    } else {
-      _focus.requestFocus();
     }
   }
 
@@ -1959,7 +2196,6 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       return;
     _input.text = query;
     _input.selection = TextSelection.collapsed(offset: query.length);
-    _focus.requestFocus();
   }
 
   void _startFieldVoiceHold(PointerDownEvent event) {
@@ -2047,7 +2283,6 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       if (identical(_activeSession, session)) {
         _input.text = _input.text.isEmpty ? text : '${_input.text} $text';
         _input.selection = TextSelection.collapsed(offset: _input.text.length);
-        _focus.requestFocus();
       } else {
         final draft = _drafts[session.id];
         _drafts[session.id] = (
@@ -2496,10 +2731,12 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                                       ),
                                                   ],
                                                 ),
-                                                _composer(
-                                                  context,
-                                                  glass,
-                                                  scheme,
+                                                TextFieldTapRegion(
+                                                  child: _composer(
+                                                    context,
+                                                    glass,
+                                                    scheme,
+                                                  ),
                                                 ),
                                               ],
                                             ),
@@ -2853,12 +3090,29 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                       GlassIconAction(
                         tooltip: '移除课堂引用',
                         icon: const GlyphIcon(Glyphs.close, size: 16),
-                        onPressed: () => setState(
-                          () => _classroomQuotes.remove(_activeSession.id),
-                        ),
+                        onPressed: () {
+                          setState(
+                            () => _classroomQuotes.remove(_activeSession.id),
+                          );
+                          _persistDraftChange();
+                        },
                       ),
                     ],
                   ],
+                ),
+              if (_restoredReferenceIds[_activeSession.id]?.isNotEmpty == true)
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: GlassChip(
+                    label: '移除无法读取的资料引用',
+                    glass: glass,
+                    onTap: () {
+                      setState(
+                        () => _restoredReferenceIds.remove(_activeSession.id),
+                      );
+                      _persistDraftChange();
+                    },
+                  ),
                 ),
               if (_attachmentCount != 0)
                 AttachmentStrip(
@@ -2870,10 +3124,12 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                   ],
                   onRemove: _uploading
                       ? null
-                      : (i) {
+                      : (i) async {
+                          final owner = _activeSession.id;
+                          PlatformFile? released;
                           setState(() {
                             if (i < _files.length) {
-                              _files.removeAt(i);
+                              released = _files.removeAt(i);
                             } else {
                               _references.remove(
                                 _references.keys.elementAt(i - _files.length),
@@ -2881,6 +3137,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                             }
                           });
                           _refreshPredictions();
+                          _draftUpdatedAt[owner] = DateTime.now();
+                          if (await _saveSafely() && released != null) {
+                            await _releaseDraftFiles(owner, [released!]);
+                          }
                         },
                   progress: _uploadProgress,
                   processing: _processingAttachments,
@@ -2926,6 +3186,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                       key: const ValueKey('composer-input'),
                       controller: _input,
                       focusNode: _focus,
+                      onTapOutside: _usesSoftKeyboard
+                          ? (_) => _endComposerEditing()
+                          : null,
                       enabled:
                           !_restoring &&
                           !_storageUnavailable &&

@@ -6,6 +6,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/chat_message.dart';
+import '../models/draft_snapshot.dart';
 import '../models/generation_settings.dart';
 import '../models/usage.dart';
 
@@ -28,17 +29,29 @@ class LocalStore {
   final _snapshottedIds = <String>{};
   final _uncommittedRecords = <String, String>{};
   DeepSeekUsage? _committedLedger;
-  final _drafts = <String, String>{};
+  final _drafts = <String, DraftSnapshot>{};
   final _scrollOffsets = <String, double>{};
-  Map<String, String>? _nextDrafts, _uncommittedDrafts;
+  Map<String, DraftSnapshot>? _nextDrafts, _uncommittedDrafts;
   Map<String, double>? _nextOffsets, _uncommittedOffsets;
   int _saveRevision = 0;
 
   /// Optional dirty and view state for the next save. Values are captured
   /// synchronously by saveSessions so pending saves do not share mutable state.
   Set<String>? dirtySessionIds;
-  Map<String, String> get draftTexts => Map.of(_drafts);
-  set draftTexts(Map<String, String> value) => _nextDrafts = Map.of(value);
+  Map<String, DraftSnapshot> get draftSnapshots => Map.of(_drafts);
+  set draftSnapshots(Map<String, DraftSnapshot> value) =>
+      _nextDrafts = Map.of(value);
+
+  // Keep the original text-only caller contract until all composer writes use
+  // complete snapshots. The legacy encrypted view field remains readable.
+  Map<String, String> get draftTexts => {
+    for (final entry in _drafts.entries)
+      if (entry.value.text.isNotEmpty) entry.key: entry.value.text,
+  };
+  set draftTexts(Map<String, String> value) => draftSnapshots = {
+    for (final entry in value.entries)
+      entry.key: DraftSnapshot(text: entry.value),
+  };
   Map<String, double> get readingOffsets => Map.of(_scrollOffsets);
   set readingOffsets(Map<String, double> value) => _nextOffsets = Map.of(value);
   DeepSeekUsage usageLedger = DeepSeekUsage();
@@ -130,11 +143,15 @@ class LocalStore {
     if (prefs.containsKey(_manifestName)) {
       final raw = jsonDecode(await _decrypt(prefs, _manifestName)) as Map;
       final index = _HistoryIndex.fromJson(raw);
-      final drafts = <String, String>{};
+      final drafts = <String, DraftSnapshot>{};
       final offsets = <String, double>{};
       for (final entry in index.views.entries) {
         final view = jsonDecode(await _decrypt(prefs, entry.value)) as Map;
-        if (view['draft'] case final String draft) drafts[entry.key] = draft;
+        if (view['draftV1'] case final Map draft) {
+          drafts[entry.key] = DraftSnapshot.fromJson(draft);
+        } else if (view['draft'] case final String text) {
+          drafts[entry.key] = DraftSnapshot(text: text);
+        }
         if (view['scroll'] case final num offset) {
           offsets[entry.key] = offset.toDouble();
         }
@@ -283,7 +300,7 @@ class LocalStore {
     required String? activeId,
     required Map<String, String> snapshots,
     required DeepSeekUsage ledger,
-    Map<String, String>? drafts,
+    Map<String, DraftSnapshot>? drafts,
     Map<String, double>? scrollOffsets,
     bool force = false,
   }) async {
@@ -291,7 +308,7 @@ class LocalStore {
     final nextRecords = <String, String>{};
     final nextViews = <String, String>{};
     final nextHashes = <String, Hash>{};
-    final nextDrafts = <String, String>{};
+    final nextDrafts = <String, DraftSnapshot>{};
     final nextOffsets = <String, double>{};
     var usage = old.usage;
     Future<String> writeRecord(List<int> bytes) async {
@@ -321,7 +338,7 @@ class LocalStore {
 
         final draft = (drafts ?? _drafts)[id];
         final offset = (scrollOffsets ?? _scrollOffsets)[id];
-        final hasDraft = draft != null && draft.isNotEmpty;
+        final hasDraft = draft != null && !draft.isEmpty;
         final hasOffset = offset != null && offset.isFinite && offset >= 0;
         if (!hasDraft && !hasOffset) continue;
         if (hasDraft) nextDrafts[id] = draft;
@@ -329,13 +346,20 @@ class LocalStore {
         final existingView = old.views[id];
         nextViews[id] =
             existingView != null &&
-                nextDrafts[id] == _drafts[id] &&
+                jsonEncode(nextDrafts[id]?.toJson()) ==
+                    jsonEncode(_drafts[id]?.toJson()) &&
                 nextOffsets[id] == _scrollOffsets[id]
             ? existingView
             : await writeRecord(
                 utf8.encode(
                   jsonEncode({
-                    if (hasDraft) 'draft': draft,
+                    if (hasDraft && draft.text.isNotEmpty) 'draft': draft.text,
+                    if (hasDraft &&
+                        (draft.attachments.isNotEmpty ||
+                            draft.references.isNotEmpty ||
+                            draft.quote != null ||
+                            draft.updatedAt != null))
+                      'draftV1': draft.toJson(),
                     if (hasOffset) 'scroll': offset,
                   }),
                 ),

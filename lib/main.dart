@@ -13,6 +13,7 @@ import 'l10n.dart';
 import 'models/appearance_settings.dart';
 import 'services/prompt_prediction.dart';
 import 'storage/local_store.dart';
+import 'storage/draft_asset_store.dart';
 import 'storage/classroom_store.dart';
 import 'storage/workspace_store.dart';
 import 'ui/appearance_scope.dart';
@@ -34,6 +35,7 @@ Widget buildGlassSeekApp({
   DeepSeekClient Function()? clientFactory,
   PromptPredictionController Function()? predictionFactory,
   LocalStore? store,
+  DraftAssetStore? draftAssetStore,
   WorkspaceStore? workspaceStore,
   ClassroomStore? classroomStore,
   AppearanceStore? appearanceStore,
@@ -44,6 +46,7 @@ Widget buildGlassSeekApp({
     clientFactory: clientFactory,
     predictionFactory: predictionFactory,
     store: store,
+    draftAssetStore: draftAssetStore,
     workspaceStore: workspaceStore,
     classroomStore: classroomStore,
   ),

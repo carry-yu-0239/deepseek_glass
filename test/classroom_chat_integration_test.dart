@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:prism_ui/prism_ui.dart' as prism;
 
 void main() {
   testWidgets(
@@ -42,10 +43,22 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.byTooltip('移除课堂引用'), findsOneWidget);
       final input = find.byKey(const ValueKey('composer-input'));
+      final focus = tester.widget<prism.TextField>(input).focusNode!;
+      expect(
+        focus.hasFocus,
+        isFalse,
+        reason: 'Selecting a quote does not edit.',
+      );
       await tester.enterText(input, '同步总线为什么需要公共时钟？');
+      expect(focus.hasFocus, isTrue);
       await tester.tap(find.byKey(const ValueKey('send-stop')));
       await tester.pumpAndSettle();
       expect(captured, hasLength(1));
+      expect(
+        focus.hasFocus,
+        isFalse,
+        reason: 'An accepted mobile send ends editing.',
+      );
       final first = captured.first;
       final evidence = first.history.last.blocks.last['text'] as String;
       expect(evidence, contains('"selected":true'));

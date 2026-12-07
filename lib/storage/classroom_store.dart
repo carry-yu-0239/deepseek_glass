@@ -12,6 +12,7 @@ import 'package:uuid/uuid.dart';
 import 'package:xml/xml.dart';
 
 import '../models/classroom.dart';
+import '../models/classroom_audio_job.dart';
 
 class ClassroomException implements Exception {
   const ClassroomException(this.message);
@@ -42,6 +43,7 @@ class ClassroomStore {
   static const maxImportBytes = 12 * 1024 * 1024;
   static const maxDocumentRunes = 24000;
   static const maxSegments = 1600;
+  static const _maxAudioReceipts = 4096;
   static const maxDocuments = 12;
   static const _maxChunksPerDocument = 240;
   static const _maxCaptureRunes = 12000;
@@ -150,10 +152,31 @@ class ClassroomStore {
             ),
           )
           .toList();
+      final receipts = (json['audioReceipts'] as List? ?? const [])
+          .map(
+            (item) => ClassroomAudioReceipt.fromJson(
+              Map<String, dynamic>.from(item as Map),
+            ),
+          )
+          .toList();
+      final segmentIds = {for (final part in segments) part.id};
+      final projectedIds = [
+        for (final receipt in receipts) ...receipt.segmentIds,
+      ];
       final nextC = json['nextSegment'] as int;
       final nextD = json['nextDocument'] as int;
       if (segments.length > maxSegments ||
           documents.length > maxDocuments ||
+          receipts.length > _maxAudioReceipts ||
+          {for (final receipt in receipts) receipt.chunkId}.length !=
+              receipts.length ||
+          projectedIds.toSet().length != projectedIds.length ||
+          !segmentIds.containsAll(projectedIds) ||
+          receipts.any(
+            (receipt) =>
+                (receipt.rawText?.runes.length ?? 0) > _maxCaptureRunes ||
+                (receipt.gapReason != null && receipt.segmentIds.isNotEmpty),
+          ) ||
           nextC < 1 ||
           nextC > 999999999 ||
           nextD < 1 ||
@@ -190,6 +213,7 @@ class ClassroomStore {
       return ClassroomSnapshot(
         segments: List.unmodifiable(segments),
         documents: List.unmodifiable(documents),
+        audioReceipts: List.unmodifiable(receipts),
         nextSegment: nextC,
         nextDocument: nextD,
       );
@@ -211,6 +235,10 @@ class ClassroomStore {
       'nextDocument': state.nextDocument,
       'segments': [for (final part in state.segments) part.toJson()],
       'documents': [for (final doc in state.documents) doc.toJson()],
+      if (state.audioReceipts.isNotEmpty)
+        'audioReceipts': [
+          for (final receipt in state.audioReceipts) receipt.toJson(),
+        ],
     });
     final bytes = utf8.encode(text);
     if (bytes.length + 28 > _maxRecordBytes) {
@@ -235,6 +263,90 @@ class ClassroomStore {
     }
     return state;
   }
+
+  /// Records a result or durable gap and its immutable capture identity in the
+  /// same atomic write. If the worker crashes before releasing the audio,
+  /// reapplying the job cannot allocate new citation IDs.
+  Future<ClassroomSnapshot> commitAudioJob(AudioJob job) => _enqueue(() async {
+    final target = await _path(job.classroomId);
+    final state = await _read(target, job.classroomId);
+    final previous = state.audioReceipts
+        .where((r) => r.chunkId == job.chunkId)
+        .firstOrNull;
+    if (previous != null) {
+      if (previous.captureEpoch != job.captureEpoch ||
+          previous.captureSeq != job.captureSeq ||
+          previous.sampleStart != job.sampleStart ||
+          previous.sampleEnd != job.sampleEnd ||
+          !previous.startedAt.isAtSameMomentAs(job.startedAt) ||
+          !previous.endedAt.isAtSameMomentAs(job.endedAt) ||
+          previous.rawText != job.transcript ||
+          previous.gapReason != job.gapReason) {
+        throw const ClassroomException('课堂录音分片标识冲突');
+      }
+      return state;
+    }
+    final raw = job.transcript;
+    if (raw == null && job.gapReason == null) {
+      throw const ClassroomException('课堂录音尚未取得识别结果');
+    }
+    if (state.audioReceipts.length >= _maxAudioReceipts) {
+      throw const ClassroomException('课堂录音记录已达上限');
+    }
+    if (raw != null && raw.runes.length > _maxCaptureRunes) {
+      throw const ClassroomException('单段转写过长');
+    }
+    final normalized = _normalize(raw ?? '');
+    final parts = _split(normalized);
+    if (state.segments.length + parts.length > maxSegments ||
+        state.nextSegment + parts.length > 999999999) {
+      throw const ClassroomException('本课堂转写已达上限');
+    }
+    var next = state.nextSegment;
+    final fresh = [
+      for (final part in parts)
+        ClassroomSegment(
+          id: 'C${next++}',
+          text: part.text,
+          // The provider only returned whole-chunk text. Keep its real bounds
+          // for every projection rather than inventing per-sentence times.
+          startedAt: job.startedAt.toUtc(),
+          endedAt: job.endedAt.toUtc(),
+        ),
+    ];
+    final receipt = ClassroomAudioReceipt(
+      chunkId: job.chunkId,
+      captureEpoch: job.captureEpoch,
+      captureSeq: job.captureSeq,
+      sampleStart: job.sampleStart,
+      sampleEnd: job.sampleEnd,
+      startedAt: job.startedAt,
+      endedAt: job.endedAt,
+      segmentIds: fresh.map((part) => part.id),
+      rawText: raw,
+      gapReason: job.gapReason,
+    );
+    final segments = [...state.segments, ...fresh]
+      ..sort((a, b) {
+        final time = a.startedAt.compareTo(b.startedAt);
+        return time != 0
+            ? time
+            : int.parse(
+                a.id.substring(1),
+              ).compareTo(int.parse(b.id.substring(1)));
+      });
+    return _write(
+      target,
+      job.classroomId,
+      ClassroomSnapshot(
+        segments: List.unmodifiable(segments),
+        documents: state.documents,
+        audioReceipts: List.unmodifiable([...state.audioReceipts, receipt]),
+        nextSegment: next,
+        nextDocument: state.nextDocument,
+      ),
+    );
+  });
 
   Future<ClassroomSnapshot> appendTranscript(
     String chatId,
@@ -288,6 +400,7 @@ class ClassroomStore {
       ClassroomSnapshot(
         segments: List.unmodifiable([...state.segments, ...fresh]),
         documents: state.documents,
+        audioReceipts: state.audioReceipts,
         nextSegment: next,
         nextDocument: state.nextDocument,
       ),
@@ -364,6 +477,7 @@ class ClassroomStore {
         ClassroomSnapshot(
           segments: state.segments,
           documents: List.unmodifiable([...state.documents, doc]),
+          audioReceipts: state.audioReceipts,
           nextSegment: state.nextSegment,
           nextDocument: state.nextDocument + 1,
         ),
@@ -384,6 +498,7 @@ class ClassroomStore {
             documents: List.unmodifiable(
               state.documents.where((doc) => doc.id != id),
             ),
+            audioReceipts: state.audioReceipts,
             nextSegment: state.nextSegment,
             nextDocument: state.nextDocument,
           ),
@@ -570,9 +685,9 @@ Future<String> _extractOffice(String extension, Uint8List bytes) async {
   if (slides.length > 160) throw const ClassroomException('PPT 页数过多，请拆分后再导入');
   if (slides.isEmpty) throw const FormatException();
   slides.sort(
-    (a, b) =>
-        int.parse(_slidePath.firstMatch(a)!.group(1)!)
-            .compareTo(int.parse(_slidePath.firstMatch(b)!.group(1)!)),
+    (a, b) => int.parse(
+      _slidePath.firstMatch(a)!.group(1)!,
+    ).compareTo(int.parse(_slidePath.firstMatch(b)!.group(1)!)),
   );
   final order = <String>[];
   final presentation = await archive.xml('ppt/presentation.xml');

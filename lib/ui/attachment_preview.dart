@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data' show BytesBuilder;
 import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
@@ -15,6 +16,7 @@ import 'package:uuid/uuid.dart';
 import 'package:share_plus/share_plus.dart';
 
 import 'prism_motion.dart';
+import '../storage/draft_asset_store.dart';
 
 class AttachmentImages {
   static const extensions = {'jpg', 'jpeg', 'png', 'gif', 'webp'};
@@ -128,6 +130,7 @@ class AttachmentStrip extends StatelessWidget {
                           i,
                           items[i].name,
                           items[i].draft?.path,
+                          items[i].draft?.identifier,
                           items[i].saved,
                         )),
                         item: items[i],
@@ -189,6 +192,53 @@ class _AttachmentTile extends StatefulWidget {
 
 class _AttachmentTileState extends State<_AttachmentTile> {
   late Future<_LocalAttachment> _resolved = _resolve();
+  bool _previewFailed = false, _openingManaged = false;
+
+  Future<_LocalAttachment> _readManaged(PlatformFile file) async {
+    final stream = file.readStream;
+    if (stream == null) return const _LocalAttachment();
+    final builder = BytesBuilder(copy: false);
+    await for (final bytes in stream) {
+      if (bytes.length > file.size - builder.length) {
+        throw const FormatException('Attachment length mismatch');
+      }
+      builder.add(bytes);
+    }
+    if (builder.length != file.size) {
+      throw const FormatException('Attachment length mismatch');
+    }
+    final bytes = builder.takeBytes();
+    final mime = _AttachmentDetails.from(file.name, file.size).mime;
+    return _LocalAttachment(
+      image: AttachmentImages.isImage(file) ? MemoryImage(bytes) : null,
+      file: XFile.fromData(bytes, name: file.name, mimeType: mime),
+      bytes: bytes,
+    );
+  }
+
+  Future<void> _openManaged(
+    PlatformFile file,
+    _AttachmentDetails details,
+  ) async {
+    if (_openingManaged) return;
+    setState(() {
+      _openingManaged = true;
+      _previewFailed = false;
+    });
+    try {
+      final local = await _readManaged(file);
+      if (!mounted || !identical(widget.item.draft, file)) return;
+      if (local.image case final image?) {
+        await _openImage(context, image, details.name);
+      } else if (local.file != null) {
+        await _openFile(context, local, details);
+      }
+    } catch (_) {
+      if (mounted) setState(() => _previewFailed = true);
+    } finally {
+      if (mounted) setState(() => _openingManaged = false);
+    }
+  }
 
   @override
   void didUpdateWidget(_AttachmentTile oldWidget) {
@@ -203,6 +253,17 @@ class _AttachmentTileState extends State<_AttachmentTile> {
     final image = saved == null ? null : await AttachmentImages.load(saved);
     if (draft == null) return _LocalAttachment(image: image);
     final isImage = AttachmentImages.isImage(draft);
+    // Load only small thumbnail candidates eagerly. Files and full images
+    // decrypt on demand, and no plaintext path is kept in a saved draft.
+    if (DraftAssetStore.metadata(draft) != null &&
+        isImage &&
+        draft.size <= 1024 * 1024) {
+      try {
+        return await _readManaged(draft);
+      } catch (_) {
+        return _LocalAttachment(image: image);
+      }
+    }
     final mime = _AttachmentDetails.from(draft.name, draft.size).mime;
     if (draft.bytes case final bytes? when bytes.isNotEmpty) {
       return _LocalAttachment(
@@ -241,11 +302,14 @@ class _AttachmentTileState extends State<_AttachmentTile> {
             ? snap.data
             : null;
         final image = local?.image;
+        final draft = widget.item.draft;
         final tap = image != null
             ? () => unawaited(_openImage(context, image, details.name))
-            : local?.file == null
-            ? null
-            : () => unawaited(_openFile(context, local!, details));
+            : local?.file != null
+            ? () => unawaited(_openFile(context, local!, details))
+            : draft != null && DraftAssetStore.metadata(draft) != null
+            ? () => unawaited(_openManaged(draft, details))
+            : null;
         final detailsRow = Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -286,7 +350,11 @@ class _AttachmentTileState extends State<_AttachmentTile> {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    details.subtitle,
+                    _previewFailed
+                        ? '附件不可用，请重新选择'
+                        : _openingManaged
+                        ? '正在打开…'
+                        : details.subtitle,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: prism.AppTextStyle.caption2
