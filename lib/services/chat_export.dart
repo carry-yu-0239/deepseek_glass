@@ -5,9 +5,9 @@ import 'dart:ui' as ui;
 
 import 'package:flutter/painting.dart';
 import 'package:pdf/pdf.dart';
-import 'package:pdf/widgets.dart' as pw;
 
 import '../models/chat_message.dart';
+import 'chat_export_pdf.dart';
 
 enum ChatExportFormat {
   markdown('Markdown', 'md', 'text/markdown'),
@@ -97,42 +97,34 @@ class ChatExportSnapshot {
         ),
       ];
     }
-    final pdf = format == ChatExportFormat.pdf;
-    final width = pdf ? PdfPageFormat.a4.width : 560.0;
-    final maxHeight = pdf ? PdfPageFormat.a4.height : 3600.0;
-    final pages = _ExportPages(this, theme, width, maxHeight);
-    try {
-      if (pdf) {
-        final document = pw.Document(title: title, creator: 'GlassSeek');
-        for (var i = 0; i < pages.slices.length; i++) {
-          final image = pw.MemoryImage(
-            await pages.render(i, pixelRatio, paginated: true),
-          );
-          document.addPage(
-            pw.Page(
-              pageFormat: PdfPageFormat.a4,
-              margin: pw.EdgeInsets.zero,
-              build: (_) => pw.FullPage(
-                ignoreMargins: true,
-                child: pw.Image(image, fit: pw.BoxFit.fill),
-              ),
-            ),
-          );
-        }
-        return [
-          ChatExportPart(
-            '$_fileStem.pdf',
-            await document.save(),
-            format.mimeType,
+    if (format == ChatExportFormat.pdf) {
+      return [
+        ChatExportPart(
+          '$_fileStem.pdf',
+          await buildChatDocumentPdf(
+            title: title,
+            turns: [
+              for (final turn in turns)
+                ChatPdfTurn(
+                  label: turn.label,
+                  body: turn.body,
+                  attachments: turn.attachments,
+                ),
+            ],
+            accent: PdfColor.fromInt(theme.accent.toARGB32()),
           ),
-        ];
-      }
+          format.mimeType,
+        ),
+      ];
+    }
+    final pages = _ExportPages(this, theme, 560, 3600);
+    try {
       return [
         for (var i = 0; i < pages.slices.length; i++)
           ChatExportPart(
             '$_fileStem${pages.slices.length == 1 ? '' : '-${(i + 1).toString().padLeft(2, '0')}'}'
             '.png',
-            await pages.render(i, pixelRatio, paginated: false),
+            await pages.render(i, pixelRatio),
             format.mimeType,
           ),
       ];
@@ -240,15 +232,9 @@ class _ExportPages {
     ellipsis: maxLines == null ? null : '…',
   )..layout(maxWidth: width - 2 * _margin);
 
-  Future<Uint8List> render(
-    int index,
-    double pixelRatio, {
-    required bool paginated,
-  }) async {
+  Future<Uint8List> render(int index, double pixelRatio) async {
     final (start, end) = slices[index];
-    final h = paginated
-        ? maxHeight
-        : math.max(_header + end - start + _footerHeight, 212.0);
+    final h = math.max(_header + end - start + _footerHeight, 212.0);
     final recorder = ui.PictureRecorder();
     final canvas = ui.Canvas(recorder)..scale(pixelRatio, pixelRatio);
     final page = Offset.zero & Size(width, h);

@@ -6,6 +6,7 @@ Native Flutter DeepSeek client with Prism UI liquid-glass styling and BYOK.
 
 - Flutter 3.50.1 (the version used in CI) and its bundled Dart SDK
 - Android or iOS device
+- Python 3.11+ for generating the bundled PDF font
 - DeepSeek API key from https://platform.deepseek.com/
 
 ## Run
@@ -15,9 +16,13 @@ This source bundle contains the Flutter application layer. Generate the native A
 ```bash
 flutter create --no-pub --platforms android --org=com.carryyu.glassseek --project-name=deepseek_glass .
 python3 platform/android/apply_overlay.py
+python3 -m pip install fonttools==4.61.1
+python3 tool/prepare_pdf_font.py
 flutter pub get
 flutter run
 ```
+
+The font setup is a one-time build step on Linux. If you have the pinned Noto Sans CJK TTC, pass its path as `--ttc` to avoid downloading it (also works off Linux). The Android APK bundles the generated font and its OFL license; exporting PDFs never needs a network connection.
 
 The overlay adds Android share targets, selected-text actions, camera capture, audio capture/playback, local PDF text extraction, and generation notifications. The notification service keeps generation active while the app is backgrounded; force-stop or process destruction ends active requests.
 

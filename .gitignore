@@ -22,3 +22,6 @@ key.properties
 !.env.example
 *.pem
 *.p12
+
+# Reproducible offline export font (see tool/prepare_pdf_font.py)
+/assets/pdf/document-sans.ttf

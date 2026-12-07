@@ -78,6 +78,13 @@ jobs:
       - name: Apply native Android integrations
         run: python3 platform/android/apply_overlay.py
 
+      - name: Prepare searchable PDF font
+        run: |
+          python3 -m venv "$RUNNER_TEMP/glassseek-font"
+          "$RUNNER_TEMP/glassseek-font/bin/pip" install --disable-pip-version-check fonttools==4.61.1
+          "$RUNNER_TEMP/glassseek-font/bin/python" tool/prepare_pdf_font.py
+          test -s assets/pdf/document-sans.ttf
+
       - name: Install Flutter dependencies
         run: flutter pub get
 
