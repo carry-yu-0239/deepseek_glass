@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:convert';
 
@@ -6,12 +7,15 @@ import 'package:deepseek_glass/api/deepseek_client.dart';
 import 'package:deepseek_glass/models/generation_settings.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
 import 'package:deepseek_glass/models/draft_snapshot.dart';
+import 'package:deepseek_glass/models/sent_attachment.dart';
+import 'package:deepseek_glass/screens/history_sheet.dart';
+import 'package:deepseek_glass/ui/glass_controls.dart';
 import 'package:deepseek_glass/storage/draft_asset_store.dart';
 import 'package:deepseek_glass/storage/local_store.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter/foundation.dart'
-    show debugDefaultTargetPlatformOverride, TargetPlatform;
+    show debugDefaultTargetPlatformOverride, TargetPlatform, Uint8List;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -27,6 +31,126 @@ Future<void> _waitFor(WidgetTester tester, bool Function() done) async {
 }
 
 void main() {
+  testWidgets('deleting a conversation preserves assets shared by a branch', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1100, 800);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final root = Directory.systemTemp.createTempSync('glassseek-shared-asset-');
+    addTearDown(() => root.deleteSync(recursive: true));
+    final assets = DraftAssetStore(
+      supportDirectory: () async => root,
+      temporaryDirectory: () async => Directory('${root.path}/temp'),
+    );
+    final store = _DeleteStore();
+    late final DraftAttachment reference;
+    await tester.runAsync(() async {
+      final source = File('${root.path}/fixture.txt')
+        ..writeAsStringSync('shared attachment');
+      reference = await assets.importFile(
+        'origin',
+        PlatformFile(
+          name: 'fixture.txt',
+          size: source.lengthSync(),
+          path: source.path,
+        ),
+      );
+      source.deleteSync();
+      final message = ChatMessage(
+        role: 'user',
+        content: '原对话',
+        attachments: ['fixture.txt'],
+        sentAttachments: {
+          'fixture.txt': SentAttachmentReference.local(
+            ownerId: 'origin',
+            attachment: reference,
+          ),
+        },
+      );
+      await LocalStore().saveSessions([
+        ChatSession(id: 'origin', messages: [message]),
+        ChatSession(
+          id: 'branch',
+          name: '分支对话',
+          parentId: 'origin',
+          messages: [ChatMessage.fromJson(message.toJson())],
+        ),
+      ], 'origin');
+    });
+    await tester.pumpWidget(
+      buildGlassSeekApp(
+        liquidGlass: null,
+        store: store,
+        draftAssetStore: assets,
+      ),
+    );
+    final originMenu = find.byKey(const ValueKey('chat-options-origin'));
+    await _waitFor(tester, () => originMenu.evaluate().isNotEmpty);
+    Future<void> removeOrigin() async {
+      final menu = tester
+          .widgetList<GlassActionMenu>(find.byType(GlassActionMenu))
+          .singleWhere(
+            (item) => item.buttonKey == const ValueKey('chat-options-origin'),
+          );
+      menu.items.singleWhere((item) => item.label == '删除').onPressed!();
+      await tester.pumpAndSettle();
+      final confirm = find.descendant(
+        of: find.byType(ConfirmDelete),
+        matching: find.text('删除'),
+      );
+      await tester.runAsync(() async {
+        await tester.tap(confirm);
+        await Future<void>.delayed(const Duration(milliseconds: 80));
+      });
+    }
+
+    store.failNext = true;
+    await removeOrigin();
+    await _waitFor(
+      tester,
+      () => find.text('未能删除对话，原记录已保留').evaluate().isNotEmpty,
+    );
+    expect(find.text('未能删除对话，原记录已保留'), findsOneWidget);
+    final before = await tester.runAsync(() => LocalStore().readSessions());
+    expect(
+      before!.sessions.map((s) => s.id),
+      containsAll(['origin', 'branch']),
+    );
+
+    await removeOrigin();
+    await _waitFor(tester, () => originMenu.evaluate().isEmpty);
+    expect(originMenu, findsNothing);
+    final persisted = await tester.runAsync(() => LocalStore().readSessions());
+    expect(persisted!.sessions.single.id, 'branch');
+    expect(persisted.activeId, 'branch');
+    var swept = false;
+    unawaited(
+      assets
+          .sweepUnowned(
+            {},
+            sent: persisted
+                .sessions
+                .single
+                .messages
+                .single
+                .sentAttachments
+                .values,
+            grace: const Duration(seconds: -1),
+          )
+          .then((_) => swept = true),
+    );
+    await _waitFor(tester, () => swept);
+    expect(swept, isTrue);
+    final retained = await tester.runAsync(
+      () => utf8.decoder.bind(assets.openRead('origin', reference)).join(),
+    );
+    expect(retained, 'shared attachment');
+  });
+
   testWidgets('composer restores same-name files after picker sources vanish', (
     tester,
   ) async {
@@ -101,6 +225,52 @@ void main() {
     final stored = LocalStore();
     await tester.runAsync(() => stored.readSessions());
     expect(stored.draftSnapshots, isEmpty);
+    await tester.pumpWidget(const SizedBox.shrink());
+    final reopeningStore = LocalStore();
+    await tester.pumpWidget(
+      buildGlassSeekApp(
+        liquidGlass: null,
+        draftAssetStore: assetStore(),
+        store: reopeningStore,
+      ),
+    );
+    await _waitFor(
+      tester,
+      () => find.text('same (2).txt').evaluate().isNotEmpty,
+    );
+    final sentSecond = find.byKey(
+      const ValueKey(('attachment-open', 'same (2).txt')),
+    );
+    expect(sentSecond, findsOneWidget);
+    await tester.runAsync(() async {
+      await tester.tap(sentSecond);
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('second-file-unique'), findsOneWidget);
+    expect(find.text('保存文件'), findsOneWidget);
+    expect(find.text('分享文件'), findsOneWidget);
+    final picker = _Picker(PlatformFile(name: 'unused.txt', size: 0));
+    FilePicker.platform = picker;
+    await tester.tap(find.text('保存文件'));
+    await tester.pumpAndSettle();
+    expect(picker.saves, [('same (2).txt', 'second-file-unique')]);
+    await tester.tap(find.text('添加到输入栏'));
+    await _waitFor(
+      tester,
+      () =>
+          reopeningStore.draftSnapshots['chat']?.attachments.isNotEmpty ??
+          false,
+    );
+    expect(find.byTooltip('移除附件'), findsOneWidget);
+    final reused = LocalStore();
+    await tester.runAsync(() => reused.readSessions());
+    expect(reused.draftSnapshots['chat']?.attachments.single.name, 'same.txt');
+    final draft = reused.draftSnapshots['chat']!.attachments.single;
+    final contents = await tester.runAsync(
+      () => utf8.decoder.bind(assetStore().openRead('chat', draft)).join(),
+    );
+    expect(contents, 'second-file-unique');
   });
   testWidgets(
     'picker attachment commits without typing and can be removed after reopen',
@@ -187,6 +357,21 @@ class _Picker extends FilePicker {
   _Picker(this.file);
   final PlatformFile file;
   int calls = 0;
+  final saves = <(String?, String)>[];
+
+  @override
+  Future<String?> saveFile({
+    String? dialogTitle,
+    String? fileName,
+    String? initialDirectory,
+    FileType type = FileType.any,
+    List<String>? allowedExtensions,
+    Uint8List? bytes,
+    bool lockParentWindow = false,
+  }) async {
+    saves.add((fileName, utf8.decode(bytes!)));
+    return fileName;
+  }
 
   @override
   Future<FilePickerResult?> pickFiles({
@@ -245,5 +430,18 @@ class _Client extends DeepSeekClient {
     onComplete?.call([
       {'type': 'text', 'text': '测试回复'},
     ]);
+  }
+}
+
+class _DeleteStore extends LocalStore {
+  bool failNext = false;
+
+  @override
+  Future<void> saveSessions(List<ChatSession> sessions, String activeId) async {
+    if (failNext && sessions.every((session) => session.id != 'origin')) {
+      failNext = false;
+      throw StateError('fixture disk failure');
+    }
+    await super.saveSessions(sessions, activeId);
   }
 }

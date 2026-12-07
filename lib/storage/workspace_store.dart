@@ -61,6 +61,7 @@ class WorkspaceStore {
   static const maxProjectPromptLength = 10000;
   static const maxProjects = 60;
   static const maxFiles = 240;
+  static const _maxPendingDeletions = 240;
   static const maxTotalBytes = 512 * 1024 * 1024;
   static const maxFilesPerSend = 5;
 
@@ -177,9 +178,26 @@ class WorkspaceStore {
                 WorkspaceFile.fromJson(Map<String, dynamic>.from(entry as Map)),
           )
           .toList();
+      final pending = <String, Set<String>>{
+        for (final entry
+            in (value['pendingDeletions'] as Map? ?? const {}).entries)
+          entry.key as String: Set<String>.unmodifiable(
+            (entry.value as List).cast<String>(),
+          ),
+      };
       final projectIds = {for (final project in projects) project.id};
       final fileIds = {for (final file in files) file.id};
-      if (projectIds.length != projects.length ||
+      if (pending.length > _maxPendingDeletions ||
+          pending.entries.any(
+            (entry) =>
+                !_validId.hasMatch(entry.key) ||
+                projectIds.contains(entry.key) ||
+                entry.value.length > maxFiles ||
+                entry.value.any(
+                  (id) => !_validId.hasMatch(id) || fileIds.contains(id),
+                ),
+          ) ||
+          projectIds.length != projects.length ||
           fileIds.length != files.length ||
           projects.length > maxProjects ||
           files.length > maxFiles ||
@@ -205,6 +223,7 @@ class WorkspaceStore {
       return WorkspaceSnapshot(
         projects: List.unmodifiable(projects),
         files: List.unmodifiable(files),
+        pendingDeletions: Map.unmodifiable(pending),
       );
     } on WorkspaceException {
       rethrow;
@@ -217,12 +236,18 @@ class WorkspaceStore {
     Directory home,
     List<ChatProject> projects,
     List<WorkspaceFile> files,
+    Map<String, Set<String>> pendingDeletions,
   ) async {
     await home.create(recursive: true);
     final contents = jsonEncode({
       'version': 1,
       'projects': [for (final project in projects) project.toJson()],
       'files': [for (final file in files) file.toJson()],
+      if (pendingDeletions.isNotEmpty)
+        'pendingDeletions': {
+          for (final entry in pendingDeletions.entries)
+            entry.key: entry.value.toList(),
+        },
     });
     final content = await _cipher.encrypt(
       utf8.encode(contents),
@@ -263,11 +288,16 @@ class WorkspaceStore {
       name: title,
       systemPrompt: prompt,
     );
-    await _writeIndex(home, [
-      if (id == null) project,
-      for (final prior in state.projects)
-        if (prior.id == project.id) project else prior,
-    ], state.files);
+    await _writeIndex(
+      home,
+      [
+        if (id == null) project,
+        for (final prior in state.projects)
+          if (prior.id == project.id) project else prior,
+      ],
+      state.files,
+      state.pendingDeletions,
+    );
     return project;
   });
 
@@ -275,15 +305,51 @@ class WorkspaceStore {
     final home = await _workspaceDirectory();
     final state = await _readIndex(home);
     if (state.project(id) == null) return;
+    if (state.pendingDeletions.length >= _maxPendingDeletions) {
+      throw const WorkspaceException('请先恢复待迁移的项目');
+    }
+    final revoked = {
+      for (final item in state.files)
+        if (item.projectId == id) item.id,
+    };
     await _writeIndex(
       home,
       state.projects.where((entry) => entry.id != id).toList(),
       state.files.where((entry) => entry.projectId != id).toList(),
+      {...state.pendingDeletions, id: revoked},
     );
-    for (final file in state.files.where((entry) => entry.projectId == id)) {
-      await _deleteFile(_blob(home, file.id));
+    for (final fileId in revoked) {
+      await _deleteFile(_blob(home, fileId));
     }
   });
+
+  /// Clear receipts only after history has committed the corresponding moves.
+  Future<WorkspaceSnapshot> acknowledgeProjectDeletions(Set<String> ids) =>
+      _withLock(() async {
+        final home = await _workspaceDirectory();
+        final state = await _readIndex(home);
+        final remaining = Map<String, Set<String>>.of(state.pendingDeletions);
+        for (final id in ids) {
+          final files = remaining[id];
+          if (files == null) continue;
+          for (final file in files) {
+            final blob = _blob(home, file);
+            try {
+              await blob.delete();
+            } on PathNotFoundException {
+              // Already collected by the initial or a previous recovery pass.
+            }
+          }
+          remaining.remove(id);
+        }
+        if (remaining.length == state.pendingDeletions.length) return state;
+        await _writeIndex(home, state.projects, state.files, remaining);
+        return WorkspaceSnapshot(
+          projects: state.projects,
+          files: state.files,
+          pendingDeletions: Map.unmodifiable(remaining),
+        );
+      });
 
   Future<WorkspaceFile> importFile(PlatformFile source, {String? projectId}) =>
       _withLock(() async {
@@ -317,7 +383,10 @@ class WorkspaceStore {
           await _writeBlob(source, entry, secret, temp);
           await temp.rename(target.path);
           try {
-            await _writeIndex(home, state.projects, [entry, ...state.files]);
+            await _writeIndex(home, state.projects, [
+              entry,
+              ...state.files,
+            ], state.pendingDeletions);
           } catch (_) {
             await _deleteFile(target);
             rethrow;
@@ -341,6 +410,7 @@ class WorkspaceStore {
           home,
           state.projects,
           state.files.where((entry) => entry.id != id).toList(),
+          state.pendingDeletions,
         );
         await _deleteFile(_blob(home, id));
       });

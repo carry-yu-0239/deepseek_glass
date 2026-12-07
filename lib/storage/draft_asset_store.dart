@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/draft_snapshot.dart';
+import '../models/sent_attachment.dart';
 import 'encrypted_file_blob.dart';
 import 'workspace_store.dart';
 
@@ -287,6 +288,7 @@ class DraftAssetStore {
   Future<void> sweepUnowned(
     Map<String, DraftSnapshot> committed, {
     Duration grace = const Duration(days: 1),
+    Iterable<SentAttachmentReference> sent = const [],
   }) => _withRoot((root) async {
     if (!await root.exists()) return;
     final live = <String>{};
@@ -297,6 +299,13 @@ class DraftAssetStore {
       }
     }
     final cutoff = DateTime.now().subtract(grace);
+    for (final asset in sent) {
+      final owner = asset.ownerId;
+      final local = asset.local;
+      if (owner != null && local != null) {
+        live.add(_blob(await _ownerDirectory(root, owner), local.assetId).path);
+      }
+    }
     await for (final folder in root.list(followLinks: false)) {
       if (folder is! Directory) continue;
       await for (final file in folder.list(followLinks: false)) {

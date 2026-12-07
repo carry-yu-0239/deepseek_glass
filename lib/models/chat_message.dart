@@ -1,6 +1,7 @@
 import 'package:uuid/uuid.dart';
 
 import 'generation_settings.dart';
+import 'sent_attachment.dart';
 import 'usage.dart';
 
 enum MessageStatus { pending, streaming, completed, interrupted, failed }
@@ -18,11 +19,17 @@ class ChatMessage {
     this.classroomEvidence,
     this.isolatedFromClassroom = false,
     Map<String, String>? attachmentImages,
+    Map<String, SentAttachmentReference>? sentAttachments,
     List<String>? attachments,
+    List<String>? attachmentBlockLabels,
   }) : createdAt = createdAt ?? DateTime.now(),
        blocks = blocks ?? [],
        attachments = attachments ?? [],
-       attachmentImages = attachmentImages ?? {};
+       attachmentBlockLabels = attachmentBlockLabels == null
+           ? null
+           : List.unmodifiable(attachmentBlockLabels),
+       attachmentImages = attachmentImages ?? {},
+       sentAttachments = Map.unmodifiable(sentAttachments ?? const {});
   final String role;
   String content;
   final DateTime createdAt;
@@ -31,7 +38,9 @@ class ChatMessage {
   String? stopReason;
   final GenerationSettings? generation;
   final List<String> attachments;
+  final List<String>? attachmentBlockLabels;
   final Map<String, String> attachmentImages;
+  final Map<String, SentAttachmentReference> sentAttachments;
   DeepSeekUsage? usage;
   final String? classroomEvidence;
 
@@ -53,6 +62,7 @@ class ChatMessage {
             b['isTemplate'] == true,
       );
   bool get isUser => role == 'user';
+  bool get hasRequestInput => content.trim().isNotEmpty || blocks.isNotEmpty;
 
   Map<String, dynamic> toApiJson() => {
     'role': role,
@@ -69,6 +79,13 @@ class ChatMessage {
     if (generation != null) 'generation': generation!.toJson(),
     if (attachments.isNotEmpty) 'attachments': attachments,
     if (attachmentImages.isNotEmpty) 'attachmentImages': attachmentImages,
+    if (attachmentBlockLabels case final labels?)
+      'attachmentBlockLabels': labels,
+    if (sentAttachments.isNotEmpty)
+      'sentAttachments': {
+        for (final item in sentAttachments.entries)
+          item.key: item.value.toJson(),
+      },
     if (usage != null) 'usage': usage!.toJson(),
     if (classroomEvidence != null) 'classroomEvidence': classroomEvidence,
     if (isolatedFromClassroom) 'isolatedFromClassroom': true,
@@ -103,6 +120,14 @@ class ChatMessage {
       attachmentImages: (json['attachmentImages'] as Map?)?.map(
         (key, value) => MapEntry(key.toString(), value.toString()),
       ),
+      sentAttachments: (json['sentAttachments'] as Map?)?.map(
+        (key, value) => MapEntry(
+          key as String,
+          SentAttachmentReference.fromJson(value as Map),
+        ),
+      ),
+      attachmentBlockLabels: (json['attachmentBlockLabels'] as List?)
+          ?.cast<String>(),
       attachments: (json['attachments'] as List? ?? const [])
           .whereType<String>()
           .toList(),

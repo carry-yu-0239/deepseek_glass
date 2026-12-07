@@ -231,22 +231,64 @@ void main() {
     },
   );
 
-  test('authenticated slot names reject replaced ciphertext', () async {
-    final store = LocalStore();
-    await store.saveSessions([
-      _CountingSession('one', 'first'),
-      _CountingSession('two', 'second'),
-    ], 'two');
+  test(
+    'damaged history slot is isolated without touching encrypted data',
+    () async {
+      final store = LocalStore();
+      await store.saveSessions([
+        _CountingSession('one', 'first'),
+        _CountingSession('two', 'second'),
+      ], 'one');
+      final prefs = await SharedPreferences.getInstance();
+      final slots = _slots(prefs);
+      await prefs.setString(slots.keys.first, slots.values.last);
+      final damaged = _slots(prefs);
+      final manifest = prefs.getString(_marker);
+      final key = await const FlutterSecureStorage().read(key: _key);
+
+      final recovered = LocalStore();
+      final healthy = await recovered.readSessions();
+      expect(healthy.sessions.map((s) => s.id), ['two']);
+      expect(healthy.activeId, 'two');
+      await expectLater(
+        recovered.saveSessions(healthy.sessions, 'two'),
+        throwsStateError,
+      );
+      // A new writer that has not read history must also refuse to replace it.
+      await expectLater(
+        LocalStore().saveSessions(healthy.sessions, 'two'),
+        throwsStateError,
+      );
+      expect(_slots(prefs), damaged);
+      expect(prefs.getString(_marker), manifest);
+      expect(await const FlutterSecureStorage().read(key: _key), key);
+    },
+  );
+
+  test('damaged draft view does not hide its healthy conversation', () async {
+    final store = LocalStore()..draftTexts = {'one': 'unfinished'};
+    await store.saveSessions([_CountingSession('one', 'hello')], 'one');
     final prefs = await SharedPreferences.getInstance();
     final slots = _slots(prefs);
-    await prefs.setString(slots.keys.first, slots.values.last);
-
+    final view = slots.keys.last;
+    final manifest = prefs.getString(_marker);
+    await prefs.setString(view, 'invalid draft slot');
+    final recovery = LocalStore();
+    final saved = await recovery.readSessions();
+    expect(saved.sessions.single.messages.single.content, 'hello');
+    expect(recovery.draftTexts, isEmpty);
+    expect(recovery.recoveryIssues.single.kind, LocalRecordKind.view);
+    expect(recovery.recoveryIssues.single.sessionId, 'one');
     await expectLater(
-      LocalStore().readSessions(),
-      throwsA(isA<SecretBoxAuthenticationError>()),
+      recovery.saveSessions(saved.sessions, 'one'),
+      throwsStateError,
     );
-    expect(prefs.getString(_marker), isNotNull);
-    expect(await const FlutterSecureStorage().read(key: _key), isNotNull);
+    expect(prefs.getString(_marker), manifest);
+    expect(prefs.getString(view), 'invalid draft slot');
+    await prefs.setString(view, slots[view]!);
+    await recovery.retryRecovery();
+    expect(recovery.recoveryIssues, isEmpty);
+    expect(recovery.draftTexts, {'one': 'unfinished'});
   });
 
   test(
@@ -445,6 +487,50 @@ void main() {
       expect(recovered.readingOffsets, {'one': 50.0});
       expect(_slots(prefs), hasLength(2));
       expect(one.exports, 2);
+    },
+  );
+  test(
+    'failed explicit history mutation never reappears in a later checkpoint',
+    () async {
+      final backend = _FailingPrefs();
+      SharedPreferencesStorePlatform.instance = backend;
+      final store = LocalStore();
+      final one = _CountingSession('one', 'first');
+      final two = _CountingSession('two', 'second');
+      await store.saveSessions([one, two], 'one');
+      backend.failMarker = true;
+      store
+        ..dirtySessionIds = {}
+        ..draftTexts = {'two': 'retryable draft'};
+      await expectLater(
+        store.saveSessions([one, two], 'one'),
+        throwsStateError,
+      );
+
+      final staged = ChatSession(
+        id: 'one',
+        archived: true,
+        messages: one.messages,
+      );
+      backend.failMarker = true;
+      store
+        ..dirtySessionIds = {'one'}
+        ..keepFailedSave = false;
+      await expectLater(
+        store.saveSessions([staged, two], 'two'),
+        throwsStateError,
+      );
+      final afterFailure = await LocalStore().readSessions();
+      expect(afterFailure.activeId, 'one');
+      expect(afterFailure.sessions.first.archived, isFalse);
+
+      store.dirtySessionIds = {};
+      await store.saveSessions([one, two], 'one');
+      final reopened = LocalStore();
+      final afterCheckpoint = await reopened.readSessions();
+      expect(afterCheckpoint.activeId, 'one');
+      expect(afterCheckpoint.sessions.first.archived, isFalse);
+      expect(reopened.draftTexts, {'two': 'retryable draft'});
     },
   );
 }

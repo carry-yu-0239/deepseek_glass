@@ -10,6 +10,16 @@ import '../models/draft_snapshot.dart';
 import '../models/generation_settings.dart';
 import '../models/usage.dart';
 
+enum LocalRecordKind { conversation, view, usage }
+
+/// Names only the affected logical record. The original slot stays encrypted
+/// and untouched; a read-only session does not attempt automatic repair.
+class LocalRecoveryIssue {
+  const LocalRecoveryIssue(this.kind, this.sessionId);
+  final LocalRecordKind kind;
+  final String? sessionId;
+}
+
 class LocalStore {
   static const _secure = FlutterSecureStorage();
   static const _keyName = 'deepseek_api_key';
@@ -25,6 +35,10 @@ class LocalStore {
   Future<void> _writeTail = Future.value();
   SecretKey? _key;
   _HistoryIndex? _index;
+  bool _verifiedCommittedRecords = false;
+  final _recoveryIssues = <LocalRecoveryIssue>[];
+  List<LocalRecoveryIssue> get recoveryIssues =>
+      List.unmodifiable(_recoveryIssues);
   final _recordHashes = <String, Hash>{};
   final _snapshottedIds = <String>{};
   final _uncommittedRecords = <String, String>{};
@@ -38,6 +52,10 @@ class LocalStore {
   /// Optional dirty and view state for the next save. Values are captured
   /// synchronously by saveSessions so pending saves do not share mutable state.
   Set<String>? dirtySessionIds;
+
+  /// One-shot policy: an explicitly rejected UI transaction must not be
+  /// silently replayed by a later checkpoint. Ordinary draft retries remain.
+  bool keepFailedSave = true;
   Map<String, DraftSnapshot> get draftSnapshots => Map.of(_drafts);
   set draftSnapshots(Map<String, DraftSnapshot> value) =>
       _nextDrafts = Map.of(value);
@@ -146,21 +164,40 @@ class LocalStore {
       final drafts = <String, DraftSnapshot>{};
       final offsets = <String, double>{};
       for (final entry in index.views.entries) {
-        final view = jsonDecode(await _decrypt(prefs, entry.value)) as Map;
-        if (view['draftV1'] case final Map draft) {
-          drafts[entry.key] = DraftSnapshot.fromJson(draft);
-        } else if (view['draft'] case final String text) {
-          drafts[entry.key] = DraftSnapshot(text: text);
-        }
-        if (view['scroll'] case final num offset) {
-          offsets[entry.key] = offset.toDouble();
+        try {
+          final view = jsonDecode(await _decrypt(prefs, entry.value)) as Map;
+          final DraftSnapshot? draft;
+          if (view['draftV1'] case final Map value) {
+            draft = DraftSnapshot.fromJson(value);
+          } else if (view['draft'] case final String text) {
+            draft = DraftSnapshot(text: text);
+          } else {
+            draft = null;
+          }
+          final scroll = view['scroll'];
+          if (scroll != null &&
+              (scroll is! num || !scroll.isFinite || scroll < 0)) {
+            throw const FormatException('Invalid history view offset');
+          }
+          if (draft != null) drafts[entry.key] = draft;
+          if (scroll is num) offsets[entry.key] = scroll.toDouble();
+        } on Object {
+          _recoveryIssues.add(
+            LocalRecoveryIssue(LocalRecordKind.view, entry.key),
+          );
         }
       }
       final usage = index.usage;
       if (usage != null) {
-        usageLedger = DeepSeekUsage.fromJson(
-          jsonDecode(await _decrypt(prefs, usage)) as Map,
-        );
+        try {
+          usageLedger = DeepSeekUsage.fromJson(
+            jsonDecode(await _decrypt(prefs, usage)) as Map,
+          );
+        } on Object {
+          _recoveryIssues.add(
+            const LocalRecoveryIssue(LocalRecordKind.usage, null),
+          );
+        }
       }
       _committedLedger = usageLedger;
       _drafts.addAll(drafts);
@@ -197,6 +234,7 @@ class LocalStore {
     } else {
       _index = const _HistoryIndex();
       _committedLedger = usageLedger;
+      _verifiedCommittedRecords = true;
       return;
     }
 
@@ -214,14 +252,17 @@ class LocalStore {
     );
   }
 
-  Future<({List<ChatSession> sessions, String? activeId})> readSessions() {
-    final revision = _saveRevision;
-    return _enqueue(() async {
-      final prefs = await SharedPreferences.getInstance();
-      await _initialize(prefs);
-      final index = _index!;
-      final sessions = <ChatSession>[];
-      for (final entry in index.records.entries) {
+  Future<List<ChatSession>> _readCommittedSessions(
+    SharedPreferences prefs,
+  ) async {
+    final sessions = <ChatSession>[];
+    Object? firstError;
+    StackTrace? firstStack;
+    _recoveryIssues.removeWhere(
+      (issue) => issue.kind == LocalRecordKind.conversation,
+    );
+    for (final entry in _index!.records.entries) {
+      try {
         final raw = await _decrypt(prefs, entry.value);
         final session = ChatSession.fromJson(
           jsonDecode(raw) as Map<String, dynamic>,
@@ -229,15 +270,66 @@ class LocalStore {
         if (session.id != entry.key) throw StateError('本地会话索引不匹配。');
         _recordHashes[entry.key] = await _sha.hash(utf8.encode(raw));
         sessions.add(session);
+      } on Object catch (error, stack) {
+        _recordHashes.remove(entry.key);
+        _recoveryIssues.add(
+          LocalRecoveryIssue(LocalRecordKind.conversation, entry.key),
+        );
+        firstError ??= error;
+        firstStack ??= stack;
       }
+    }
+    _verifiedCommittedRecords = true;
+    if (sessions.isEmpty && firstError != null) {
+      Error.throwWithStackTrace(firstError, firstStack!);
+    }
+    return sessions;
+  }
+
+  Future<({List<ChatSession> sessions, String? activeId})> readSessions() {
+    final revision = _saveRevision;
+    return _enqueue(() async {
+      final prefs = await SharedPreferences.getInstance();
+      await _initialize(prefs);
+      final index = _index!;
+      final sessions = await _readCommittedSessions(prefs);
       if (revision == _saveRevision) {
         _snapshottedIds
           ..clear()
           ..addAll(index.records.keys);
       }
-      if (prefs.containsKey(_manifestName)) await _removeObsolete(prefs, index);
-      return (sessions: sessions, activeId: index.activeId);
+      if (_recoveryIssues.isEmpty && prefs.containsKey(_manifestName)) {
+        await _removeObsolete(prefs, index);
+      }
+      final activeId = sessions.any((session) => session.id == index.activeId)
+          ? index.activeId
+          : sessions.firstOrNull?.id;
+      return (sessions: sessions, activeId: activeId);
     });
+  }
+
+  /// Recheck after the storage/key becomes available. No ciphertext is
+  /// replaced merely because this action was requested.
+  Future<({List<ChatSession> sessions, String? activeId})>
+  retryRecovery() async {
+    await _enqueue(() async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.reload();
+      _key = null;
+      _index = null;
+      _recoveryIssues.clear();
+      _recordHashes.clear();
+      _snapshottedIds.clear();
+      _uncommittedRecords.clear();
+      _uncommittedDrafts = null;
+      _uncommittedOffsets = null;
+      _drafts.clear();
+      _scrollOffsets.clear();
+      _committedLedger = null;
+      usageLedger = DeepSeekUsage();
+      _verifiedCommittedRecords = false;
+    });
+    return readSessions();
   }
 
   /// [dirtySessionIds] is an optional caller guarantee that only these
@@ -245,12 +337,17 @@ class LocalStore {
   /// Null keeps the original whole-list API semantics. Supplied view maps
   /// replace previous values; absent maps retain them.
   Future<void> saveSessions(List<ChatSession> sessions, String activeId) {
+    final retryFailed = keepFailedSave;
+    keepFailedSave = true;
     final dirtyIds = dirtySessionIds;
     final draftSnapshot = _nextDrafts;
     final scrollSnapshot = _nextOffsets;
     dirtySessionIds = null;
     _nextDrafts = null;
     _nextOffsets = null;
+    if (_recoveryIssues.isNotEmpty) {
+      return Future.error(StateError('本地会话处于只读恢复状态。'));
+    }
     final ids = [for (final session in sessions) session.id];
     final idSet = ids.toSet();
     if (idSet.length != ids.length) {
@@ -272,22 +369,40 @@ class LocalStore {
     final ledger = usageLedger;
     return _enqueue(() async {
       final prefs = await SharedPreferences.getInstance();
+      await _initialize(prefs);
+      if (!_verifiedCommittedRecords) await _readCommittedSessions(prefs);
+      if (_recoveryIssues.isNotEmpty) throw StateError('本地会话处于只读恢复状态。');
+      final previousRecords = retryFailed
+          ? null
+          : Map<String, String>.of(_uncommittedRecords);
+      final previousDrafts = _uncommittedDrafts;
+      final previousOffsets = _uncommittedOffsets;
       // Preserve snapshots from a failed write for later queued metadata-only
       // saves, while the latest snapshot wins for each ID. Deletion wins too.
       _uncommittedRecords.addAll(snapshots);
       _uncommittedRecords.removeWhere((id, _) => !idSet.contains(id));
       if (draftSnapshot != null) _uncommittedDrafts = draftSnapshot;
       if (scrollSnapshot != null) _uncommittedOffsets = scrollSnapshot;
-      await _initialize(prefs);
-      await _commit(
-        prefs,
-        ids: ids,
-        activeId: activeId,
-        snapshots: _uncommittedRecords,
-        drafts: _uncommittedDrafts,
-        scrollOffsets: _uncommittedOffsets,
-        ledger: ledger,
-      );
+      try {
+        await _commit(
+          prefs,
+          ids: ids,
+          activeId: activeId,
+          snapshots: _uncommittedRecords,
+          drafts: _uncommittedDrafts,
+          scrollOffsets: _uncommittedOffsets,
+          ledger: ledger,
+        );
+      } catch (_) {
+        if (previousRecords != null) {
+          _uncommittedRecords
+            ..clear()
+            ..addAll(previousRecords);
+          _uncommittedDrafts = previousDrafts;
+          _uncommittedOffsets = previousOffsets;
+        }
+        rethrow;
+      }
       _uncommittedRecords.clear();
       _uncommittedDrafts = null;
       _uncommittedOffsets = null;

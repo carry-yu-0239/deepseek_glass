@@ -60,10 +60,17 @@ class WorkspaceFile {
 }
 
 class WorkspaceSnapshot {
-  const WorkspaceSnapshot({this.projects = const [], this.files = const []});
+  const WorkspaceSnapshot({
+    this.projects = const [],
+    this.files = const [],
+    this.pendingDeletions = const {},
+  });
 
   final List<ChatProject> projects;
   final List<WorkspaceFile> files;
+
+  /// Durable deletion receipts: project ID -> removed project-owned file IDs.
+  final Map<String, Set<String>> pendingDeletions;
 
   ChatProject? project(String? id) {
     if (id == null) return null;

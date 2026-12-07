@@ -7,6 +7,7 @@ import 'package:prism_ui/icons/icons.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../models/chat_message.dart';
+import '../models/history_mutation.dart';
 import '../services/chat_export.dart';
 import '../ui/prism_motion.dart';
 import '../ui/glass_controls.dart';
@@ -207,15 +208,17 @@ class HistorySheet extends StatefulWidget {
     this.onChanged,
     this.onSelect,
     this.inline = false,
+    this.readOnly = false,
     this.showHeading = true,
     this.generatingSessionIds = const {},
   });
   final List<ChatSession> sessions;
   final ChatSession active;
   final Future<void> Function(ChatSession session) rename, remove;
-  final Future<void> Function(ChatSession session)? onChanged;
+  final Future<void> Function(ChatSession session, HistoryMutation change)?
+  onChanged;
   final ValueChanged<ChatSession>? onSelect;
-  final bool inline, showHeading;
+  final bool inline, showHeading, readOnly;
   final Set<String> generatingSessionIds;
 
   @override
@@ -265,22 +268,17 @@ class HistorySheetState extends State<HistorySheet> {
     return '${date.year}/${date.month}/${date.day}';
   }
 
-  Future<void> _toggle(ChatSession session, VoidCallback action) async {
+  Future<void> _toggle(ChatSession session, HistoryMutation change) async {
     if (_changingId != null) return;
     final changed = widget.onChanged;
     if (changed == null) return;
-    final previous = (session.pinned, session.favorite, session.archived);
     setState(() {
       _changingId = session.id;
       _notice = null;
-      action();
     });
     try {
-      await changed(session);
+      await changed(session, change);
     } catch (_) {
-      session.pinned = previous.$1;
-      session.favorite = previous.$2;
-      session.archived = previous.$3;
       if (mounted) setState(() => _notice = '无法保存对话');
     } finally {
       if (mounted) setState(() => _changingId = null);
@@ -573,35 +571,38 @@ class HistorySheetState extends State<HistorySheet> {
           label: session.pinned ? '取消置顶' : '置顶',
           glyph: _HistoryGlyphs.pin,
           onPressed: enabled
-              ? () => _toggle(session, () => session.pinned = !session.pinned)
+              ? () => _toggle(session, HistoryMutation.pin(!session.pinned))
               : null,
         ),
         prism.PopupMenuItem(
           label: session.favorite ? '取消收藏' : '收藏',
           glyph: _HistoryGlyphs.star,
           onPressed: enabled
-              ? () =>
-                    _toggle(session, () => session.favorite = !session.favorite)
+              ? () => _toggle(
+                  session,
+                  HistoryMutation.favorite(!session.favorite),
+                )
               : null,
         ),
         prism.PopupMenuItem(
           label: session.archived ? '取消归档' : '归档',
           onPressed: enabled
               ? () =>
-                    _toggle(session, () => session.archived = !session.archived)
+                    _toggle(session, HistoryMutation.archive(!session.archived))
               : null,
         ),
       ],
-      prism.PopupMenuItem(
-        label: '重命名',
-        glyph: ChatGlyphs.edit,
-        onPressed: enabled
-            ? () async {
-                await widget.rename(session);
-                if (mounted) setState(() {});
-              }
-            : null,
-      ),
+      if (!widget.readOnly)
+        prism.PopupMenuItem(
+          label: '重命名',
+          glyph: ChatGlyphs.edit,
+          onPressed: enabled
+              ? () async {
+                  await widget.rename(session);
+                  if (mounted) setState(() {});
+                }
+              : null,
+        ),
       prism.PopupMenuItem(
         label: '导出',
         subItems: hasContent && _sharingId == null
@@ -614,17 +615,19 @@ class HistorySheetState extends State<HistorySheet> {
               ]
             : const [],
       ),
-      prism.PopupMenuItem(
-        label: '删除',
-        danger: true,
-        section: const prism.PopupMenuSection(),
-        onPressed: enabled && !widget.generatingSessionIds.contains(session.id)
-            ? () async {
-                await widget.remove(session);
-                if (mounted) setState(() {});
-              }
-            : null,
-      ),
+      if (!widget.readOnly)
+        prism.PopupMenuItem(
+          label: '删除',
+          danger: true,
+          section: const prism.PopupMenuSection(),
+          onPressed:
+              enabled && !widget.generatingSessionIds.contains(session.id)
+              ? () async {
+                  await widget.remove(session);
+                  if (mounted) setState(() {});
+                }
+              : null,
+        ),
     ];
   }
 }

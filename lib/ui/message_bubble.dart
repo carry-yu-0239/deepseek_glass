@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:file_picker/file_picker.dart' show PlatformFile;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart';
@@ -23,6 +24,8 @@ class MessageBubble extends StatefulWidget {
     this.onSpeak,
     this.speaking = false,
     this.liveStatus,
+    this.resolveSentAttachment,
+    this.onReuseAttachment,
   });
   final ChatMessage message;
   final prism.ColorScheme scheme;
@@ -30,6 +33,8 @@ class MessageBubble extends StatefulWidget {
   final bool speaking;
   // Optional independently updated phase and timing, shown by the badge.
   final Widget? liveStatus;
+  final PlatformFile? Function(String label)? resolveSentAttachment;
+  final Future<void> Function(String label)? onReuseAttachment;
   @override
   State<MessageBubble> createState() => MessageBubbleState();
 }
@@ -79,8 +84,9 @@ class MessageBubbleState extends State<MessageBubble> {
       }
     }
     if (nextThoughts.length != _thoughts.length ||
-        Iterable<int>.generate(nextThoughts.length)
-            .any((i) => _thoughts[i] != nextThoughts[i])) {
+        Iterable<int>.generate(
+          nextThoughts.length,
+        ).any((i) => _thoughts[i] != nextThoughts[i])) {
       _joinedThought = null;
       _thoughts = nextThoughts;
     }
@@ -159,7 +165,11 @@ class MessageBubbleState extends State<MessageBubble> {
         .of(context)
         .copyWith(color: scheme.onSurfaceVariant);
     if (message.isUser) {
-      final names = {...message.attachments, ...message.attachmentImages.keys};
+      final names = {
+        ...message.attachments,
+        ...message.attachmentImages.keys,
+        ...message.sentAttachments.keys,
+      };
       if (message.content.isEmpty && names.isEmpty) {
         return const SizedBox.shrink();
       }
@@ -204,11 +214,15 @@ class MessageBubbleState extends State<MessageBubble> {
               if (names.isNotEmpty)
                 AttachmentStrip(
                   alignEnd: true,
+                  isHistory: true,
+                  onReuse: widget.onReuseAttachment == null
+                      ? null
+                      : (i) => widget.onReuseAttachment!(names.elementAt(i)),
                   items: [
                     for (final name in names)
                       (
                         name: name,
-                        draft: null,
+                        draft: widget.resolveSentAttachment?.call(name),
                         saved: message.attachmentImages[name],
                       ),
                   ],
