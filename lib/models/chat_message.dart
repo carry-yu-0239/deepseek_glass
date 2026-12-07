@@ -5,6 +5,7 @@ import 'package:uuid/uuid.dart';
 import 'classroom.dart';
 import 'generation_settings.dart';
 import 'reply_failure.dart';
+import 'request_evidence.dart';
 import 'sent_attachment.dart';
 import 'usage.dart';
 
@@ -28,6 +29,9 @@ class ChatMessage {
     this.generationScopeRecorded = false,
     this.usage,
     this.classroomEvidence,
+    this.requestEvidence,
+    this.classroomInput,
+    this.workspaceSourceRevoked = false,
     this.isolatedFromClassroom = false,
     Map<String, String>? attachmentImages,
     Map<String, SentAttachmentReference>? sentAttachments,
@@ -62,6 +66,9 @@ class ChatMessage {
   final Map<String, SentAttachmentReference> sentAttachments;
   DeepSeekUsage? usage;
   final String? classroomEvidence;
+  final RequestEvidence? requestEvidence;
+  final ClassroomEvidenceBinding? classroomInput;
+  final bool workspaceSourceRevoked;
 
   /// The client prepared this ordinary turn with a classroom-safe history.
   final bool isolatedFromClassroom;
@@ -120,6 +127,9 @@ class ChatMessage {
       },
     if (usage != null) 'usage': usage!.toJson(),
     if (classroomEvidence != null) 'classroomEvidence': classroomEvidence,
+    if (requestEvidence case final proof?) 'requestEvidence': proof.toJson(),
+    if (classroomInput case final input?) 'classroomInput': input.toJson(),
+    if (workspaceSourceRevoked) 'workspaceSourceRevoked': true,
     if (isolatedFromClassroom) 'isolatedFromClassroom': true,
   };
   factory ChatMessage.fromJson(Map<String, dynamic> json, {String? legacyId}) {
@@ -147,6 +157,13 @@ class ChatMessage {
       role: role,
       content: content,
       classroomEvidence: json['classroomEvidence'] as String?,
+      requestEvidence: json['requestEvidence'] is Map
+          ? RequestEvidence.fromJson(json['requestEvidence'] as Map)
+          : null,
+      classroomInput: json['classroomInput'] is Map
+          ? ClassroomEvidenceBinding.fromJson(json['classroomInput'] as Map)
+          : null,
+      workspaceSourceRevoked: json['workspaceSourceRevoked'] == true,
       isolatedFromClassroom: json['isolatedFromClassroom'] == true,
       status: status,
       stopReason: stopReason,

@@ -26,6 +26,7 @@ class MessageBubble extends StatefulWidget {
     this.onEdit,
     this.onSpeak,
     this.speaking = false,
+    this.sourceRestricted = false,
     this.liveStatus,
     this.resolveSentAttachment,
     this.onReuseAttachment,
@@ -34,7 +35,7 @@ class MessageBubble extends StatefulWidget {
   final prism.ColorScheme scheme;
   final VoidCallback? onRetry, onRetryOriginal, onContinue, onEdit, onSpeak;
   final ValueChanged<String>? onSelectVersion;
-  final bool speaking;
+  final bool speaking, sourceRestricted;
   // Optional independently updated phase and timing, shown by the badge.
   final Widget? liveStatus;
   final PlatformFile? Function(String label)? resolveSentAttachment;
@@ -299,6 +300,7 @@ class MessageBubbleState extends State<MessageBubble> {
                       ),
                   ],
                 ),
+              if (widget.sourceRestricted) Text('部分来源已移除', style: caption),
               if (_copied) Text('已复制', style: caption),
               if (widget.onEdit != null)
                 prism.IconButton(
@@ -426,6 +428,11 @@ class MessageBubbleState extends State<MessageBubble> {
                 ),
           ],
           if (!generating) ...[
+            if (widget.sourceRestricted)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text('来源已移除 · 仅本地查看', style: caption),
+              ),
             if (message.status == MessageStatus.interrupted ||
                 message.status == MessageStatus.failed)
               Padding(

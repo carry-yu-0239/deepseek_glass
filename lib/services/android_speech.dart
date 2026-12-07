@@ -17,6 +17,7 @@ class DeepSeekSpeech {
   final http.Client _client;
   Completer<void>? _speakingAbort;
   Completer<void>? _transcribingAbort;
+  final _sealedTranscriptions = <Completer<void>>{};
   int _speechId = 0;
   int _recordingEpoch = 0;
   bool _disposed = false;
@@ -50,27 +51,91 @@ class DeepSeekSpeech {
     if (pending != null && !pending.isCompleted) pending.complete();
   }
 
+  /// Releases the microphone before the resulting private file is uploaded.
+  Future<SealedDictation?> sealRecording() async {
+    if (_disposed) return null;
+    final epoch = _recordingEpoch;
+    final path = await AndroidBridge.finishRecording();
+    if (path == null) return null;
+    final clip = SealedDictation._(File(path));
+    if (_disposed || epoch != _recordingEpoch) {
+      await clip.discard();
+      return null;
+    }
+    return clip;
+  }
+
+  /// Detached requests do not share the native microphone's lifetime. Starting
+  /// or cancelling a different recording cannot cancel this sealed job.
+  Future<String> transcribeSealed(
+    SealedDictation clip,
+    String apiKey, {
+    required Future<void> cancel,
+    required bool Function() authorized,
+  }) async {
+    final file = clip._claim();
+    if (file == null) return '';
+    final abort = Completer<void>();
+    _sealedTranscriptions.add(abort);
+    unawaited(
+      cancel.then((_) {
+        if (!abort.isCompleted) abort.complete();
+      }),
+    );
+    try {
+      return await _transcribe(
+        file,
+        apiKey,
+        abort,
+        () => !_disposed && !abort.isCompleted && authorized(),
+      );
+    } finally {
+      _sealedTranscriptions.remove(abort);
+    }
+  }
+
   Future<String> stopRecordingAndTranscribe(String apiKey) async {
     if (_disposed) return '';
     final epoch = _recordingEpoch;
     bool isCurrent() => !_disposed && epoch == _recordingEpoch;
-    final filename = await AndroidBridge.finishRecording();
-    if (filename == null) return '';
-    final file = File(filename);
-    if (!isCurrent()) {
-      await _delete(file);
-      return '';
-    }
+    final clip = await sealRecording();
+    if (clip == null) return '';
+    final file = clip._claim();
+    if (file == null) return '';
     final abort = Completer<void>();
     _abortTranscription();
     _transcribingAbort = abort;
-    final timer = Timer(_asrTimeout, () {
-      if (!abort.isCompleted) abort.complete();
-    });
-    var transcript = '';
     try {
+      return await _transcribe(file, apiKey, abort, isCurrent);
+    } finally {
+      if (identical(_transcribingAbort, abort)) _transcribingAbort = null;
+    }
+  }
+
+  Future<String> _transcribe(
+    File file,
+    String apiKey,
+    Completer<void> abort,
+    bool Function() allowed,
+  ) async {
+    var timedOut = false;
+    final timer = Timer(_asrTimeout, () {
+      if (!abort.isCompleted) {
+        timedOut = true;
+        abort.complete();
+      }
+    });
+    Stream<List<int>> body() async* {
+      await for (final bytes in file.openRead()) {
+        if (!allowed()) throw const SpeechException('录音识别已取消');
+        yield bytes;
+      }
+    }
+
+    try {
+      if (!allowed()) return '';
       final length = await file.length();
-      if (!isCurrent() || length <= 44 || length > _maxWavBytes) return '';
+      if (!allowed() || length <= 44 || length > _maxWavBytes) return '';
       final request = http.AbortableMultipartRequest(
         'POST',
         Uri.parse('$_tools/asr'),
@@ -80,7 +145,7 @@ class DeepSeekSpeech {
       request.files.add(
         http.MultipartFile(
           'file',
-          file.openRead(),
+          body(),
           length,
           filename: 'recording.wav',
           contentType: MediaType('audio', 'wav'),
@@ -89,7 +154,8 @@ class DeepSeekSpeech {
       final response = await http.Response.fromStream(
         await _client.send(request),
       );
-      if (!isCurrent()) return '';
+      if (timedOut) throw const SpeechException('语音识别超时，请重试');
+      if (!allowed()) return '';
       if (response.statusCode < 200 || response.statusCode >= 300) {
         throw SpeechException('语音识别失败', response.statusCode);
       }
@@ -97,16 +163,15 @@ class DeepSeekSpeech {
       if (value is! Map || value['text'] is! String) {
         throw const SpeechException('无法读取识别结果');
       }
-      transcript = (value['text'] as String).trim();
+      return (value['text'] as String).trim();
     } on Object {
-      if (!isCurrent()) return '';
+      if (timedOut) throw const SpeechException('语音识别超时，请重试');
+      if (!allowed()) return '';
       rethrow;
     } finally {
       timer.cancel();
-      if (identical(_transcribingAbort, abort)) _transcribingAbort = null;
       await _delete(file);
     }
-    return isCurrent() ? transcript : '';
   }
 
   /// Resolves once playback finishes, or once stopped by the user.
@@ -195,6 +260,9 @@ class DeepSeekSpeech {
   Future<void> dispose() async {
     if (_disposed) return;
     _disposed = true;
+    for (final task in _sealedTranscriptions) {
+      if (!task.isCompleted) task.complete();
+    }
     _client.close();
     await Future.wait([cancelRecording(), stopSpeaking()]);
   }
@@ -233,6 +301,23 @@ class DeepSeekSpeech {
     } on FileSystemException {
       // Recording cache is cleaned periodically by the native bridge.
     }
+  }
+}
+
+/// One private temporary WAV. It may be consumed once or discarded unused.
+class SealedDictation {
+  SealedDictation._(this._file);
+  File? _file;
+
+  File? _claim() {
+    final file = _file;
+    _file = null;
+    return file;
+  }
+
+  Future<void> discard() async {
+    final file = _claim();
+    if (file != null) await DeepSeekSpeech._delete(file);
   }
 }
 

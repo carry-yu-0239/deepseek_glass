@@ -116,8 +116,9 @@ class PromptPredictionController extends ChangeNotifier {
 
   /// Dismiss suggestions and cancel pending/in-flight generation. The bounded
   /// cache is available for future inputs until the account changes.
-  void clear() {
+  void clear({bool discardCache = false}) {
     if (_disposed) return;
+    if (discardCache) _cache.clear();
     _cancelPending();
     _input = null;
     _draft = '';
