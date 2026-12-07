@@ -15,6 +15,9 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 import 'package:uuid/uuid.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../services/image_ocr.dart';
+import 'image_ocr_sheet.dart';
+import 'glass_chip.dart';
 import 'prism_motion.dart';
 
 class AttachmentImages {
@@ -685,6 +688,23 @@ class _CinemaImageState extends State<_CinemaImage> {
         child: SafeArea(
           child: Column(
             children: [
+              if (LocalImageRecognition.available)
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Padding(
+                    padding: const EdgeInsetsDirectional.only(
+                      start: 12,
+                      top: 6,
+                    ),
+                    child: GlassChip(
+                      key: const ValueKey('attachment-ocr'),
+                      label: '提取文字',
+                      glass: prism.LiquidGlassStyle.pill(scheme),
+                      onTap: () =>
+                          showImageOcrSheet(context, widget.image, widget.name),
+                    ),
+                  ),
+                ),
               if (widget.actions case final actions?)
                 Align(
                   alignment: AlignmentDirectional.centerStart,

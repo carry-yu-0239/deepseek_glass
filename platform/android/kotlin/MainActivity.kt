@@ -28,6 +28,7 @@ class MainActivity : FlutterActivity() {
     private val incoming = ArrayDeque<Map<String, Any>>()
     private var sessionToOpen: String? = null
     private var messageLinkToOpen: String? = null
+    private val imageOcr by lazy { LocalImageOcr(imports) }
     private var classroom: ClassroomCapture? = null
     private var awaitingClassroom: MethodChannel.Result? = null
     private var awaitingClassroomOwner: ClassroomSpool.Owner? = null
@@ -136,6 +137,7 @@ class MainActivity : FlutterActivity() {
                 messageLinkToOpen = null
                 result.success(link)
             }
+            "recognizeLocalImage" -> imageOcr.recognize(call.argument<ByteArray>("png"), result)
             "capturePhoto" -> camera.start(result)
             "pasteClipboardImage" -> pasteClipboardImage(result)
             "releaseClipboardImage" -> {

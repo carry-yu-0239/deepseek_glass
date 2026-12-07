@@ -12,6 +12,7 @@ import '../models/usage.dart';
 import '../models/web_reply_citation.dart';
 import 'request_history.dart';
 import 'context_compiler.dart';
+import 'prepared_wire_request.dart';
 
 class DeepSeekClient {
   DeepSeekClient({http.Client? client}) : _client = client ?? http.Client();
@@ -27,6 +28,7 @@ class DeepSeekClient {
   void Function(DeepSeekUsage latest)? onUsage;
   void Function(GenerationSettings settings)? onEffectiveSettings;
   void Function(ContextManifest manifest)? onContextCompiled;
+  void Function(PreparedWireRequest request)? onPreparedRequest;
   void Function(WebReplyCitation citation)? onWebCitation;
 
   /// Fast path for UI state. Text fragments come from [streamReply] itself.
@@ -217,6 +219,8 @@ class DeepSeekClient {
         if (sampling == SamplingMode.topP) 'topP': payload['top_p'],
       }),
     );
+    final prepared = PreparedWireRequest.capture(payload);
+    onPreparedRequest?.call(prepared);
     final deadline = Completer<void>();
     final timer = Timer(totalTimeout, () => deadline.complete());
     final request =
@@ -234,7 +238,7 @@ class DeepSeekClient {
             'Content-Type': 'application/json',
             'Accept': 'text/event-stream',
           })
-          ..body = jsonEncode(payload);
+          ..body = prepared.body;
 
     final blocks = SplayTreeMap<int, _StreamBlock>();
     List<Map<String, dynamic>> snapshot({bool includeText = true}) => [
