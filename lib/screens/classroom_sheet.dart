@@ -53,6 +53,8 @@ class ClassroomViewState {
     this.snippets = const [],
     this.files = const [],
     this.error,
+    this.pendingCount = 0,
+    this.gapCount = 0,
     this.canStart = true,
     this.canEditFiles = true,
   });
@@ -61,6 +63,7 @@ class ClassroomViewState {
   final List<ClassroomSnippet> snippets;
   final List<ClassroomFile> files;
   final String? error;
+  final int pendingCount, gapCount;
   final bool canStart, canEditFiles;
 }
 
@@ -68,6 +71,7 @@ Future<void> showClassroom(
   BuildContext context, {
   required ValueListenable<ClassroomViewState> state,
   required Future<void> Function() onStart,
+  Future<void> Function()? onResumePending,
   required Future<void> Function() onStop,
   required Future<void> Function() onAddFiles,
   required Future<void> Function(String id) onRemoveFile,
@@ -77,6 +81,7 @@ Future<void> showClassroom(
   builder: (_) => ClassroomSheet(
     state: state,
     onStart: onStart,
+    onResumePending: onResumePending,
     onStop: onStop,
     onAddFiles: onAddFiles,
     onRemoveFile: onRemoveFile,
@@ -89,6 +94,7 @@ class ClassroomSheet extends StatefulWidget {
     super.key,
     required this.state,
     required this.onStart,
+    this.onResumePending,
     required this.onStop,
     required this.onAddFiles,
     required this.onRemoveFile,
@@ -97,6 +103,7 @@ class ClassroomSheet extends StatefulWidget {
 
   final ValueListenable<ClassroomViewState> state;
   final Future<void> Function() onStart, onStop, onAddFiles;
+  final Future<void> Function()? onResumePending;
   final Future<void> Function(String id) onRemoveFile;
   final void Function(ClassroomQuote) onQuote;
 
@@ -313,6 +320,40 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                                         child: Text(
                                           resumable ? '继续转写' : '同意并开始转写',
                                         ),
+                                      ),
+                                    ),
+                                  ],
+                                  if (state.pendingCount > 0 ||
+                                      state.gapCount > 0) ...[
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      [
+                                        if (state.pendingCount > 0)
+                                          '待转写 ${state.pendingCount} 段',
+                                        if (state.gapCount > 0)
+                                          '缺失 ${state.gapCount} 段',
+                                      ].join(' · '),
+                                      style: prism.AppTextStyle.footnote.of(
+                                        context,
+                                      ),
+                                    ),
+                                  ],
+                                  if (!active &&
+                                      !intermediate &&
+                                      state.canStart &&
+                                      widget.onResumePending != null) ...[
+                                    const SizedBox(height: 7),
+                                    GlassChip(
+                                      key: const ValueKey(
+                                        'classroom-resume-pending',
+                                      ),
+                                      label: '补转已录音频',
+                                      glass: prism.LiquidGlassStyle.pill(
+                                        scheme,
+                                      ),
+                                      onTap: () => _perform(
+                                        widget.onResumePending!,
+                                        error: '暂时无法补转录音',
                                       ),
                                     ),
                                   ],

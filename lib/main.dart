@@ -12,6 +12,8 @@ import 'app.dart';
 import 'l10n.dart';
 import 'models/appearance_settings.dart';
 import 'services/prompt_prediction.dart';
+import 'services/classroom_audio.dart';
+import 'storage/classroom_audio_job_store.dart';
 import 'storage/local_store.dart';
 import 'storage/draft_asset_store.dart';
 import 'storage/classroom_store.dart';
@@ -38,6 +40,8 @@ Widget buildGlassSeekApp({
   DraftAssetStore? draftAssetStore,
   WorkspaceStore? workspaceStore,
   ClassroomStore? classroomStore,
+  ClassroomAudio? classroomAudio,
+  ClassroomAudioJobStore? classroomAudioJobs,
   AppearanceStore? appearanceStore,
 }) => _GlassSeekRoot(
   liquidGlass: liquidGlass,
@@ -49,6 +53,8 @@ Widget buildGlassSeekApp({
     draftAssetStore: draftAssetStore,
     workspaceStore: workspaceStore,
     classroomStore: classroomStore,
+    classroomAudio: classroomAudio,
+    classroomAudioJobs: classroomAudioJobs,
   ),
 );
 

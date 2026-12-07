@@ -1,9 +1,13 @@
 import 'dart:async';
+import 'dart:io';
 
 import 'package:deepseek_glass/api/deepseek_client.dart';
 import 'package:deepseek_glass/main.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
 import 'package:deepseek_glass/models/classroom.dart';
+import 'package:deepseek_glass/models/classroom_audio_job.dart';
+import 'package:deepseek_glass/services/classroom_audio.dart';
+import 'package:deepseek_glass/storage/classroom_audio_job_store.dart';
 import 'package:deepseek_glass/models/generation_settings.dart';
 import 'package:deepseek_glass/storage/classroom_store.dart';
 import 'package:deepseek_glass/storage/local_store.dart';
@@ -132,6 +136,66 @@ void main() {
       expect(find.text('已暂停'), findsOneWidget);
     },
   );
+  testWidgets('classroom resumes retained audio only on explicit user action', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final root = Directory.systemTemp.createTempSync('classroom-resume-');
+    addTearDown(() => root.deleteSync(recursive: true));
+    final file = File('${root.path}/native.wav')
+      ..writeAsBytesSync(Uint8List(32044)..[44] = 47);
+    final started = DateTime.now().subtract(const Duration(seconds: 4)).toUtc();
+    final job = AudioJob(
+      classroomId: 'lecture',
+      captureEpoch: 'older',
+      captureSeq: 0,
+      chunkId: 'native-chunk',
+      sampleStart: 0,
+      sampleEnd: 16000,
+      startedAt: started,
+      endedAt: started.add(const Duration(seconds: 1)),
+      byteLength: 32044,
+      expiresAt: started.add(const Duration(minutes: 15)),
+    );
+    final jobs = ClassroomAudioJobStore(supportDirectory: () async => root);
+    final classroom = ClassroomStore(supportDirectory: () async => root);
+    final bridge = _ResumeBridge(job, file, jobs);
+    await tester.pumpWidget(
+      buildGlassSeekApp(
+        liquidGlass: null,
+        store: _Memory(),
+        classroomStore: classroom,
+        classroomAudio: bridge,
+        classroomAudioJobs: jobs,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('课堂'));
+    await tester.pumpAndSettle();
+    expect(bridge.events, isEmpty);
+    await tester.runAsync(() async {
+      await tester.tap(find.byKey(const ValueKey('classroom-resume-pending')));
+      await Future<void>.delayed(const Duration(milliseconds: 120));
+    });
+    for (var i = 0; i < 30 && find.text('待转录后的原文').evaluate().isEmpty; i++) {
+      await tester.runAsync(
+        () => Future<void>.delayed(const Duration(milliseconds: 20)),
+      );
+      await tester.pump(const Duration(milliseconds: 50));
+    }
+    expect(bridge.events, ['peek', 'ack', 'recognize']);
+    expect(find.text('待转录后的原文'), findsOneWidget);
+    final snapshot = await tester.runAsync(() => classroom.read('lecture'));
+    expect(snapshot?.audioReceipts.single.rawText, '待转录后的原文');
+    final outstanding = await tester.runAsync(() => jobs.list('lecture'));
+    expect(outstanding, isEmpty);
+  });
 }
 
 class _Memory extends LocalStore {
@@ -193,5 +257,52 @@ class _Client extends DeepSeekClient {
     onComplete?.call([
       {'type': 'text', 'text': '课堂答复'},
     ]);
+  }
+}
+
+class _ResumeBridge extends ClassroomAudio {
+  _ResumeBridge(this.job, this.file, this.jobs);
+  final AudioJob job;
+  final File file;
+  final ClassroomAudioJobStore jobs;
+  final events = <String>[];
+  bool acked = false;
+
+  @override
+  Future<DurableClassroomBatch> takeDurable(
+    String classroomId, {
+    bool stop = false,
+    bool flush = false,
+    int authRevision = 0,
+  }) async {
+    expect(classroomId, 'lecture');
+    events.add('peek');
+    return DurableClassroomBatch(
+      [if (!acked) DurableClassroomOffer(job, file.path)],
+      ended: true,
+      error: false,
+    );
+  }
+
+  @override
+  Future<void> acknowledge(String classroomId, Iterable<String> chunks) async {
+    expect(chunks, [job.chunkId]);
+    expect((await jobs.readAudio(job))[44], 47);
+    events.add('ack');
+    acked = true;
+    await file.delete();
+  }
+
+  @override
+  Future<ClassroomAsrResult> recognize(
+    Uint8List wav,
+    String key, {
+    Future<void>? cancel,
+    Duration timeout = const Duration(seconds: 38),
+  }) async {
+    expect(acked, isTrue);
+    expect(wav[44], 47);
+    events.add('recognize');
+    return const ClassroomAsrResult('待转录后的原文');
   }
 }

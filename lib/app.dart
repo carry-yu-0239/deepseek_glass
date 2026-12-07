@@ -10,6 +10,7 @@ import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart'
     show TextCapitalization, SystemUiOverlayStyle;
 import 'package:prism_ui/icons/icons.dart';
+import 'package:uuid/uuid.dart';
 
 import 'ui/prism_motion.dart';
 import 'ui/phone_workspace_pager.dart';
@@ -21,8 +22,12 @@ import 'api/request_history.dart';
 import 'models/chat_message.dart';
 import 'models/draft_snapshot.dart';
 import 'models/classroom.dart';
+import 'models/classroom_audio_job.dart';
 import 'services/classroom_context.dart';
 import 'services/classroom_audio.dart';
+import 'services/classroom_audio_queue.dart';
+import 'services/classroom_capture_handoff.dart';
+import 'storage/classroom_audio_job_store.dart';
 import 'storage/classroom_store.dart';
 import 'screens/classroom_sheet.dart';
 import 'models/workspace.dart';
@@ -59,6 +64,8 @@ class GlassSeekApp extends StatefulWidget {
     this.draftAssetStore,
     this.workspaceStore,
     this.classroomStore,
+    this.classroomAudio,
+    this.classroomAudioJobs,
   });
   final DeepSeekClient Function()? clientFactory;
   final PromptPredictionController Function()? predictionFactory;
@@ -66,6 +73,8 @@ class GlassSeekApp extends StatefulWidget {
   final DraftAssetStore? draftAssetStore;
   final WorkspaceStore? workspaceStore;
   final ClassroomStore? classroomStore;
+  final ClassroomAudio? classroomAudio;
+  final ClassroomAudioJobStore? classroomAudioJobs;
   @override
   State<GlassSeekApp> createState() => _GlassSeekAppState();
 }
@@ -82,13 +91,29 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             ? (file) => ClassroomAudio.readPdf(file.path!)
             : null,
       );
-  final _classroomAudio = ClassroomAudio();
+  late final _classroomAudio = widget.classroomAudio ?? ClassroomAudio();
+  late final _classroomAudioJobs =
+      widget.classroomAudioJobs ?? ClassroomAudioJobStore();
+  late final _classroomHandoff = ClassroomCaptureHandoff(
+    audio: _classroomAudio,
+    jobs: _classroomAudioJobs,
+    readClassroom: _classroomStore.read,
+    commit: _commitClassroomAudio,
+  );
+  late final _classroomQueue = ClassroomAudioQueue(
+    store: _classroomAudioJobs,
+    recognize: _classroomAudio.recognize,
+    commit: _commitClassroomAudio,
+  );
+  final _classroomFences = <String, ClassroomCaptureFence>{};
+  final _classroomPendingCounts = <String, int>{};
+  final _classroomManualResume = <String, Object>{};
   final _classroomView = ValueNotifier(const ClassroomViewState());
   final _classrooms = <String, ClassroomSnapshot>{};
   final _classroomErrors = <String, String>{};
   final _classroomQuotes = <String, ClassroomQuote>{};
   ChatSession? _classroomRecordingSession;
-  String? _classroomCaptureKey;
+  String? _classroomCaptureKey, _classroomCaptureToken;
   ClassroomPhase _classroomPhase = ClassroomPhase.idle;
   String? _classroomSheetSession;
   bool _classroomPicking = false;
@@ -96,7 +121,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   int _classroomEpoch = 0;
   Future<void>? _classroomStopping;
   Timer? _classroomTimer;
-  Future<void>? _classroomProcessing;
+  Future<void>? _classroomCollecting;
   WorkspaceSnapshot _workspace = const WorkspaceSnapshot();
   bool _workspaceFailed = false;
   final _references = <String, WorkspaceFile>{};
@@ -166,6 +191,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   bool get _hasKey => _apiKey?.isNotEmpty ?? false;
   bool get _ready =>
       !_busy &&
+      !_classroomPreparing &&
       !_importingDraft &&
       !_uploading &&
       !_recording &&
@@ -218,6 +244,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           .catchError((Object _) {}),
     );
     unawaited(_restoreWorkspace());
+    if (AndroidBridge.available) {
+      unawaited(
+        _classroomAudioJobs.sweepInterruptedWrites().catchError((Object _) {}),
+      );
+    }
     if (!kIsWeb) {
       unawaited(_draftAssets.purgeSendCopies().catchError((Object _) {}));
     }
@@ -254,9 +285,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     if (state == AppLifecycleState.hidden ||
         state == AppLifecycleState.paused ||
         state == AppLifecycleState.detached) {
+      for (final id in _classroomManualResume.keys.toList()) {
+        _classroomQueue.cancelUploads(id);
+      }
+      _classroomManualResume.clear();
       if (_classroomPhase == ClassroomPhase.recording ||
-          _classroomPhase == ClassroomPhase.starting)
+          _classroomPhase == ClassroomPhase.starting) {
         unawaited(_pauseClassroom());
+      }
     }
     if (state == AppLifecycleState.inactive ||
         state == AppLifecycleState.paused ||
@@ -650,11 +686,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     _endComposerEditing();
     _publishClassroom(session.id);
     unawaited(_readClassroom(session.id));
+    if (AndroidBridge.available)
+      unawaited(_refreshClassroomPending(session.id));
     try {
       await showClassroom(
         context,
         state: _classroomView,
         onStart: () => _startClassroom(session),
+        onResumePending: () => _resumeClassroomAudio(session),
         onStop: _pauseClassroom,
         onAddFiles: () => _addClassroomFiles(session),
         onRemoveFile: (id) async {
@@ -761,6 +800,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           ),
       ],
       error: _classroomErrors[id],
+      pendingCount: _classroomPendingCounts[id] ?? 0,
+      gapCount: data.audioReceipts
+          .where((item) => item.gapReason != null)
+          .length,
       canStart: AndroidBridge.available && _classroomRecordingSession == null,
       canEditFiles: !_classroomPicking,
     );
@@ -832,8 +875,12 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       return;
     }
     final epoch = ++_classroomEpoch;
+    final captureToken = const Uuid().v4();
     _classroomRecordingSession = session;
     _classroomCaptureKey = key;
+    _classroomCaptureToken = captureToken;
+    _classroomFences.remove(session.id);
+    _classroomQueue.allowAccountRetry();
     _classroomPhase = ClassroomPhase.starting;
     _setClassroomError(session.id, null);
     setState(() {});
@@ -844,7 +891,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         await _speech.stopSpeaking();
       }
       if (!mounted || epoch != _classroomEpoch) return;
-      await _classroomAudio.start();
+      await _classroomAudio.start(
+        classroomId: session.id,
+        captureEpoch: captureToken,
+      );
       if (!mounted || epoch != _classroomEpoch) return;
       if (!isCurrentSession(session) ||
           WidgetsBinding.instance.lifecycleState == AppLifecycleState.paused ||
@@ -862,81 +912,170 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       if (!mounted || epoch != _classroomEpoch) return;
       _classroomRecordingSession = null;
       _classroomCaptureKey = null;
+      _classroomCaptureToken = null;
       _setClassroomError(session.id, '无法启动转录，请检查麦克风权限');
     } finally {
       if (mounted) setState(() {});
     }
   }
 
-  Future<void> _saveClassroomBatch(
-    ChatSession session,
-    ClassroomAudioBatch batch,
-    String? key,
-  ) async {
-    var failed = false;
-    for (final chunk in batch.chunks) {
-      if (failed || !mounted || !_sessions.contains(session) || key == null) {
-        await _classroomAudio.discard(chunk);
-        continue;
-      }
-      try {
-        final text = await _classroomAudio.transcribe(chunk, key);
-        if (!mounted || text.isEmpty) continue;
-        final snapshot = await _classroomStore.appendTranscript(
-          session.id,
-          text,
-          startedAt: chunk.startedAt,
-          endedAt: chunk.endedAt,
-        );
-        _setClassroomSnapshot(session.id, snapshot);
-      } catch (_) {
-        failed = true;
-      }
+  bool _hasClassroomOwner(String id) =>
+      mounted && _sessions.any((session) => session.id == id);
+
+  bool get _classroomForeground {
+    final state = WidgetsBinding.instance.lifecycleState;
+    return state == null || state == AppLifecycleState.resumed;
+  }
+
+  Future<void> _commitClassroomAudio(AudioJob job) async {
+    if (!_hasClassroomOwner(job.classroomId))
+      throw StateError('Classroom closed');
+    final latest = await _classroomStore.commitAudioJob(job);
+    if (_hasClassroomOwner(job.classroomId)) {
+      _setClassroomSnapshot(job.classroomId, latest);
     }
-    if (failed || batch.error) throw StateError('转录中断');
+  }
+
+  Future<void> _refreshClassroomPending(String id) async {
+    try {
+      final count = (await _classroomAudioJobs.list(id)).length;
+      if (!_hasClassroomOwner(id)) return;
+      _classroomPendingCounts[id] = count;
+      _publishClassroom(id);
+    } catch (_) {
+      // Recording remains independent of a failed queue view read.
+    }
+  }
+
+  Future<void> _driveClassroomQueue(
+    ChatSession session,
+    String key, {
+    Object? manual,
+  }) async {
+    bool authorized(AudioJob job) =>
+        _hasClassroomOwner(job.classroomId) &&
+        job.classroomId == session.id &&
+        isCurrentSession(session) &&
+        session.classroomMode &&
+        _classroomForeground &&
+        _apiKey == key &&
+        (manual == null
+            ? _classroomRecordingSession == session &&
+                  _classroomPhase == ClassroomPhase.recording
+            : identical(_classroomManualResume[session.id], manual));
+    final result = await _classroomQueue.drain(
+      session.id,
+      key,
+      authorized: authorized,
+    );
+    if (!_hasClassroomOwner(session.id)) return;
+    if (result.accountBlocked) {
+      _setClassroomError(session.id, '转录账户暂不可用，录音已保留');
+    } else if (result.storageIssue) {
+      _setClassroomError(session.id, '部分转录待保存，录音已保留');
+    } else if (result.committed > 0 &&
+        const {
+          '转录账户暂不可用，录音已保留',
+          '部分转录待保存，录音已保留',
+        }.contains(_classroomErrors[session.id])) {
+      _setClassroomError(session.id, null);
+    }
+    await _refreshClassroomPending(session.id);
   }
 
   Future<void> _pollClassroom({bool flush = false}) async {
     final session = _classroomRecordingSession;
     if (session == null ||
         _classroomPhase != ClassroomPhase.recording ||
-        _classroomProcessing != null)
+        _classroomCollecting != null)
       return;
     var ended = false;
-    var failed = false;
-    final processing = () async {
+    final collecting = () async {
       try {
-        final batch = await _classroomAudio.take(flush: flush);
-        ended = batch.ended;
-        await _saveClassroomBatch(session, batch, _classroomCaptureKey);
+        final result = await _classroomHandoff.collect(
+          session.id,
+          flush: flush,
+          authorized: () => _hasClassroomOwner(session.id),
+        );
+        ended = result.ended;
+        if (!_hasClassroomOwner(session.id)) return;
+        if (result.fence case final fence?) {
+          if (fence.captureEpoch == _classroomCaptureToken) {
+            _classroomFences[session.id] = fence;
+          }
+        }
+        if (result.pending case final count?)
+          _classroomPendingCounts[session.id] = count;
+        if (result.issue) _setClassroomError(session.id, '部分录音仍待领取');
+        _publishClassroom(session.id);
       } catch (_) {
-        failed = true;
+        _setClassroomError(session.id, '录音暂未入队，将再次尝试');
       }
     }();
-    _classroomProcessing = processing;
-    await processing;
-    if (!identical(_classroomProcessing, processing)) return;
-    _classroomProcessing = null;
-    if (failed) _setClassroomError(session.id, '转录中断，已保存此前片段');
-    if (ended || failed) await _pauseClassroom();
+    _classroomCollecting = collecting;
+    await collecting;
+    if (!identical(_classroomCollecting, collecting)) return;
+    _classroomCollecting = null;
+    if (_classroomRecordingSession != session ||
+        _classroomPhase != ClassroomPhase.recording)
+      return;
+    if (ended) {
+      await _pauseClassroom();
+      return;
+    }
+    final key = _classroomCaptureKey;
+    if (key != null && _classroomForeground) {
+      unawaited(_driveClassroomQueue(session, key));
+    }
+  }
+
+  Future<void> _resumeClassroomAudio(ChatSession session) async {
+    final key = _apiKey;
+    if (!AndroidBridge.available ||
+        !isCurrentSession(session) ||
+        !_classroomForeground ||
+        !session.classroomMode ||
+        key == null ||
+        key.isEmpty ||
+        _classroomRecordingSession != null)
+      return;
+    final token = Object();
+    _classroomManualResume[session.id] = token;
+    _classroomQueue.allowAccountRetry();
+    _setClassroomError(session.id, null);
+    try {
+      final result = await _classroomHandoff.collect(
+        session.id,
+        authorized: () =>
+            _hasClassroomOwner(session.id) &&
+            identical(_classroomManualResume[session.id], token),
+      );
+      if (result.issue) _setClassroomError(session.id, '部分录音仍待领取');
+      if (!identical(_classroomManualResume[session.id], token)) return;
+      await _refreshClassroomPending(session.id);
+      do {
+        final before = _classroomPendingCounts[session.id] ?? 0;
+        await _driveClassroomQueue(session, key, manual: token);
+        final remaining = _classroomPendingCounts[session.id] ?? 0;
+        if (remaining == 0 || remaining >= before) break;
+      } while (identical(_classroomManualResume[session.id], token));
+    } finally {
+      if (identical(_classroomManualResume[session.id], token)) {
+        _classroomManualResume.remove(session.id);
+      }
+    }
   }
 
   Future<void> _refreshLiveClassroom(ChatSession session) async {
     if (_classroomRecordingSession != session ||
         _classroomPhase != ClassroomPhase.recording)
       return;
-    final pending = _classroomProcessing;
-    final watch = Stopwatch()..start();
     try {
-      if (pending != null) await pending.timeout(const Duration(seconds: 4));
-      if (mounted && isCurrentSession(session)) {
-        final remaining = const Duration(seconds: 5) - watch.elapsed;
-        if (remaining > Duration.zero) {
-          await _pollClassroom(flush: true).timeout(remaining);
-        }
-      }
+      await _pollClassroom(
+        flush: true,
+      ).timeout(const Duration(milliseconds: 1800));
     } on TimeoutException {
-      // Do not block Q&A on the network. Already indexed segments stay available.
+      // The question uses the earlier capture boundary, never a late flush.
     }
   }
 
@@ -954,16 +1093,21 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     _classroomTimer = null;
     _classroomPhase = ClassroomPhase.stopping;
     _publishClassroom(session.id);
-    final key = _classroomCaptureKey;
+    _classroomQueue.cancelUploads(session.id);
     try {
-      final tail = await _classroomAudio.take(stop: true);
-      final pending = _classroomProcessing;
-      if (pending != null) await pending;
-      await _saveClassroomBatch(session, tail, key);
+      final tail = await _classroomHandoff.collect(
+        session.id,
+        stop: true,
+        authorized: () => _hasClassroomOwner(session.id),
+      );
+      if (tail.pending case final count?)
+        _classroomPendingCounts[session.id] = count;
+      if (tail.issue) _setClassroomError(session.id, '部分录音仍待领取');
     } catch (_) {
-      _setClassroomError(session.id, '部分录音未能转录，已保存此前片段');
+      _setClassroomError(session.id, '录音暂未入队，可在课堂内补转');
     } finally {
       _classroomCaptureKey = null;
+      _classroomCaptureToken = null;
       _classroomRecordingSession = null;
       _classroomPhase = ClassroomPhase.paused;
       if (mounted) {
@@ -1213,6 +1357,15 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       return;
     }
     final sendingSession = _activeSession;
+    final questionAt = DateTime.now();
+    final captureToken = _classroomRecordingSession == sendingSession
+        ? _classroomCaptureToken
+        : null;
+    final earlyFence = _classroomFences[sendingSession.id];
+    final needsLive = RegExp(
+      r'刚才|刚刚|现在|老师在|他说|她说|this moment|just said',
+      caseSensitive: false,
+    ).hasMatch(text);
     final selectedSettings = _resolveMode(mode);
     final files = List<PlatformFile>.of(_files);
     final draftFiles = List<PlatformFile>.of(files);
@@ -1227,7 +1380,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       setState(() => _classroomPreparing = true);
       try {
         await _readClassroom(sendingSession.id);
-        await _refreshLiveClassroom(sendingSession);
+        if (needsLive) await _refreshLiveClassroom(sendingSession);
       } finally {
         _classroomPreparing = false;
         if (mounted) setState(() {});
@@ -1245,8 +1398,13 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         setState(() => _error = '无法读取课堂资料');
         return;
       }
-      final snapshot =
-          _classrooms[sendingSession.id] ?? const ClassroomSnapshot();
+      final raw = _classrooms[sendingSession.id] ?? const ClassroomSnapshot();
+      final snapshot = classroomSnapshotAt(
+        raw,
+        questionAt,
+        captureToken: captureToken,
+        fence: earlyFence,
+      );
       final context = ClassroomContext.build(
         snapshot,
         text,
@@ -1262,7 +1420,15 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         setState(() => _error = '课堂引用已不可用，请重新选择');
         return;
       }
-      classroomEvidence = context.userContent;
+      final pending = _classroomPendingCounts[sendingSession.id] ?? 0;
+      final hasUnsealed =
+          earlyFence == null ||
+          earlyFence.capturedThrough > earlyFence.sealedThrough;
+      final incomplete =
+          needsLive && (pending > 0 || captureToken != null && hasUnsealed);
+      classroomEvidence = incomplete
+          ? '${context.userContent}\n[课堂转录状态：截至提问时，仍有录音未转成文字。请只依据已提供内容，不推断待转录部分。]'
+          : context.userContent;
     }
     final projectId = _activeSession.projectId;
     final blocks = <Map<String, dynamic>>[];
@@ -1925,6 +2091,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   }) {
     if (identical(session, _activeSession) || !_canNavigate) return;
     _endComposerEditing();
+    final previousClassroom = _activeSession.id;
+    if (_classroomManualResume.remove(previousClassroom) != null) {
+      _classroomQueue.cancelUploads(previousClassroom);
+    }
     if (_classroomRecordingSession != null) unawaited(_pauseClassroom());
     if (remember) {
       _rememberDraft();
@@ -2025,6 +2195,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     final released = isCurrentSession(session)
         ? List<PlatformFile>.of(_files)
         : _drafts[session.id]?.files ?? const <PlatformFile>[];
+    _classroomManualResume.remove(session.id);
+    _classroomQueue.cancelUploads(session.id);
+    _classroomFences.remove(session.id);
+    _classroomPendingCounts.remove(session.id);
     _sessions.remove(session);
     _draftUpdatedAt.remove(session.id);
     _restoredReferenceIds.remove(session.id);
@@ -2053,6 +2227,12 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         session.messages.any((m) => m.classroomEvidence != null)) {
       try {
         await _classroomStore.delete(session.id);
+        if (AndroidBridge.available) {
+          for (final job in await _classroomAudioJobs.list(session.id)) {
+            await _classroomAudioJobs.release(job);
+          }
+          await _classroomAudio.deletePending(session.id);
+        }
       } catch (_) {
         if (mounted) setState(() => _error = '课堂记录清理失败');
       }
@@ -2347,7 +2527,19 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   @override
   void dispose() {
     _classroomTimer?.cancel();
-    _classroomAudio.dispose();
+    final owner = _classroomRecordingSession;
+    if (owner != null) {
+      unawaited(
+        _classroomAudio
+            .takeDurable(owner.id, stop: true)
+            .catchError(
+              (Object _) =>
+                  const DurableClassroomBatch([], ended: true, error: true),
+            ),
+      );
+    }
+    _classroomQueue.dispose();
+    _classroomAudio.dispose(stopNative: false);
     _classroomView.dispose();
     WidgetsBinding.instance.removeObserver(this);
     _draftSaveTimer?.cancel();

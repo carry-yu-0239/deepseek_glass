@@ -363,12 +363,13 @@ class ClassroomAudio {
     }
   }
 
-  void dispose() {
+  void dispose({bool stopNative = true}) {
     _disposed = true;
     for (final pending in _pending) {
       if (!pending.isCompleted) pending.complete();
     }
     _client.close();
+    if (!stopNative) return;
     unawaited(
       take(stop: true)
           .then((batch) async {
