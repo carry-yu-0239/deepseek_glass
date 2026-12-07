@@ -206,6 +206,12 @@ class ClassroomAudio {
       await _channel.invokeMethod<String>('classroomReadPdf', {'path': path}) ??
       '';
 
+  static Future<List<String>> readPdfPages(String path) async =>
+      await _channel.invokeListMethod<String>('classroomReadPdfPages', {
+        'path': path,
+      }) ??
+      const [];
+
   /// Recognizes one already-retained audio job. The queue, not the transport,
   /// owns its source data and decides when a result or gap allows release.
   Future<ClassroomAsrResult> recognize(

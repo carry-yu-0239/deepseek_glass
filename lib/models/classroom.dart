@@ -1,4 +1,5 @@
 import 'classroom_audio_job.dart';
+import 'document_location.dart';
 
 /// A visible, timestamped fragment of a classroom recording.
 class ClassroomSegment {
@@ -35,10 +36,19 @@ class ClassroomDocument {
     required this.name,
     required this.addedAt,
     required this.chunks,
+    this.locations = const [],
+    this.unavailablePages = const [],
+    this.paginationPartial = false,
   });
   final String id, name;
   final DateTime addedAt;
   final List<String> chunks;
+  final List<DocumentLocation> locations;
+  final List<int> unavailablePages;
+  final bool paginationPartial;
+
+  DocumentLocation? location(int index) =>
+      index >= 0 && index < locations.length ? locations[index] : null;
 
   String citation(int zeroBasedIndex) => '$id.${zeroBasedIndex + 1}';
 
@@ -50,6 +60,15 @@ class ClassroomDocument {
         chunks: List<String>.unmodifiable(
           (value['chunks'] as List).cast<String>(),
         ),
+        locations: List.unmodifiable(
+          (value['locations'] as List? ?? const []).cast<Map>().map(
+            DocumentLocation.fromJson,
+          ),
+        ),
+        unavailablePages: List.unmodifiable(
+          (value['unavailablePages'] as List? ?? const []).cast<int>(),
+        ),
+        paginationPartial: value['paginationPartial'] == true,
       );
 
   Map<String, dynamic> toJson() => {
@@ -57,6 +76,10 @@ class ClassroomDocument {
     'name': name,
     'addedAt': addedAt.toUtc().toIso8601String(),
     'chunks': chunks,
+    if (locations.isNotEmpty)
+      'locations': [for (final item in locations) item.toJson()],
+    if (unavailablePages.isNotEmpty) 'unavailablePages': unavailablePages,
+    if (paginationPartial) 'paginationPartial': true,
   };
 }
 

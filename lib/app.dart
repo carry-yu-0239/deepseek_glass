@@ -34,6 +34,7 @@ import 'models/classroom_turn_manifest.dart';
 import 'models/classroom_audio_job.dart';
 import 'services/classroom_context.dart';
 import 'services/classroom_query_plan.dart';
+import 'services/classroom_review.dart';
 import 'services/classroom_tutor_prompt.dart';
 import 'services/classroom_freshness.dart';
 import 'services/classroom_audio.dart';
@@ -105,8 +106,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   late final _classroomStore =
       widget.classroomStore ??
       ClassroomStore(
-        pdfText: AndroidBridge.available
-            ? (file) => ClassroomAudio.readPdf(file.path!)
+        pdfPages: AndroidBridge.available
+            ? (file) => ClassroomAudio.readPdfPages(file.path!)
             : null,
       );
   late final _classroomAudio = widget.classroomAudio ?? ClassroomAudio();
@@ -1105,7 +1106,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         final index = int.tryParse(citation.substring(file.id.length + 1));
         if (index == null || index < 1 || index > file.chunks.length) break;
         original = file.chunks[index - 1];
-        source = '${file.name} · 摘录 $index';
+        source =
+            '${file.name} · ${file.location(index - 1)?.label ?? '摘录 $index'}';
         break;
       }
     }
@@ -1366,14 +1368,21 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           ClassroomFile(
             id: file.id,
             title: file.name,
-            detail: '${file.chunks.length} 段',
+            detail: [
+              '${file.chunks.length} 段',
+              if (file.unavailablePages.isNotEmpty)
+                '${file.unavailablePages.length} 页无可读文字',
+              if (file.paginationPartial) '页码未核实',
+            ].join(' · '),
             snippets: [
               for (final (index, excerpt) in file.chunks.indexed)
                 ClassroomSnippet(
                   id: file.citation(index),
                   at: file.addedAt,
                   text: excerpt,
-                  displayLabel: '[${file.citation(index)}]',
+                  displayLabel:
+                      '[${file.citation(index)}]'
+                      '${file.location(index)?.label != null ? ' ${file.location(index)!.label}' : ''}',
                 ),
             ],
           ),
@@ -2199,10 +2208,12 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         ? _classroomCaptureToken
         : null;
     final earlyFence = _classroomFences[sendingSession.id];
-    final needsLive = RegExp(
-      r'刚才|刚刚|现在|老师在|他说|她说|this moment|just said',
-      caseSensitive: false,
-    ).hasMatch(text);
+    final needsLive =
+        ClassroomReviewPlan.parse(text)?.scope == 'recent' ||
+        RegExp(
+          r'刚才|刚刚|现在|老师在|他说|她说|this moment|just said',
+          caseSensitive: false,
+        ).hasMatch(text);
     final defaults = _resolveMode(mode);
     final selectedSettings =
         defaults.isPro &&
@@ -2284,6 +2295,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       final context = ClassroomContext.build(
         snapshot,
         text,
+        askedAt: questionAt,
         plan: ClassroomQueryPlan.build(
           text,
           snapshot: snapshot,
@@ -2820,7 +2832,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
               style: prism.AppTextStyle.headline.of(sheet),
             ),
             Text(
-              '摘录 ${reference.passage}',
+              reference.location?.label ?? '摘录 ${reference.passage}',
               style: prism.AppTextStyle.caption1.of(sheet),
             ),
             const SizedBox(height: 10),

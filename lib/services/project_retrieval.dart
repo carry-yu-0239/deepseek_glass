@@ -3,12 +3,19 @@ import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
+import '../models/document_location.dart';
 import '../models/project_citation.dart';
 import '../models/workspace.dart';
 import '../storage/classroom_store.dart';
 import '../storage/workspace_store.dart';
 
-typedef _Passage = ({String id, String name, int ordinal, String text});
+typedef _Passage = ({
+  String id,
+  String name,
+  int ordinal,
+  String text,
+  DocumentLocation? location,
+});
 
 class ProjectExcerpt {
   const ProjectExcerpt(this.citation, this.text);
@@ -84,7 +91,13 @@ class ProjectRetrieval {
         if (!valid()) continue;
         final chunks = List<_Passage>.unmodifiable([
           for (final (i, chunk) in parsed.chunks.indexed)
-            (id: file.id, name: file.name, ordinal: i + 1, text: chunk),
+            (
+              id: file.id,
+              name: file.name,
+              ordinal: i + 1,
+              text: chunk,
+              location: parsed.locations[i],
+            ),
         ]);
         _cache[file.id] = chunks;
         while (_cache.length > _maxIndexedFiles)
@@ -103,7 +116,10 @@ class ProjectRetrieval {
           if (indexed
                   .where(
                     (block) =>
-                        block.id == ref.fileId && block.ordinal == ref.passage,
+                        block.id == ref.fileId &&
+                        block.ordinal == ref.passage &&
+                        ref.rawHash != null &&
+                        ref.rawHash == ProjectCitation.hashOf(block.text),
                   )
                   .firstOrNull
               case final block?)
@@ -123,6 +139,8 @@ class ProjectRetrieval {
             fileId: passage.id,
             name: passage.name,
             passage: passage.ordinal,
+            location: passage.location,
+            rawHash: ProjectCitation.hashOf(passage.text),
           ),
           passage.text,
         ),

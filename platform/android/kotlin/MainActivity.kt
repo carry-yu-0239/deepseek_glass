@@ -209,14 +209,16 @@ class MainActivity : FlutterActivity() {
                     }
                 }
             }
-            "classroomReadPdf" -> {
+            "classroomReadPdf", "classroomReadPdfPages" -> {
                 val path = call.argument<String>("path") ?: return result.error("PDF", "无法读取 PDF", null)
                 imports.execute {
                     try {
                         val file = File(path).canonicalFile
                         if (!file.path.startsWith(cacheDir.canonicalPath + File.separator) &&
                             !file.path.startsWith(filesDir.canonicalPath + File.separator)) throw IOException("Not app-local")
-                        val text = ClassroomPdf.read(this, file)
+                        val text = if (call.method == "classroomReadPdfPages")
+                            ClassroomPdf.pages(this, file)
+                        else ClassroomPdf.read(this, file)
                         runOnUiThread { result.success(text) }
                     } catch (_: Exception) {
                         runOnUiThread { result.error("PDF", "无法读取 PDF 文本", null) }

@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'classroom.dart';
+import 'classroom_review.dart';
 import 'draft_snapshot.dart';
 
 /// Local encrypted record of the exact ranges included in a provider request.
@@ -34,11 +35,13 @@ class ClassroomTurnManifest {
     required this.roomId,
     required this.promptVersion,
     required this.taskPreset,
+    this.review,
     required Iterable<ClassroomTurnExcerpt> excerpts,
   }) : excerpts = List.unmodifiable(excerpts);
 
   final String roomId, taskPreset;
   final int promptVersion;
+  final ClassroomReviewCoverage? review;
   final List<ClassroomTurnExcerpt> excerpts;
 
   late final Set<String> citations = Set.unmodifiable(
@@ -68,11 +71,12 @@ class ClassroomTurnManifest {
   }
 
   String contextBlock() {
-    if (excerpts.isEmpty) return '';
+    if (excerpts.isEmpty && review == null) return '';
     final payload =
         jsonEncode({
               'promptVersion': promptVersion,
               'taskPreset': taskPreset,
+              if (review case final value?) 'reviewCoverage': value.toJson(),
               'excerpts': [
                 for (final entry in excerpts)
                   {
@@ -99,6 +103,9 @@ class ClassroomTurnManifest {
       roomId: json['roomId'] as String,
       promptVersion: json['promptVersion'] as int,
       taskPreset: json['taskPreset'] as String,
+      review: json['review'] is Map
+          ? ClassroomReviewCoverage.fromJson(json['review'] as Map)
+          : null,
       excerpts: (json['excerpts'] as List).cast<Map>().map(
         ClassroomTurnExcerpt.fromJson,
       ),
@@ -110,6 +117,7 @@ class ClassroomTurnManifest {
     'roomId': roomId,
     'promptVersion': promptVersion,
     'taskPreset': taskPreset,
+    if (review case final value?) 'review': value.toJson(),
     'excerpts': [for (final item in excerpts) item.toJson()],
   };
 }

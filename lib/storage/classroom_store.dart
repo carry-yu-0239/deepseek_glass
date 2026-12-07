@@ -12,6 +12,7 @@ import 'package:uuid/uuid.dart';
 import 'package:xml/xml.dart';
 
 import '../models/classroom.dart';
+import '../models/document_location.dart';
 import '../models/classroom_audio_job.dart';
 
 class ClassroomException implements Exception {
@@ -26,13 +27,16 @@ class ClassroomStore {
     Future<Directory> Function()? supportDirectory,
     FlutterSecureStorage secureStorage = const FlutterSecureStorage(),
     Future<String> Function(PlatformFile)? pdfText,
+    Future<List<String>> Function(PlatformFile)? pdfPages,
   }) : _supportDirectory = supportDirectory ?? getApplicationSupportDirectory,
        _secure = secureStorage,
-       _pdfText = pdfText;
+       _pdfText = pdfText,
+       _pdfPages = pdfPages;
 
   final Future<Directory> Function() _supportDirectory;
   final FlutterSecureStorage _secure;
   final Future<String> Function(PlatformFile)? _pdfText;
+  final Future<List<String>> Function(PlatformFile)? _pdfPages;
   final _cipher = AesGcm.with256bits();
   final _sha = Sha256();
   static const _uuid = Uuid();
@@ -198,6 +202,9 @@ class ClassroomStore {
                 doc.name.trim().isEmpty ||
                 doc.chunks.isEmpty ||
                 doc.chunks.length > _maxChunksPerDocument ||
+                (doc.locations.isNotEmpty &&
+                    doc.locations.length != doc.chunks.length) ||
+                doc.unavailablePages.any((page) => page < 1 || page > 300) ||
                 doc.chunks.any(
                   (part) =>
                       part.trim().isEmpty || part.runes.length > _chunkRunes,
@@ -426,9 +433,7 @@ class ClassroomStore {
 
   /// Uses the same parser and size/ZIP guards without creating a classroom
   /// record. Authorized project indexing can use the result in memory.
-  Future<({String name, List<String> chunks})> parseDocument(
-    PlatformFile source,
-  ) async {
+  Future<ParsedDocument> parseDocument(PlatformFile source) async {
     final name = source.name
         .split(RegExp(r'[/\\]'))
         .last
@@ -444,41 +449,100 @@ class ClassroomStore {
     if (source.size <= 0 || source.size > limit) {
       throw const ClassroomException('文件为空或超出课堂资料大小上限');
     }
-    final String extracted;
+    final _DocumentExtraction extracted;
     if (extension == 'pdf') {
-      final pdf = _pdfText;
-      if (pdf == null) throw const ClassroomException('当前设备无法提取 PDF 文本');
-      extracted = await pdf(source);
-      if (extracted.trim().isEmpty) {
-        throw const ClassroomException('PDF 没有可提取文字；扫描版请先 OCR');
+      final readPages = _pdfPages;
+      final readLegacy = _pdfText;
+      if (readPages != null) {
+        final pages = await readPages(source);
+        if (pages.length > 300)
+          throw const ClassroomException('PDF 页数过多，请拆分后再导入');
+        final blanks = <int>[], blocks = <_RawBlock>[];
+        for (final (index, text) in pages.indexed) {
+          final page = index + 1;
+          if (_normalizeDocumentText(text).trim().isEmpty) {
+            blanks.add(page);
+            continue;
+          }
+          blocks.add(
+            _RawBlock(text, DocumentLocation(page: page, kind: 'pdf')),
+          );
+        }
+        if (blocks.isEmpty) {
+          throw const ClassroomException('PDF 没有可提取文字；扫描版请先 OCR');
+        }
+        extracted = _DocumentExtraction(blocks, unavailablePages: blanks);
+      } else if (readLegacy != null) {
+        final text = await readLegacy(source);
+        if (text.trim().isEmpty) {
+          throw const ClassroomException('PDF 没有可提取文字；扫描版请先 OCR');
+        }
+        extracted = _DocumentExtraction([
+          _RawBlock(text, const DocumentLocation()),
+        ], paginationPartial: true);
+      } else {
+        throw const ClassroomException('当前设备无法提取 PDF 文本');
       }
     } else {
       final bytes = await _readInput(source, limit);
       try {
-        extracted = await compute(_extractText, (extension, bytes));
+        extracted = await compute(_extractDocument, (extension, bytes));
       } on ClassroomException {
         rethrow;
       } on Object {
         throw const ClassroomException('无法读取这份资料的文字');
       }
     }
-    final clean = _normalize(extracted);
-    if (clean.isEmpty) throw const ClassroomException('资料没有可用文字');
-    if (clean.runes.length > maxDocumentRunes) {
-      throw const ClassroomException('资料文字过长，请分成几个文件后再导入');
+    final chunks = <String>[], locations = <DocumentLocation>[];
+    var count = 0;
+    for (final block in extracted.blocks) {
+      final clean = _normalizeDocumentText(block.text);
+      if (clean.trim().isEmpty) continue;
+      final runes = clean.runes.toList();
+      count += runes.length;
+      if (count > maxDocumentRunes) {
+        throw const ClassroomException('资料文字过长，请分成几个文件后再导入');
+      }
+      final lineAt = <int>[block.location.lineFrom ?? 1];
+      for (final rune in runes) {
+        lineAt.add(lineAt.last + (rune == 10 ? 1 : 0));
+      }
+      for (final part in _split(clean, preserveIndent: true)) {
+        chunks.add(part.text);
+        final locator = block.location;
+        locations.add(
+          DocumentLocation(
+            page: locator.page,
+            heading: locator.heading,
+            paragraph: locator.paragraph,
+            kind: locator.kind,
+            timeFrom: locator.timeFrom,
+            timeThrough: locator.timeThrough,
+            lineFrom: locator.lineFrom == null ? null : lineAt[part.start],
+            lineThrough: locator.lineFrom == null ? null : lineAt[part.end - 1],
+          ),
+        );
+        if (chunks.length > _maxChunksPerDocument) {
+          throw const ClassroomException('资料段落过多，请拆分后再导入');
+        }
+      }
     }
-    final chunks = _split(clean).map((part) => part.text).toList();
-    if (chunks.length > _maxChunksPerDocument) {
-      throw const ClassroomException('资料段落过多，请拆分后再导入');
-    }
-    return (name: name, chunks: List<String>.unmodifiable(chunks));
+    if (chunks.isEmpty) throw const ClassroomException('资料没有可用文字');
+    return ParsedDocument(
+      name: name,
+      chunks: List.unmodifiable(chunks),
+      locations: List.unmodifiable(locations),
+      unavailablePages: List.unmodifiable(extracted.unavailablePages),
+      paginationPartial: extracted.paginationPartial,
+    );
   }
 
   Future<ClassroomSnapshot> importDocument(
     String chatId,
     PlatformFile source,
   ) async {
-    final (name: name, chunks: chunks) = await parseDocument(source);
+    final parsed = await parseDocument(source);
+    final name = parsed.name, chunks = parsed.chunks;
     return _enqueue(() async {
       final target = await _path(chatId);
       final state = await _read(target, chatId);
@@ -488,7 +552,10 @@ class ClassroomStore {
       }
       final safeName = String.fromCharCodes(name.runes.take(96));
       if (state.documents.any(
-        (doc) => doc.name == safeName && _same(doc.chunks, chunks),
+        (doc) =>
+            doc.name == safeName &&
+            doc.locations.isNotEmpty &&
+            _same(doc.chunks, chunks),
       ))
         return state;
       final doc = ClassroomDocument(
@@ -496,6 +563,9 @@ class ClassroomStore {
         name: safeName,
         addedAt: DateTime.now().toUtc(),
         chunks: List.unmodifiable(chunks),
+        locations: parsed.locations,
+        unavailablePages: parsed.unavailablePages,
+        paginationPartial: parsed.paginationPartial,
       );
       return _write(
         target,
@@ -554,7 +624,15 @@ class ClassroomStore {
       .replaceAll(_controls, '')
       .trim();
 
-  static List<({String text, int start, int end})> _split(String input) {
+  static String _normalizeDocumentText(String text) => text
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n')
+      .replaceAll(_controls, '');
+
+  static List<({String text, int start, int end})> _split(
+    String input, {
+    bool preserveIndent = false,
+  }) {
     final runes = input.runes.toList();
     final result = <({String text, int start, int end})>[];
     for (var start = 0; start < runes.length;) {
@@ -578,8 +656,14 @@ class ClassroomStore {
           }
         }
       }
-      final text = String.fromCharCodes(runes.getRange(start, end)).trim();
-      if (text.isNotEmpty) result.add((text: text, start: start, end: end));
+      final slice = String.fromCharCodes(runes.getRange(start, end));
+      final text = preserveIndent ? slice.trimRight() : slice.trim();
+      if (text.trim().isNotEmpty)
+        result.add((
+          text: text,
+          start: start,
+          end: preserveIndent ? start + text.runes.length : end,
+        ));
       start = end;
     }
     return result;
@@ -618,24 +702,110 @@ class ClassroomStore {
   }
 }
 
-Future<String> _extractText((String, Uint8List) input) async {
+class _RawBlock {
+  const _RawBlock(this.text, this.location);
+  final String text;
+  final DocumentLocation location;
+}
+
+class _DocumentExtraction {
+  const _DocumentExtraction(
+    this.blocks, {
+    this.unavailablePages = const [],
+    this.paginationPartial = false,
+  });
+  final List<_RawBlock> blocks;
+  final List<int> unavailablePages;
+  final bool paginationPartial;
+}
+
+Future<_DocumentExtraction> _extractDocument((String, Uint8List) input) async {
   final (ext, bytes) = input;
   if (ext == 'docx' || ext == 'pptx') return _extractOffice(ext, bytes);
-  final raw = _decodeText(bytes);
-  if (ext == 'html' || ext == 'htm') return _htmlText(raw);
-  if (ext == 'srt' || ext == 'vtt') {
-    return raw
-        .split('\n')
-        .where((line) {
-          final t = line.trim();
-          return t != 'WEBVTT' &&
-              !t.contains('-->') &&
-              !RegExp(r'^\d+$').hasMatch(t) &&
-              !t.startsWith('NOTE');
-        })
-        .join('\n');
+  final raw = _decodeText(
+    bytes,
+  ).replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+  if (ext == 'html' || ext == 'htm') {
+    return _DocumentExtraction([
+      _RawBlock(_htmlText(raw), const DocumentLocation()),
+    ]);
   }
-  return raw;
+  if (ext == 'srt' || ext == 'vtt') {
+    final blocks = <_RawBlock>[];
+    final timing = RegExp(
+      r'^((?:[0-9]{1,3}:)?[0-5][0-9]:[0-5][0-9][.,][0-9]{3})\s*-->\s*'
+      r'((?:[0-9]{1,3}:)?[0-5][0-9]:[0-5][0-9][.,][0-9]{3})',
+    );
+    for (final item in raw.split(RegExp(r'\n\s*\n'))) {
+      final lines = item.split('\n');
+      final index = lines.indexWhere((line) => timing.hasMatch(line.trim()));
+      if (index < 0 || lines.first.trimLeft().startsWith('NOTE')) continue;
+      final range = timing.firstMatch(lines[index].trim())!;
+      final text = lines.skip(index + 1).join('\n').trim();
+      if (text.isNotEmpty)
+        blocks.add(
+          _RawBlock(
+            text,
+            DocumentLocation(
+              kind: 'subtitle',
+              timeFrom: range[1],
+              timeThrough: range[2],
+            ),
+          ),
+        );
+    }
+    return _DocumentExtraction(blocks);
+  }
+  if (const {'md', 'markdown', 'mdx'}.contains(ext)) {
+    final blocks = <_RawBlock>[];
+    final headings = <(int, String)>[];
+    final lines = raw.split('\n');
+    var from = 0;
+    String? fence;
+    final title = RegExp(r'^ {0,3}(#{1,6})[ 	]+(.+?)\s*#*\s*$');
+    final marker = RegExp(r'^ {0,3}(`{3,}|~{3,})');
+    void flush(int end) {
+      if (end <= from) return;
+      blocks.add(
+        _RawBlock(
+          lines.getRange(from, end).join('\n'),
+          DocumentLocation(
+            lineFrom: from + 1,
+            heading: headings.isEmpty
+                ? null
+                : headings.map((item) => item.$2).join(' › '),
+          ),
+        ),
+      );
+    }
+
+    for (var i = 0; i < lines.length; i++) {
+      if (marker.firstMatch(lines[i])?[1] case final delimiter?) {
+        if (fence == null ||
+            (fence[0] == delimiter[0] && delimiter.length >= fence.length)) {
+          fence = fence == null ? delimiter : null;
+        }
+        continue;
+      }
+      if (fence != null) continue;
+      final heading = title.firstMatch(lines[i]);
+      if (heading == null) continue;
+      flush(i);
+      from = i;
+      final level = heading[1]!.length;
+      while (headings.isNotEmpty && headings.last.$1 >= level)
+        headings.removeLast();
+      headings.add((
+        level,
+        String.fromCharCodes(heading[2]!.trim().runes.take(80)),
+      ));
+    }
+    flush(lines.length);
+    return _DocumentExtraction(blocks);
+  }
+  return _DocumentExtraction([
+    _RawBlock(raw, const DocumentLocation(lineFrom: 1)),
+  ]);
 }
 
 String _decodeText(Uint8List bytes) {
@@ -698,12 +868,73 @@ String _htmlText(String raw) {
   );
 }
 
-Future<String> _extractOffice(String extension, Uint8List bytes) async {
+Future<_DocumentExtraction> _extractOffice(
+  String extension,
+  Uint8List bytes,
+) async {
   final archive = _OfficeZip(bytes);
   if (extension == 'docx') {
     final main = await archive.xml('word/document.xml');
     if (main == null) throw const FormatException();
-    return _paragraphs(main).join('\n');
+    final blocks = <_RawBlock>[];
+    final headings = <(int, String)>[];
+    var ordinal = 0;
+    for (final paragraph in main.descendants.whereType<XmlElement>()) {
+      if (paragraph.name.local != 'p') continue;
+      ordinal++;
+      final text = _paragraphText(paragraph);
+      if (text.isEmpty) continue;
+      final style = paragraph.descendants
+          .whereType<XmlElement>()
+          .where((node) => node.name.local == 'pStyle')
+          .firstOrNull;
+      final styleName = style?.attributes
+          .where((item) => item.name.local == 'val')
+          .firstOrNull
+          ?.value;
+      final level = styleName == null
+          ? null
+          : int.tryParse(
+              RegExp(
+                    r'^(?:Heading|标题)([1-9])$',
+                    caseSensitive: false,
+                  ).firstMatch(styleName)?[1] ??
+                  '',
+            );
+      if (level != null) {
+        while (headings.isNotEmpty && headings.last.$1 >= level)
+          headings.removeLast();
+        headings.add((level, String.fromCharCodes(text.runes.take(80))));
+      }
+      var table = false;
+      for (
+        XmlNode? parent = paragraph.parent;
+        parent != null;
+        parent = parent.parent
+      ) {
+        if (parent is XmlElement && parent.name.local == 'tc') {
+          table = true;
+          break;
+        }
+      }
+      blocks.add(
+        _RawBlock(
+          text,
+          DocumentLocation(
+            paragraph: ordinal,
+            heading: headings.isEmpty
+                ? null
+                : headings.map((item) => item.$2).join(' › '),
+            kind: level != null
+                ? 'heading'
+                : table
+                ? 'table_cell'
+                : 'paragraph',
+          ),
+        ),
+      );
+    }
+    return _DocumentExtraction(blocks);
   }
   final slides = archive.names
       .where((name) => _slidePath.hasMatch(name))
@@ -716,6 +947,7 @@ Future<String> _extractOffice(String extension, Uint8List bytes) async {
     ).compareTo(int.parse(_slidePath.firstMatch(b)!.group(1)!)),
   );
   final order = <String>[];
+  var declaredCount = 0;
   final presentation = await archive.xml('ppt/presentation.xml');
   final relationships = await archive.xml('ppt/_rels/presentation.xml.rels');
   if (presentation != null && relationships != null) {
@@ -730,6 +962,7 @@ Future<String> _extractOffice(String extension, Uint8List bytes) async {
     }
     for (final slide in presentation.descendants.whereType<XmlElement>()) {
       if (slide.name.local != 'sldId') continue;
+      declaredCount++;
       final id = slide.attributes
           .where((a) => a.name.local == 'id' && paths.containsKey(a.value))
           .firstOrNull;
@@ -737,44 +970,46 @@ Future<String> _extractOffice(String extension, Uint8List bytes) async {
       if (path != null && !order.contains(path)) order.add(path);
     }
   }
-  if (order.isEmpty) order.addAll(slides);
-  final output = StringBuffer();
-  var pageNumber = 0;
-  var count = 0;
-  for (final path in order) {
-    pageNumber++;
-    final slide = await archive.xml(path);
-    if (slide == null) continue;
-    final entries = _paragraphs(slide);
-    if (entries.isEmpty) continue;
-    output.writeln('第 $pageNumber 页');
-    output.writeln(entries.join('\n'));
-    output.writeln();
-    count += entries.fold<int>(
-      0,
-      (amount, value) => amount + value.runes.length,
-    );
-    if (count > ClassroomStore.maxDocumentRunes) {
-      throw const ClassroomException('资料文字过长，请分成几个文件后再导入');
-    }
+  final reliableOrder =
+      order.isNotEmpty &&
+      order.length == slides.length &&
+      order.length == declaredCount;
+  if (!reliableOrder) {
+    order.addAll(slides.where((path) => !order.contains(path)).toList());
   }
-  return output.toString();
+  final blocks = <_RawBlock>[];
+  final unavailable = <int>[];
+  for (final (index, path) in order.indexed) {
+    final page = reliableOrder ? index + 1 : null;
+    final slide = await archive.xml(path);
+    final entries = slide == null ? const <String>[] : _paragraphs(slide);
+    if (entries.isEmpty) {
+      if (page != null) unavailable.add(page);
+      continue;
+    }
+    final full = entries.join('\n');
+    blocks.add(_RawBlock(full, DocumentLocation(page: page, kind: 'slide')));
+  }
+  return _DocumentExtraction(
+    blocks,
+    unavailablePages: unavailable,
+    paginationPartial: !reliableOrder,
+  );
 }
 
 final _slidePath = RegExp(r'^ppt/slides/slide([1-9][0-9]{0,5})\.xml$');
 
+String _paragraphText(XmlElement paragraph) => paragraph.descendants
+    .whereType<XmlElement>()
+    .where((child) => child.name.local == 't')
+    .map((child) => child.innerText)
+    .join()
+    .trim();
+
 List<String> _paragraphs(XmlDocument source) => [
   for (final paragraph in source.descendants.whereType<XmlElement>())
     if (paragraph.name.local == 'p')
-      for (final text in [
-        paragraph.descendants
-            .whereType<XmlElement>()
-            .where((child) => child.name.local == 't')
-            .map((child) => child.innerText)
-            .join()
-            .trim(),
-      ])
-        if (text.isNotEmpty) text,
+      if (_paragraphText(paragraph) case final text when text.isNotEmpty) text,
 ];
 
 /// A bounded reader for the few OOXML parts we actually need. Central

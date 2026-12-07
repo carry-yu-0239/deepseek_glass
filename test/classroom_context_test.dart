@@ -4,6 +4,8 @@ import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:deepseek_glass/models/classroom.dart';
+import 'package:deepseek_glass/models/classroom_audio_job.dart';
+import 'package:deepseek_glass/models/classroom_turn_manifest.dart';
 import 'package:deepseek_glass/models/draft_snapshot.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
 import 'package:deepseek_glass/models/request_evidence.dart';
@@ -310,6 +312,90 @@ void main() {
     expect(proof.matchesSnapshot(const ClassroomSnapshot()), isFalse);
   });
 
+  test(
+    'classroom review covers earlier and later evidence in the requested range',
+    () {
+      final snapshot = ClassroomSnapshot(
+        segments: [
+          cue(1, '开头讲了指令周期和取指。', 0),
+          cue(2, '第一次例题是十六进制寻址。', 5),
+          cue(3, '中段比较了存储器与寄存器。', 18),
+          cue(4, '末尾介绍了中断与优先级。', 42),
+        ],
+      );
+      final full = ClassroomContext.build(snapshot, '总结全课');
+      expect(
+        full.snippets.map((item) => item.citation),
+        containsAll(['C1', 'C3', 'C4']),
+      );
+      final opening = ClassroomContext.build(snapshot, '总结前十分钟');
+      expect(opening.snippets.map((item) => item.citation).toSet(), {
+        'C1',
+        'C2',
+      });
+      expect(opening.userContent, isNot(contains('中断')));
+    },
+  );
+
+  test(
+    'review freezes cutoff, records gaps and samples a bounded large lesson',
+    () {
+      final cutoff = now.add(const Duration(minutes: 60));
+      final snapshot = ClassroomSnapshot(
+        segments: [
+          for (var i = 0; i < 60; i++) cue(i + 1, '知识点编号 $i。', i),
+          cue(61, '截止后新增保密片段。', 61),
+        ],
+        audioReceipts: [
+          ClassroomAudioReceipt(
+            chunkId: 'gap',
+            captureEpoch: 'a',
+            captureSeq: 1,
+            sampleStart: 0,
+            sampleEnd: 16000,
+            startedAt: now.add(const Duration(minutes: 55)),
+            endedAt: now.add(const Duration(minutes: 55, seconds: 1)),
+            segmentIds: [],
+            gapReason: AudioGapReason.missing,
+          ),
+        ],
+      );
+      final full = ClassroomContext.build(snapshot, '总结全课', askedAt: cutoff);
+      expect(full.review?.mode, 'sampled');
+      expect(full.review?.available, 60);
+      expect(full.review?.included, 12);
+      expect(full.review?.knownGaps, 1);
+      expect(full.review?.emptyBuckets, 0);
+      expect(full.snippets.first.citation, 'C1');
+      expect(full.userContent, isNot(contains('截止后新增')));
+      final recent = ClassroomContext.build(
+        snapshot,
+        '复习最近十分钟',
+        askedAt: cutoff,
+      );
+      expect(recent.review?.available, 10);
+      expect(recent.review?.included, 10);
+      expect(
+        recent.review?.buckets.first.start,
+        now.add(const Duration(minutes: 50)),
+      );
+      expect(recent.review?.knownGaps, 1);
+      final manifest = recent.manifest('room');
+      expect(
+        ClassroomTurnManifest.fromJson(manifest.toJson()).contextBlock(),
+        manifest.contextBlock(),
+      );
+      final empty = ClassroomContext.build(
+        const ClassroomSnapshot(),
+        '总结最近十分钟',
+        askedAt: cutoff,
+      );
+      expect(empty.snippets, isEmpty);
+      expect(empty.review?.mode, 'unavailable');
+      expect(empty.userContent, contains('reviewCoverage'));
+    },
+  );
+
   group('encrypted classroom state', () {
     late Directory support;
     late ClassroomStore store;
@@ -382,8 +468,11 @@ void main() {
       await store.importDocument('chat', docx);
       final state = await store.importDocument('chat', pptx);
       expect(state.documents.first.chunks.single, '实验流程');
-      expect(state.documents.last.chunks.join('\n'), contains('第 1 页\n对应第一页'));
-      expect(state.documents.last.chunks.join('\n'), contains('第 2 页\n对应第二页'));
+      expect(state.documents.last.chunks, ['对应第一页', '对应第二页']);
+      expect(state.documents.last.locations.map((item) => item.page), [1, 2]);
+      final reply = ClassroomContext.build(state, 'PPT第2页讲了什么？');
+      expect(reply.snippets.single.citation, 'D2.2');
+      expect(reply.userContent, isNot(contains('对应第一页')));
       final oversized = zip('oversized.docx', {
         'word/document.xml': '<r>${'x' * 1600000}</r>',
       });
@@ -393,6 +482,45 @@ void main() {
       );
       expect((await store.read('chat')).documents, hasLength(2));
     });
+
+    test(
+      'structured locations persist and bound exact page questions',
+      () async {
+        final typed = ClassroomStore(
+          supportDirectory: () async => support,
+          pdfPages: (_) async => ['第一页讲候选码。', ' ', '第三页讲事务。'],
+        );
+        await typed.importDocument('chat', file('教材.pdf', [37, 80, 68, 70]));
+        await typed.importDocument(
+          'chat',
+          file('上课笔记.md', utf8.encode('# 第一章\n说明\n\n## 小节\n    代码缩进受保护\n')),
+        );
+        await typed.importDocument(
+          'chat',
+          file(
+            '复习.srt',
+            utf8.encode('1\n00:00:01,200 --> 00:00:06,500\n说明片段\n'),
+          ),
+        );
+        final saved = await typed.read('chat');
+        final pdf = saved.documents.first;
+        expect(pdf.locations.map((item) => item.page), [1, 3]);
+        expect(pdf.unavailablePages, [2]);
+        final markdown = saved.documents[1];
+        expect(markdown.locations.last.heading, '第一章 › 小节');
+        expect(markdown.locations.last.lineFrom, 4);
+        expect(markdown.locations.last.lineThrough, 5);
+        expect(markdown.chunks.last, contains('    代码缩进'));
+        final subtitle = saved.documents.last.locations.single;
+        expect(subtitle.timeFrom, '00:00:01,200');
+        expect(subtitle.timeThrough, '00:00:06,500');
+        expect(
+          ClassroomContext.build(saved, 'PDF第3页讲什么').snippets.single.citation,
+          'D1.2',
+        );
+        expect(ClassroomContext.build(saved, 'PDF第2页讲什么').snippets, isEmpty);
+      },
+    );
 
     test(
       'PDF needs real extractable text; unsupported binary does not persist',

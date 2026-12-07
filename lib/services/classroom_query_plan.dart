@@ -11,12 +11,16 @@ class ClassroomQueryPlan {
     required this.queries,
     this.priorCitations = const {},
     this.clockSeconds,
+    this.documentPage,
+    this.slidesOnly = false,
+    this.pdfOnly = false,
   });
 
   final ClassroomQueryIntent intent;
   final List<String> queries;
   final Set<String> priorCitations;
-  final int? clockSeconds;
+  final int? clockSeconds, documentPage;
+  final bool slidesOnly, pdfOnly;
 
   static final _followUp = RegExp(
     r'^(?:(?:那|那么|所以)\s*[，,]?\s*)?(?:'
@@ -36,6 +40,10 @@ class ClassroomQueryPlan {
   );
   static final _clock = RegExp(
     r'(?:^|[^\d:])([01]?\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?(?![\d:])',
+  );
+  static final _page = RegExp(
+    r'第\s*([1-9][0-9]{0,2})\s*页|\b(?:page|slide)\s+([1-9][0-9]{0,2})\b',
+    caseSensitive: false,
   );
   static final _compare = RegExp(
     r'^(?:请)?(?:比较|对比|compare\s+)?\s*(.+?)\s*(?:和|与|\band\b|\bvs\.?|\bversus\b)\s*(.+?)'
@@ -59,6 +67,18 @@ class ClassroomQueryPlan {
           clockSeconds: clock,
         );
     if (hasExplicitQuote) return direct(ClassroomQueryIntent.quote);
+    if (_page.firstMatch(query) case final page?) {
+      return ClassroomQueryPlan._(
+        intent: ClassroomQueryIntent.concept,
+        queries: [query],
+        documentPage: int.parse(page[1] ?? page[2]!),
+        pdfOnly: RegExp(r'pdf', caseSensitive: false).hasMatch(query),
+        slidesOnly: RegExp(
+          r'ppt|课件|幻灯片|\bslide\b',
+          caseSensitive: false,
+        ).hasMatch(query),
+      );
+    }
     final time = _clock.firstMatch(query);
     // A literal clock is an anchor only in a time-locating question. Avoid
     // misclassifying e.g. a ratio or an address inside a code question.

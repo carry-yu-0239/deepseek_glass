@@ -1,9 +1,11 @@
 import 'dart:collection';
 
 import '../models/classroom.dart';
+import '../models/classroom_review.dart';
 import '../models/classroom_turn_manifest.dart';
 import '../models/draft_snapshot.dart';
 import 'classroom_query_plan.dart';
+import 'classroom_review.dart';
 import 'classroom_tutor_prompt.dart';
 
 class ClassroomEvidenceSnippet {
@@ -24,16 +26,19 @@ class ClassroomContextResult {
     required this.snippets,
     this.task = ClassroomTutorTask.quickExplain,
     this.invalidSelection = false,
+    this.review,
   });
   String get userContent => manifest('').contextBlock();
   final List<ClassroomEvidenceSnippet> snippets;
   final ClassroomTutorTask task;
   final bool invalidSelection;
+  final ClassroomReviewCoverage? review;
 
   ClassroomTurnManifest manifest(String roomId) => ClassroomTurnManifest(
     roomId: roomId,
     promptVersion: ClassroomTutorPrompt.version,
     taskPreset: task.key,
+    review: review,
     excerpts: snippets.map(
       (snippet) => ClassroomTurnExcerpt(
         range: snippet.range,
@@ -198,6 +203,7 @@ class ClassroomContext {
     ClassroomSnapshot snapshot,
     String question, {
     DateTime? near,
+    DateTime? askedAt,
     ClassroomQueryPlan? plan,
     List<DraftClassroomQuote> quotes = const [],
   }) {
@@ -209,23 +215,36 @@ class ClassroomContext {
           snapshot: snapshot,
           hasExplicitQuote: quotes.isNotEmpty,
         );
+    final review = quotes.isEmpty
+        ? ClassroomReviewPlan.parse(query)?.scan(snapshot, askedAt: askedAt)
+        : null;
+    final page = quotes.isEmpty && review == null ? search.documentPage : null;
+    final documents = [
+      for (final doc in snapshot.documents)
+        if (page == null ||
+            ((!search.slidesOnly || doc.name.toLowerCase().endsWith('.pptx')) &&
+                (!search.pdfOnly || doc.name.toLowerCase().endsWith('.pdf'))))
+          doc,
+    ];
     final candidates = <_Candidate>[
       for (final item in snapshot.segments)
-        if (search.inClockWindow(item))
+        if (page == null && (review != null || search.inClockWindow(item)))
           _Candidate(
             citation: item.id,
             label: '课堂 · ${_clock(item.startedAt)}',
             text: item.text,
             segment: item,
           ),
-      if (search.clockSeconds == null)
-        for (final doc in snapshot.documents)
+      if (search.clockSeconds == null && review == null)
+        for (final doc in documents)
           for (var i = 0; i < doc.chunks.length; i++)
-            _Candidate(
-              citation: doc.citation(i),
-              label: doc.name,
-              text: doc.chunks[i],
-            ),
+            if (page == null || doc.location(i)?.page == page)
+              _Candidate(
+                citation: doc.citation(i),
+                label:
+                    '${doc.name}${doc.location(i)?.label != null ? ' · ${doc.location(i)!.label}' : ''}',
+                text: doc.chunks[i],
+              ),
     ];
     final byId = {for (final item in candidates) item.citation: item};
     final exact = <(DraftClassroomQuote, _Candidate)>[];
@@ -246,7 +265,7 @@ class ClassroomContext {
     }
     final selectedCues = exact.map((item) => item.$2.segment).nonNulls.toList();
     final anchor = near ?? selectedCues.firstOrNull?.startedAt;
-    final boundedQuery = search.queries.first;
+    final boundedQuery = review == null ? search.queries.first : '';
     final refersToClass = _classReference.hasMatch(_clip(query, 2400));
     final useTemporal =
         refersToClass || anchor != null || search.clockSeconds != null;
@@ -351,11 +370,12 @@ class ClassroomContext {
         });
     final chosen = <ClassroomEvidenceSnippet>[];
     final seenText = <(bool, String)>[], seenIds = <String>{};
-    var remaining = maxExcerptRunes;
+    var remaining = review == null ? maxExcerptRunes : 4600;
+    final maxCount = review == null ? maxSnippets : 12;
 
     bool addCandidate(_Candidate entry) {
       final citation = entry.citation, label = entry.label, text = entry.text;
-      if (chosen.length >= maxSnippets ||
+      if (chosen.length >= maxCount ||
           remaining < 12 ||
           seenIds.contains(citation))
         return false;
@@ -365,15 +385,16 @@ class ClassroomContext {
       );
       final duplicate = _canon(excerpt);
       if (duplicate.isEmpty ||
-          seenText.any(
-            (prior) =>
-                prior.$1 == citation.startsWith('C') &&
-                (prior.$2 == duplicate ||
-                    (prior.$2.length >= 24 &&
-                        duplicate.length >= 24 &&
-                        (prior.$2.contains(duplicate) ||
-                            duplicate.contains(prior.$2)))),
-          )) {
+          (review == null &&
+              seenText.any(
+                (prior) =>
+                    prior.$1 == citation.startsWith('C') &&
+                    (prior.$2 == duplicate ||
+                        (prior.$2.length >= 24 &&
+                            duplicate.length >= 24 &&
+                            (prior.$2.contains(duplicate) ||
+                                duplicate.contains(prior.$2)))),
+              ))) {
         return false;
       }
       seenIds.add(citation);
@@ -393,6 +414,36 @@ class ClassroomContext {
         ),
       );
       return true;
+    }
+
+    if (page != null) {
+      // Requested page is a hard bound, even if the material has no text or
+      // its page order is uncertain. Do not fall back to similar transcript.
+      final prioritized = {
+        for (final match in scored) match.candidate,
+        ...candidates,
+      };
+      for (final entry in prioritized) {
+        if (chosen.length >= maxCount || remaining < 12) break;
+        addCandidate(entry);
+      }
+      return ClassroomContextResult(
+        snippets: List.unmodifiable(chosen),
+        task: ClassroomTutorPrompt.taskFor(query, search.intent),
+      );
+    }
+
+    if (review != null) {
+      for (final cue in review.ranked) {
+        if (chosen.length >= maxCount || remaining < 12) break;
+        if (byId[cue.id] case final entry?) addCandidate(entry);
+      }
+      chosen.sort((a, b) => a.range.at!.compareTo(b.range.at!));
+      return ClassroomContextResult(
+        snippets: List.unmodifiable(chosen),
+        task: ClassroomTutorTask.review,
+        review: review.coverage(seenIds),
+      );
     }
 
     for (final (quote, entry) in exact) {
@@ -452,7 +503,7 @@ class ClassroomContext {
       }
     }
     for (final match in scored) {
-      if (chosen.length >= maxSnippets || remaining < 12) break;
+      if (chosen.length >= maxCount || remaining < 12) break;
       addCandidate(match.candidate);
     }
 

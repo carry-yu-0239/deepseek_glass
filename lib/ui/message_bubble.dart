@@ -266,6 +266,24 @@ class MessageBubbleState extends State<MessageBubble> {
                 ] else
                   Text(proof.citations.map((id) => '[$id]').join('  ')),
               ],
+              if (message.classroomManifest?.review case final review?) ...[
+                const SizedBox(height: 8),
+                const Text('复习覆盖'),
+                if (review.buckets.isNotEmpty)
+                  Text(
+                    '请求 ${two(review.buckets.first.start.toLocal().hour)}:${two(review.buckets.first.start.toLocal().minute)}'
+                    '–${two(review.buckets.last.end.toLocal().hour)}:${two(review.buckets.last.end.toLocal().minute)}',
+                  ),
+                Text('转录摘录 ${review.included}/${review.available} 段'),
+                if (review.available == 0)
+                  const Text('范围内没有可核验的转录')
+                else if (review.emptyBuckets > 0)
+                  Text('${review.emptyBuckets} 个时段没有可用转录'),
+                if (review.knownGaps > 0)
+                  Text('该范围内有 ${review.knownGaps} 段已知缺口'),
+                if (review.boundaryOmitted > 0)
+                  Text('${review.boundaryOmitted} 段跨越请求边界，未带入'),
+              ],
               if (message.classroomCoverage case final coverage?) ...[
                 const SizedBox(height: 8),
                 const Text('转录范围'),
