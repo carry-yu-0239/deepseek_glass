@@ -20,6 +20,43 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 void main() {
+  testWidgets('classroom follow-ups resolve their prior topic locally', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final captured =
+        <({List<ChatMessage> history, GenerationSettings settings})>[];
+    await tester.pumpWidget(
+      buildGlassSeekApp(
+        liquidGlass: null,
+        store: _Memory(),
+        classroomStore: _Classroom(),
+        clientFactory: () => _Client(captured),
+      ),
+    );
+    await tester.pumpAndSettle();
+    Future<String> ask(String text) async {
+      await tester.enterText(
+        find.byKey(const ValueKey('composer-input')),
+        text,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('send-stop')));
+      await tester.pumpAndSettle();
+      return captured.last.history.last.blocks.last['text'] as String;
+    }
+
+    expect(await ask('异步总线怎么握手？'), contains('请求应答'));
+    expect(await ask('那为什么要这样设计？'), contains('请求应答'));
+    expect(captured.last.history.last.content, '那为什么要这样设计？');
+    expect(await ask('讲一个企鹅的笑话'), isNot(contains('请求应答')));
+  });
+
   testWidgets(
     'classroom context is current-turn data, not a system instruction or old attachment',
     (tester) async {

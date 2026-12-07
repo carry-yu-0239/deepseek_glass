@@ -32,6 +32,7 @@ import 'models/classroom.dart';
 import 'models/classroom_coverage.dart';
 import 'models/classroom_audio_job.dart';
 import 'services/classroom_context.dart';
+import 'services/classroom_query_plan.dart';
 import 'services/classroom_freshness.dart';
 import 'services/classroom_audio.dart';
 import 'services/classroom_audio_queue.dart';
@@ -2123,6 +2124,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       final context = ClassroomContext.build(
         snapshot,
         text,
+        plan: ClassroomQueryPlan.build(
+          text,
+          snapshot: snapshot,
+          classroomId: sendingSession.classroomResourceId,
+          history: sendingSession.messages,
+          allowedWorkspaceIds: _policyFor(sendingSession).allowedWorkspaceIds,
+          hasExplicitQuote: quote != null,
+        ),
         selectedText: quote?.text,
         selectedCitation: quote?.snippetId,
         near: quote?.snippetId.startsWith('C') == true ? quote?.at : null,

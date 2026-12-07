@@ -2,6 +2,7 @@ import 'dart:collection';
 import 'dart:convert';
 
 import '../models/classroom.dart';
+import 'classroom_query_plan.dart';
 
 class ClassroomEvidenceSnippet {
   const ClassroomEvidenceSnippet({
@@ -55,6 +56,37 @@ class ClassroomContext {
   static final _wordRuns = RegExp(
     r'[a-z0-9]+(?:[._+-][a-z0-9]+)*|[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]+',
   );
+  static final _aliases = <(RegExp, String)>[
+    (
+      RegExp(
+        r'\b(?:dma|direct memory access)\b|直接(?:内存|存储器)访问',
+        caseSensitive: false,
+      ),
+      'direct-memory-access',
+    ),
+    (
+      RegExp(r'\b(?:asynchronous bus|async bus)\b|异步总线', caseSensitive: false),
+      'asynchronous-bus',
+    ),
+    (
+      RegExp(r'\b(?:synchronous bus|sync bus)\b|同步总线', caseSensitive: false),
+      'synchronous-bus',
+    ),
+    (
+      RegExp(
+        r'\b(?:candidate key|candidate keys)\b|候选键|候选码',
+        caseSensitive: false,
+      ),
+      'candidate-key',
+    ),
+    (
+      RegExp(
+        r'\b(?:functional dependency|functional dependencies)\b|函数依赖',
+        caseSensitive: false,
+      ),
+      'functional-dependency',
+    ),
+  ];
   static const _ignore = {
     'the',
     'this',
@@ -147,24 +179,34 @@ class ClassroomContext {
     String? selectedText,
     String? selectedCitation,
     DateTime? near,
+    ClassroomQueryPlan? plan,
   }) {
     final query = question.trim();
     final selection = (selectedText ?? '').trim();
+    final search =
+        plan ??
+        ClassroomQueryPlan.build(
+          query,
+          snapshot: snapshot,
+          hasExplicitQuote: selection.isNotEmpty,
+        );
     final candidates = <_Candidate>[
       for (final item in snapshot.segments)
-        _Candidate(
-          citation: item.id,
-          label: '课堂 · ${_clock(item.startedAt)}',
-          text: item.text,
-          segment: item,
-        ),
-      for (final doc in snapshot.documents)
-        for (var i = 0; i < doc.chunks.length; i++)
+        if (search.inClockWindow(item))
           _Candidate(
-            citation: doc.citation(i),
-            label: doc.name,
-            text: doc.chunks[i],
+            citation: item.id,
+            label: '课堂 · ${_clock(item.startedAt)}',
+            text: item.text,
+            segment: item,
           ),
+      if (search.clockSeconds == null)
+        for (final doc in snapshot.documents)
+          for (var i = 0; i < doc.chunks.length; i++)
+            _Candidate(
+              citation: doc.citation(i),
+              label: doc.name,
+              text: doc.chunks[i],
+            ),
     ];
     _Candidate? quoted;
     if (selection.isNotEmpty) {
@@ -192,19 +234,27 @@ class ClassroomContext {
       }
     }
     final anchor = near ?? quoted?.segment?.startedAt;
-    final boundedQuery = _clip(query, 2400);
-    final refersToClass = _classReference.hasMatch(boundedQuery);
-    final useTemporal = refersToClass || selection.isNotEmpty || near != null;
-    final lexicalQuery = boundedQuery
-        .replaceAll(_classReference, ' ')
-        .replaceAll(_questionFiller, ' ');
+    final boundedQuery = search.queries.first;
+    final refersToClass = _classReference.hasMatch(_clip(query, 2400));
+    final useTemporal =
+        refersToClass ||
+        selection.isNotEmpty ||
+        near != null ||
+        search.clockSeconds != null;
+    final lexicalQuery =
+        (search.intent == ClassroomQueryIntent.followUp &&
+                    search.priorCitations.isEmpty
+                ? ''
+                : boundedQuery)
+            .replaceAll(_classReference, ' ')
+            .replaceAll(_questionFiller, ' ');
     final queryTerms = _splitTerms(lexicalQuery);
     final fullHanPairs = {
       for (final match in _wordRuns.allMatches(lexicalQuery))
         if (match[0]!.runes.length == 2 && _hasHan.hasMatch(match[0]!))
           match[0]!,
     };
-    final canonicalQuery = _canon(boundedQuery);
+    final canonicalQuery = _canon(lexicalQuery);
     final singleHan =
         canonicalQuery.runes.length == 1 &&
             _hasHan.hasMatch(canonicalQuery) &&
@@ -333,10 +383,37 @@ class ClassroomContext {
         selected: true,
       );
     }
+    if (search.priorCitations.isNotEmpty) {
+      for (final id in search.priorCitations.take(3)) {
+        final item = candidates
+            .where((item) => item.citation == id)
+            .firstOrNull;
+        if (item != null) addCandidate(item);
+      }
+    }
+    if (search.intent == ClassroomQueryIntent.comparison) {
+      // Reserve one slot per named object before the overall ranking. Only
+      // strong evidence qualifies; do not invent a missing comparison side.
+      for (final query in search.queries.skip(1)) {
+        final canonical = _canon(query);
+        if (canonical.isEmpty) continue;
+        final aliases = _aliasTerms(query);
+        for (final item in scored) {
+          final text = item.candidate.text;
+          if (_canon(text).contains(canonical) ||
+              (aliases.isNotEmpty && _cached(text).any(aliases.contains))) {
+            addCandidate(item.candidate);
+            break;
+          }
+        }
+      }
+    }
     // An explicit time or transcript selection gets at most one adjacent
     // cue. A vague class-referential question can fall back to the latest cue,
     // but ordinary questions never add unrelated transcript by recency.
-    if (anchor != null || (useTemporal && scored.isEmpty)) {
+    if (anchor != null ||
+        search.clockSeconds != null ||
+        (useTemporal && scored.isEmpty)) {
       for (final cue in recent) {
         if (addCandidate(cue)) break;
       }
@@ -386,7 +463,7 @@ class ClassroomContext {
   }
 
   static Set<String> _splitTerms(String raw) {
-    final result = <String>{};
+    final result = _aliasTerms(raw);
     for (final match in _wordRuns.allMatches(raw.toLowerCase())) {
       final word = match.group(0)!;
       if (_ignore.contains(word)) continue;
@@ -408,6 +485,11 @@ class ClassroomContext {
     }
     return result;
   }
+
+  static Set<String> _aliasTerms(String text) => {
+    for (final entry in _aliases)
+      if (entry.$1.hasMatch(text)) entry.$2,
+  };
 
   static String _clip(String value, int chars) =>
       String.fromCharCodes(value.runes.take(chars));

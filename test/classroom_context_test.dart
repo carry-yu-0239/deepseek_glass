@@ -4,6 +4,9 @@ import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:deepseek_glass/models/classroom.dart';
+import 'package:deepseek_glass/models/chat_message.dart';
+import 'package:deepseek_glass/models/request_evidence.dart';
+import 'package:deepseek_glass/services/classroom_query_plan.dart';
 import 'package:deepseek_glass/services/classroom_context.dart';
 import 'package:deepseek_glass/storage/classroom_store.dart';
 import 'package:file_picker/file_picker.dart';
@@ -177,6 +180,78 @@ void main() {
     );
     expect(
       ClassroomContext.build(snapshot, '候选键是怎么找的？').snippets.single.citation,
+      'C2',
+    );
+  });
+
+  test('follow-up chain requires proven sources in this frozen scope', () {
+    final snapshot = ClassroomSnapshot(
+      segments: [cue(1, '直接存储器访问有独立控制器。', 0), cue(2, '这个设计用来调节字体大小。', 2)],
+    );
+    final first = ChatMessage(role: 'user', content: 'What is DMA?');
+    final second = ChatMessage(
+      role: 'user',
+      content: 'Why was it designed like that?',
+    );
+    ChatMessage answer(String room, String citation, {String? workspace}) =>
+        ChatMessage(
+          role: 'assistant',
+          content: 'UNVERIFIED_ASSISTANT_PROSE',
+          requestEvidence: RequestEvidence(
+            workspaceIds: [if (workspace != null) workspace],
+            classroom: ClassroomEvidenceBinding(
+              classroomId: room,
+              citations: [citation],
+            ),
+          ),
+        );
+    final available = answer('room', 'C1');
+    List<String> retrieve(String question, List<ChatMessage> history) {
+      final plan = ClassroomQueryPlan.build(
+        question,
+        snapshot: snapshot,
+        classroomId: 'room',
+        history: history,
+      );
+      final result = ClassroomContext.build(snapshot, question, plan: plan);
+      expect(result.userContent, isNot(contains('UNVERIFIED_ASSISTANT_PROSE')));
+      expect(result.userContent, isNot(contains('What is DMA?')));
+      return result.snippets.map((entry) => entry.citation).toList();
+    }
+
+    expect(retrieve(second.content, [first, available]), ['C1']);
+    expect(retrieve('那为什么要这样设计？', [first, available, second, available]), [
+      'C1',
+    ]);
+    for (final proof in [
+      answer('old-room', 'C1'),
+      answer('room', 'D9.1'),
+      answer('room', 'C1', workspace: 'revoked'),
+    ]) {
+      expect(retrieve(second.content, [first, proof]), isEmpty);
+    }
+    expect(retrieve('那为什么企鹅不会飞？', [first, available]), isEmpty);
+  });
+
+  test('bilingual aliases, two comparison sides and clock bounds', () {
+    final snapshot = ClassroomSnapshot(
+      segments: [
+        cue(1, 'Direct memory access avoids copying each word by the CPU.', 0),
+        cue(2, '候选码必须满足最小性。', 2),
+        cue(3, 'Direct memory access describes a later example.', 25),
+      ],
+    );
+    final query = ClassroomContext.build(snapshot, '比较DMA和候选键');
+    expect(query.snippets.take(2).map((entry) => entry.citation), [
+      anyOf('C1', 'C3'),
+      'C2',
+    ]);
+    final local = now.toLocal();
+    final clock = '${local.hour}:${local.minute.toString().padLeft(2, '0')}';
+    final byClock = ClassroomContext.build(snapshot, '$clock 的 DMA 例子');
+    expect(byClock.snippets.single.citation, 'C1');
+    expect(
+      ClassroomContext.build(snapshot, '什么是候选键？').snippets.single.citation,
       'C2',
     );
   });
