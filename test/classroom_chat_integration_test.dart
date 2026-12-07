@@ -233,13 +233,22 @@ void main() {
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('send-stop')));
       await tester.pumpAndSettle();
-      return captured.last.history.last.blocks.last['text'] as String;
+      final wire = captured.last.history.last;
+      return wire.blocks.isEmpty
+          ? wire.content
+          : wire.blocks.last['text'] as String;
     }
 
     expect(await ask('异步总线怎么握手？'), contains('请求应答'));
     expect(await ask('那为什么要这样设计？'), contains('请求应答'));
     expect(captured.last.history.last.content, '那为什么要这样设计？');
     expect(await ask('讲一个企鹅的笑话'), isNot(contains('请求应答')));
+    expect(captured.last.settings.system, isNot(contains('GlassSeek 的课堂学习助教')));
+    expect(captured.last.history.single.classroomInput, isNull);
+    expect(
+      captured.last.history.single.toApiJson().toString(),
+      isNot(contains('课堂资料')),
+    );
   });
 
   testWidgets(

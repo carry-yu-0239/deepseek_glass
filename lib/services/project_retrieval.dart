@@ -1,5 +1,4 @@
 import 'dart:collection';
-import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 
@@ -8,6 +7,7 @@ import '../models/project_citation.dart';
 import '../models/workspace.dart';
 import '../storage/classroom_store.dart';
 import '../storage/workspace_store.dart';
+import 'evidence_rank.dart';
 
 typedef _Passage = ({
   String id,
@@ -194,36 +194,12 @@ List<_Passage> _rank((String, List<_Passage>) input) {
         ..._terms(passage.name),
       ],
   ];
-  final averageLength =
-      texts.fold<int>(0, (n, terms) => n + terms.length) / corpus.length;
-  if (averageLength == 0) return const [];
-  final frequencies = <String, int>{};
-  final perPassage = <Map<String, int>>[];
-  for (final tokens in texts) {
-    final counts = <String, int>{};
-    for (final token in tokens) {
-      if (wanted.contains(token))
-        counts.update(token, (n) => n + 1, ifAbsent: () => 1);
-    }
-    for (final key in counts.keys) {
-      frequencies.update(key, (n) => n + 1, ifAbsent: () => 1);
-    }
-    perPassage.add(counts);
-  }
-  final scores = <({int index, double score})>[];
-  for (final (i, counts) in perPassage.indexed) {
-    if (counts.isEmpty) continue;
-    final score = counts.entries.fold<double>(0, (sum, entry) {
-      final documents = frequencies[entry.key]!;
-      final idf = math.log(
-        1 + (corpus.length - documents + .5) / (documents + .5),
-      );
-      final tf = entry.value;
-      final factor = 1.2 * (.25 + .75 * texts[i].length / averageLength);
-      return sum + idf * tf * 2.2 / (tf + factor);
-    });
-    if (score > 0) scores.add((index: i, score: score));
-  }
+  final ranking = EvidenceBm25(texts, wanted);
+  final scores = <({int index, double score})>[
+    for (final (i, _) in corpus.indexed)
+      if (ranking.score(i) case final score when score > 0)
+        (index: i, score: score),
+  ];
   scores.sort(
     (a, b) => a.score == b.score
         ? a.index.compareTo(b.index)

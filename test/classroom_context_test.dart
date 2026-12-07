@@ -267,6 +267,10 @@ void main() {
       ClassroomContext.build(snapshot, '什么是候选键？').snippets.single.citation,
       'C2',
     );
+    expect(
+      ClassroomContext.build(snapshot, '侯选键是什么？').snippets.single.citation,
+      'C2',
+    );
   });
 
   test(
@@ -464,14 +468,26 @@ void main() {
             '<p:sld xmlns:p="urn:p" xmlns:a="urn:a"><a:p><a:t>对应第二页</a:t></a:p></p:sld>',
         'ppt/slides/slide2.xml':
             '<p:sld xmlns:p="urn:p" xmlns:a="urn:a"><a:p><a:t>对应第一页</a:t></a:p></p:sld>',
+        'ppt/slides/_rels/slide1.xml.rels':
+            '<Relationships><Relationship Id="notes" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide1.xml"/></Relationships>',
+        'ppt/notesSlides/notesSlide1.xml':
+            '<p:notes xmlns:p="urn:p" xmlns:a="urn:a"><p:sp><p:nvSpPr><p:nvPr><p:ph type="body"/></p:nvPr></p:nvSpPr><p:txBody><a:p><a:r><a:t>讲稿只属第二页</a:t></a:r></a:p></p:txBody></p:sp></p:notes>',
       });
       await store.importDocument('chat', docx);
       final state = await store.importDocument('chat', pptx);
       expect(state.documents.first.chunks.single, '实验流程');
-      expect(state.documents.last.chunks, ['对应第一页', '对应第二页']);
-      expect(state.documents.last.locations.map((item) => item.page), [1, 2]);
+      expect(state.documents.last.chunks, ['对应第一页', '对应第二页', '讲稿只属第二页']);
+      expect(state.documents.last.locations.map((item) => item.page), [
+        1,
+        2,
+        2,
+      ]);
+      expect(state.documents.last.locations.last.kind, 'note');
       final reply = ClassroomContext.build(state, 'PPT第2页讲了什么？');
-      expect(reply.snippets.single.citation, 'D2.2');
+      expect(reply.snippets.map((item) => item.citation).toSet(), {
+        'D2.2',
+        'D2.3',
+      });
       expect(reply.userContent, isNot(contains('对应第一页')));
       final oversized = zip('oversized.docx', {
         'word/document.xml': '<r>${'x' * 1600000}</r>',
@@ -502,6 +518,10 @@ void main() {
             utf8.encode('1\n00:00:01,200 --> 00:00:06,500\n说明片段\n'),
           ),
         );
+        await typed.importDocument(
+          'chat',
+          file('表.csv', utf8.encode('术语,解释\n候选码,"多行\n注释"\n事务,原子性\n')),
+        );
         final saved = await typed.read('chat');
         final pdf = saved.documents.first;
         expect(pdf.locations.map((item) => item.page), [1, 3]);
@@ -511,7 +531,12 @@ void main() {
         expect(markdown.locations.last.lineFrom, 4);
         expect(markdown.locations.last.lineThrough, 5);
         expect(markdown.chunks.last, contains('    代码缩进'));
-        final subtitle = saved.documents.last.locations.single;
+        final byRow = saved.documents.last.locations.single;
+        expect(byRow.lineFrom, 1);
+        expect(byRow.lineThrough, 4);
+        expect(byRow.heading, '术语,解释');
+        expect(saved.documents.last.chunks.single, contains('"多行\n注释"'));
+        final subtitle = saved.documents[2].locations.single;
         expect(subtitle.timeFrom, '00:00:01,200');
         expect(subtitle.timeThrough, '00:00:06,500');
         expect(

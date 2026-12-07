@@ -760,6 +760,9 @@ Future<_DocumentExtraction> _extractDocument((String, Uint8List) input) async {
     }
     return _DocumentExtraction(blocks);
   }
+  if (ext == 'csv' || ext == 'tsv') {
+    return _extractDelimited(raw, separator: ext == 'csv' ? 44 : 9);
+  }
   if (const {'md', 'markdown', 'mdx'}.contains(ext)) {
     final blocks = <_RawBlock>[];
     final headings = <(int, String)>[];
@@ -810,6 +813,68 @@ Future<_DocumentExtraction> _extractDocument((String, Uint8List) input) async {
   return _DocumentExtraction([
     _RawBlock(raw, const DocumentLocation(lineFrom: 1)),
   ]);
+}
+
+_DocumentExtraction _extractDelimited(String raw, {required int separator}) {
+  final rows = <(int, String)>[];
+  var line = 1, rowLine = 1, rowStart = 0;
+  var quoted = false, atFieldStart = true;
+  for (var i = 0; i < raw.length; i++) {
+    final char = raw.codeUnitAt(i);
+    if (char == 34 && (atFieldStart || quoted)) {
+      if (quoted && i + 1 < raw.length && raw.codeUnitAt(i + 1) == 34) {
+        i++; // RFC 4180 doubled quote inside a quoted field.
+      } else {
+        quoted = !quoted;
+      }
+      atFieldStart = false;
+    } else if (char == 10) {
+      line++;
+      if (!quoted) {
+        rows.add((rowLine, raw.substring(rowStart, i)));
+        if (rows.length > 2400) {
+          throw const ClassroomException('资料行过多，请拆分后再导入');
+        }
+        rowLine = line;
+        rowStart = i + 1;
+        atFieldStart = true;
+      }
+    } else {
+      atFieldStart = !quoted && char == separator;
+    }
+  }
+  if (quoted) throw const ClassroomException('表格资料的引号未闭合');
+  if (rowStart < raw.length) rows.add((rowLine, raw.substring(rowStart)));
+  final content = rows.where((row) => row.$2.trim().isNotEmpty).toList();
+  final header = content.firstOrNull?.$2.replaceAll('\n', ' ');
+  final heading = header == null
+      ? null
+      : String.fromCharCodes(header.runes.take(80));
+  final blocks = <_RawBlock>[];
+  var start = 0;
+  while (start < content.length) {
+    var end = start + 1;
+    var current = content[start].$2.runes.length;
+    while (end < content.length &&
+        content[end].$1 ==
+            content[end - 1].$1 + content[end - 1].$2.split('\n').length &&
+        current + 1 + content[end].$2.runes.length <= 300) {
+      current += 1 + content[end].$2.runes.length;
+      end++;
+    }
+    blocks.add(
+      _RawBlock(
+        content.getRange(start, end).map((row) => row.$2).join('\n'),
+        DocumentLocation(
+          lineFrom: content[start].$1,
+          kind: 'table_rows',
+          heading: heading,
+        ),
+      ),
+    );
+    start = end;
+  }
+  return _DocumentExtraction(blocks);
 }
 
 String _decodeText(Uint8List bytes) {
@@ -989,10 +1054,20 @@ Future<_DocumentExtraction> _extractOffice(
     final entries = slide == null ? const <String>[] : _paragraphs(slide);
     if (entries.isEmpty) {
       if (page != null) unavailable.add(page);
-      continue;
+    } else {
+      blocks.add(
+        _RawBlock(
+          entries.join('\n'),
+          DocumentLocation(page: page, kind: 'slide'),
+        ),
+      );
     }
-    final full = entries.join('\n');
-    blocks.add(_RawBlock(full, DocumentLocation(page: page, kind: 'slide')));
+    final notes = await _pptNotes(archive, path);
+    if (notes.isNotEmpty) {
+      blocks.add(
+        _RawBlock(notes.join('\n'), DocumentLocation(page: page, kind: 'note')),
+      );
+    }
   }
   return _DocumentExtraction(
     blocks,
@@ -1001,7 +1076,49 @@ Future<_DocumentExtraction> _extractOffice(
   );
 }
 
+Future<List<String>> _pptNotes(_OfficeZip archive, String slide) async {
+  final leaf = slide.split('/').last;
+  final relationships = await archive.xml('ppt/slides/_rels/$leaf.rels');
+  if (relationships == null) return const [];
+  final targetPattern = RegExp(
+    r'^(?:\.\./|/ppt/)notesSlides/(notesSlide[1-9][0-9]{0,5}\.xml)$',
+  );
+  for (final node in relationships.descendants.whereType<XmlElement>()) {
+    if (node.name.local != 'Relationship' ||
+        node.getAttribute('TargetMode') == 'External' ||
+        !const {
+          'http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide',
+          'http://purl.oclc.org/ooxml/officeDocument/relationships/notesSlide',
+        }.contains(node.getAttribute('Type')))
+      continue;
+    final path = targetPattern.firstMatch(
+      node.getAttribute('Target') ?? '',
+    )?[1];
+    if (path == null) continue;
+    final notes = await archive.xml('ppt/notesSlides/$path');
+    if (notes == null) continue;
+    return [
+      for (final shape in notes.descendants.whereType<XmlElement>())
+        if (shape.name.local == 'sp' &&
+            shape.descendants.whereType<XmlElement>().any(
+              (item) =>
+                  item.name.local == 'ph' &&
+                  item.getAttribute('type') == 'body',
+            ))
+          for (final line in shape.descendants.whereType<XmlElement>())
+            if (line.name.local == 'p')
+              if (_paragraphText(line) case final body when body.isNotEmpty)
+                body,
+    ];
+  }
+  return const [];
+}
+
 final _slidePath = RegExp(r'^ppt/slides/slide([1-9][0-9]{0,5})\.xml$');
+final _notesPath = RegExp(r'^ppt/notesSlides/notesSlide[1-9][0-9]{0,5}\.xml$');
+final _slideRelsPath = RegExp(
+  r'^ppt/slides/_rels/slide[1-9][0-9]{0,5}\.xml\.rels$',
+);
 
 String _paragraphText(XmlElement paragraph) => paragraph.descendants
     .whereType<XmlElement>()
@@ -1053,7 +1170,9 @@ class _OfficeZip {
       if (name == 'word/document.xml' ||
           name == 'ppt/presentation.xml' ||
           name == 'ppt/_rels/presentation.xml.rels' ||
-          _slidePath.hasMatch(name)) {
+          _slidePath.hasMatch(name) ||
+          _notesPath.hasMatch(name) ||
+          _slideRelsPath.hasMatch(name)) {
         if (_entries.containsKey(name)) throw const FormatException();
         _entries[name] = (
           method: _u16(cursor + 10),

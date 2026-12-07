@@ -2098,6 +2098,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   GenerationSettings _resolveMode(
     ComposerSendMode mode, {
     ChatSession? session,
+    bool? classroomPrompt,
   }) {
     final owner = session ?? _activeSession;
     final thinking =
@@ -2116,7 +2117,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             readLinks: online && _settings.readLinks,
           )
           .toJson(),
-      if (owner.classroomMode)
+      if (classroomPrompt ?? owner.classroomMode)
         'system': ClassroomTutorPrompt.compose(
           projectPrompt.isEmpty ? _settings.system : projectPrompt,
         )
@@ -2219,10 +2220,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     final needsLive =
         ClassroomReviewPlan.parse(text)?.scope == 'recent' ||
         RegExp(
-          r'刚才|刚刚|现在|老师在|他说|她说|this moment|just said',
+          r'刚才|刚刚|现在(?:讲|老师|说到)|老师在|课上|'
+          r'(?:他|她)刚说|this moment|just said',
           caseSensitive: false,
         ).hasMatch(text);
     final defaults = _resolveMode(mode);
+    final ordinarySystem = (originalProjectPrompt?.trim().isNotEmpty ?? false)
+        ? originalProjectPrompt!.trim()
+        : _settings.system;
     final selectedSettings =
         defaults.isPro &&
             _hasImageDraft &&
@@ -2318,22 +2323,26 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         setState(() => _error = '课堂引用已不可用，请重新选择');
         return;
       }
-      classroomManifest = context.manifest(sendingSession.classroomResourceId);
-      classroomInput = ClassroomEvidenceBinding(
-        classroomId: sendingSession.classroomResourceId,
-        citations: context.snippets.map((item) => item.citation),
-      );
-      coverage = classroomCoverageAt(
-        frozen: snapshot,
-        askedAt: questionAt,
-        epoch: captureToken,
-        fence: earlyFence,
-        queue: _classroomQueuedJobs[sendingSession.id] ?? const [],
-        queuePending: _classroomPendingCounts[sendingSession.id],
-      );
-      classroomEvidence = needsLive || coverage.latestMayBeIncomplete
-          ? '${context.userContent}\n${coverage.evidenceNote}'
-          : context.userContent;
+      if (context.requiresClassroom || needsLive || quotes.isNotEmpty) {
+        classroomManifest = context.manifest(
+          sendingSession.classroomResourceId,
+        );
+        classroomInput = ClassroomEvidenceBinding(
+          classroomId: sendingSession.classroomResourceId,
+          citations: context.snippets.map((item) => item.citation),
+        );
+        coverage = classroomCoverageAt(
+          frozen: snapshot,
+          askedAt: questionAt,
+          epoch: captureToken,
+          fence: earlyFence,
+          queue: _classroomQueuedJobs[sendingSession.id] ?? const [],
+          queuePending: _classroomPendingCounts[sendingSession.id],
+        );
+        classroomEvidence = needsLive || coverage.latestMayBeIncomplete
+            ? '${context.userContent}\n${coverage.evidenceNote}'
+            : context.userContent;
+      }
     }
     if (!authorized()) {
       _setSendError(sendingSession, '设置或资料权限已变化，请重新发送');
@@ -2559,7 +2568,15 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         ..add(message);
     }
     sendingSession.messages.add(message);
-    await _generate(owner: sendingSession, options: selectedSettings);
+    await _generate(
+      owner: sendingSession,
+      options: classroomEnabled && classroomEvidence == null
+          ? GenerationSettings.fromJson({
+              ...selectedSettings.toJson(),
+              'system': ordinarySystem,
+            })
+          : selectedSettings,
+    );
   }
 
   bool _canReplayQuestion(
@@ -2627,6 +2644,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             _resolveMode(
               ComposerSendMode.standard,
               session: session,
+              classroomPrompt: reply.requestEvidence?.classroom != null,
             ).system.trim())
       return null;
     return original;
@@ -2653,7 +2671,12 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     final previous = _messages.last;
     final settings = original
         ? _originalSettings(_activeSession, previous)
-        : _resolveMode(ComposerSendMode.standard);
+        : _resolveMode(
+            ComposerSendMode.standard,
+            session: owner,
+            classroomPrompt:
+                _messages[_messages.length - 2].classroomEvidence != null,
+          );
     if (settings == null) {
       setState(() => _error = '原参数不可用，请使用当前参数重新生成');
       return;
@@ -2891,7 +2914,12 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     final sourceProject = session.projectId;
     final sourcePrompt = _workspace.project(sourceProject)?.systemPrompt;
     final requestSettings =
-        options ?? _resolveMode(ComposerSendMode.standard, session: session);
+        options ??
+        _resolveMode(
+          ComposerSendMode.standard,
+          session: session,
+          classroomPrompt: classroom,
+        );
     final policy = _policyFor(session);
     if (!policy.allowsQuestion(lastQuestion) ||
         !_classroomEvidenceAvailable(session, lastQuestion.classroomInput) ||
@@ -3433,10 +3461,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       return;
     final original = _messages[index];
     final classroom = original.classroomEvidence != null;
-    if (sourceSession.classroomMode && !classroom) {
-      setState(() => _error = '请先退出课堂模式，再编辑普通提问');
-      return;
-    }
+    final initialMode = sourceSession.classroomMode;
     final edited = await _askText('编辑提问', original.content, lines: 5);
     if (!mounted ||
         !_ready ||
@@ -3447,7 +3472,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     if (!_canNavigate ||
         index >= _messages.length ||
         !identical(_messages[index], original) ||
-        sourceSession.classroomMode != classroom ||
+        sourceSession.classroomMode != initialMode ||
         !_requireProjectContext(sourceSession) ||
         !_canReplayQuestion(index, reuseReply: false))
       return;
@@ -3474,6 +3499,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     final options = _resolveMode(
       ComposerSendMode.standard,
       session: sourceSession,
+      classroomPrompt: classroom,
     );
     final branch = await _branchAt(index);
     if (!mounted || branch == null || !isCurrentSession(branch)) return;

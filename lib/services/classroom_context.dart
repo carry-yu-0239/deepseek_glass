@@ -7,6 +7,7 @@ import '../models/draft_snapshot.dart';
 import 'classroom_query_plan.dart';
 import 'classroom_review.dart';
 import 'classroom_tutor_prompt.dart';
+import 'evidence_rank.dart';
 
 class ClassroomEvidenceSnippet {
   const ClassroomEvidenceSnippet({
@@ -27,11 +28,12 @@ class ClassroomContextResult {
     this.task = ClassroomTutorTask.quickExplain,
     this.invalidSelection = false,
     this.review,
+    this.requiresClassroom = false,
   });
   String get userContent => manifest('').contextBlock();
   final List<ClassroomEvidenceSnippet> snippets;
   final ClassroomTutorTask task;
-  final bool invalidSelection;
+  final bool invalidSelection, requiresClassroom;
   final ClassroomReviewCoverage? review;
 
   ClassroomTurnManifest manifest(String roomId) => ClassroomTurnManifest(
@@ -57,7 +59,7 @@ class ClassroomContext {
   static const maxSnippets = 7;
   static const maxExplicitRunes = 12000;
   static const _maxCachedTerms = 1800;
-  static final _terms = LinkedHashMap<String, Set<String>>();
+  static final _terms = LinkedHashMap<String, List<String>>();
   static final _canonicalSpacing = RegExp(
     r'[^\p{Letter}\p{Number}]+',
     unicode: true,
@@ -100,7 +102,7 @@ class ClassroomContext {
     ),
     (
       RegExp(
-        r'\b(?:candidate key|candidate keys)\b|候选键|候选码',
+        r'\b(?:candidate key|candidate keys)\b|候选[键码建健]|侯选键',
         caseSensitive: false,
       ),
       'candidate-key',
@@ -277,7 +279,28 @@ class ClassroomContext {
                 : boundedQuery)
             .replaceAll(_classReference, ' ')
             .replaceAll(_questionFiller, ' ');
-    final queryTerms = _splitTerms(lexicalQuery);
+    final queryTerms = _splitTerms(lexicalQuery).take(192).toSet();
+    final lexical = <int, (EvidenceBm25, int)>{};
+    final names = <int, Set<String>>{};
+    if (queryTerms.isNotEmpty) {
+      for (final transcript in [true, false]) {
+        final indexes = [
+          for (final (i, item) in candidates.indexed)
+            if ((item.segment != null) == transcript) i,
+        ];
+        final items = <List<String>>[];
+        for (final i in indexes) {
+          final item = candidates[i];
+          final title = transcript ? const <String>[] : _cached(item.label);
+          if (title.isNotEmpty) names[i] = title.toSet();
+          items.add([..._cached(item.text), ...title, ...title]);
+        }
+        final score = EvidenceBm25(items, queryTerms);
+        for (final (local, global) in indexes.indexed) {
+          lexical[global] = (score, local);
+        }
+      }
+    }
     final fullHanPairs = {
       for (final match in _wordRuns.allMatches(lexicalQuery))
         if (match[0]!.runes.length == 2 && _hasHan.hasMatch(match[0]!))
@@ -301,23 +324,27 @@ class ClassroomContext {
         candidates.indexed
             .map((pair) {
               final item = pair.$2;
-              final terms = queryTerms.isEmpty
-                  ? const <String>{}
-                  : _cached(item.text);
+              final indexed = lexical[pair.$1];
+              final title = names[pair.$1];
               var points = 0.0;
               var pairs = 0;
               var strong = false;
               for (final term in queryTerms) {
-                if (!terms.contains(term)) continue;
+                final bm = indexed?.$1.value(indexed.$2, term) ?? 0;
+                if (bm <= 0) continue;
+                // Structural/title weight is mostly reflected in term
+                // frequency above; cap the small alias/contiguity prior.
+                final weight =
+                    .65 + bm + (title?.contains(term) == true ? .2 : 0);
                 if (!_hasHan.hasMatch(term)) {
                   if (!_hasLatin.hasMatch(term)) continue;
                   strong = true;
-                  points += 3.5;
+                  points += 3.5 * weight;
                 } else {
                   final length = term.runes.length;
                   strong |= length >= 3 || fullHanPairs.contains(term);
                   if (length == 2) pairs++;
-                  points += length == 4 ? 4 : 2;
+                  points += (length == 4 ? 4 : 2) * weight;
                 }
               }
               if (!strong && pairs < 2) {
@@ -431,6 +458,7 @@ class ClassroomContext {
       return ClassroomContextResult(
         snippets: List.unmodifiable(chosen),
         task: ClassroomTutorPrompt.taskFor(query, search.intent),
+        requiresClassroom: true,
       );
     }
 
@@ -444,6 +472,7 @@ class ClassroomContext {
         snippets: List.unmodifiable(chosen),
         task: ClassroomTutorTask.review,
         review: review.coverage(seenIds),
+        requiresClassroom: true,
       );
     }
 
@@ -511,6 +540,10 @@ class ClassroomContext {
     return ClassroomContextResult(
       snippets: List.unmodifiable(chosen),
       task: ClassroomTutorPrompt.taskFor(query, search.intent),
+      requiresClassroom:
+          chosen.isNotEmpty ||
+          useTemporal ||
+          search.intent == ClassroomQueryIntent.followUp,
     );
   }
 
@@ -520,24 +553,24 @@ class ClassroomContext {
       .replaceAll(_white, ' ')
       .trim();
 
-  static Set<String> _cached(String value) {
+  static List<String> _cached(String value) {
     final existing = _terms.remove(value);
     if (existing != null) {
       _terms[value] = existing;
       return existing;
     }
-    final compiled = _splitTerms(value);
+    final compiled = _splitTerms(value).toList(growable: false);
     if (_terms.length >= _maxCachedTerms) _terms.remove(_terms.keys.first);
     return _terms[value] = compiled;
   }
 
-  static Set<String> _splitTerms(String raw) {
-    final result = _aliasTerms(raw);
+  static Iterable<String> _splitTerms(String raw) sync* {
+    yield* _aliasTerms(raw);
     for (final match in _wordRuns.allMatches(raw.toLowerCase())) {
       final word = match.group(0)!;
       if (_ignore.contains(word)) continue;
       if (!_hasHan.hasMatch(word)) {
-        if (word.length >= 2) result.add(word);
+        if (word.length >= 2) yield word;
         continue;
       }
       final runes = word.runes.toList();
@@ -548,11 +581,10 @@ class ClassroomContext {
           length++
         ) {
           final term = String.fromCharCodes(runes.getRange(i, i + length));
-          if (!_ignore.contains(term)) result.add(term);
+          if (!_ignore.contains(term)) yield term;
         }
       }
     }
-    return result;
   }
 
   static Set<String> _aliasTerms(String text) => {
