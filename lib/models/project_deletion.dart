@@ -44,6 +44,8 @@ ChatMessage revokeProjectAttachments(
     classroomEvidence: question.classroomEvidence,
     classroomInput: question.classroomInput,
     classroomCoverage: question.classroomCoverage,
+    classroomManifest: question.classroomManifest,
+    classroomQuotes: question.classroomQuotes,
     workspaceSourceRevoked: true,
     isolatedFromClassroom: question.isolatedFromClassroom,
     attachments: question.attachments,

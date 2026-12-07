@@ -301,6 +301,8 @@ class RichReply extends StatefulWidget {
     required this.streaming,
     required this.onOpen,
     this.reasoning = false,
+    this.classroomMarkers,
+    this.onClassroomMarker,
   });
 
   final String text;
@@ -308,6 +310,8 @@ class RichReply extends StatefulWidget {
   final bool streaming;
   final ValueChanged<String?> onOpen;
   final bool reasoning;
+  final Set<String>? classroomMarkers;
+  final ValueChanged<String>? onClassroomMarker;
 
   @override
   State<RichReply> createState() => _RichReplyState();
@@ -324,7 +328,7 @@ class _RichReplyState extends State<RichReply> {
   bool? _parsedStreaming;
   List<ReplyPart> _parts = const [];
   Map<ReplyPart, Widget> _children = {};
-  (double, TextStyle, prism.ColorScheme, bool)? _renderTheme;
+  (double, TextStyle, prism.ColorScheme, bool, Set<String>?)? _renderTheme;
 
   void _cancelReveal() {
     _revealTimer?.cancel();
@@ -421,7 +425,13 @@ class _RichReplyState extends State<RichReply> {
         builder: (context, size) {
           final width = size.hasBoundedWidth ? size.maxWidth : 420.0;
           final parts = _currentParts();
-          final theme = (width, style, widget.scheme, widget.reasoning);
+          final theme = (
+            width,
+            style,
+            widget.scheme,
+            widget.reasoning,
+            widget.classroomMarkers,
+          );
           if (_renderTheme != theme) {
             _renderTheme = theme;
             _children = {};
@@ -458,6 +468,9 @@ class _RichReplyState extends State<RichReply> {
                           onOpen: (url) => widget.onOpen(url),
                           reasoning: reasoning,
                           table: part.kind == ReplyPartKind.table,
+                          classroomMarkers: widget.classroomMarkers,
+                          onClassroomMarker: (id) =>
+                              widget.onClassroomMarker?.call(id),
                         ),
                         ReplyPartKind.equation => _DisplayMath(
                           source: part.text,
@@ -493,6 +506,8 @@ class _Prose extends StatelessWidget {
     required this.onOpen,
     required this.reasoning,
     required this.table,
+    required this.classroomMarkers,
+    required this.onClassroomMarker,
   });
 
   final String source;
@@ -502,6 +517,8 @@ class _Prose extends StatelessWidget {
   final ValueChanged<String?> onOpen;
   final bool reasoning;
   final bool table;
+  final Set<String>? classroomMarkers;
+  final ValueChanged<String> onClassroomMarker;
 
   @override
   Widget build(BuildContext context) {
@@ -534,8 +551,20 @@ class _Prose extends StatelessWidget {
         data: source,
         selectable: !table,
         onTapLink: reasoning ? null : (_, href, title) => onOpen(href),
-        inlineSyntaxes: [_MathSyntax()],
-        builders: {'glass-math': _InlineMathBuilder(width, textStyle)},
+        inlineSyntaxes: [
+          _MathSyntax(),
+          if (!reasoning && classroomMarkers != null) _ClassroomMarkerSyntax(),
+        ],
+        builders: {
+          'glass-math': _InlineMathBuilder(width, textStyle),
+          if (classroomMarkers case final ids? when !reasoning)
+            'classroom-marker': _ClassroomMarkerBuilder(
+              ids,
+              textStyle,
+              scheme,
+              onClassroomMarker,
+            ),
+        },
         // An answer can open a reference explicitly. Never fetch model-
         // provided image URLs as part of Markdown layout or rendering.
         sizedImageBuilder: (image) {
@@ -630,6 +659,76 @@ class _Prose extends StatelessWidget {
               ),
               tablePadding: const EdgeInsets.only(bottom: 2),
             ),
+      ),
+    );
+  }
+}
+
+/// Parse a standalone bracketed classroom marker as presentation only. Inline
+/// code is consumed by the Markdown code syntax; fenced code never enters
+/// the Markdown widget. A real Markdown link or reference remains a link.
+class _ClassroomMarkerSyntax extends md.InlineSyntax {
+  _ClassroomMarkerSyntax()
+    : super(
+        r'\[(C[1-9][0-9]{0,8}|D[1-9][0-9]{0,8}\.[1-9][0-9]{0,8})\](?![\[(:])',
+      );
+
+  @override
+  bool onMatch(md.InlineParser parser, Match match) {
+    final id = match[1]!;
+    if (parser.document.linkReferences.containsKey(id.toLowerCase()))
+      return false;
+    parser.addNode(md.Element.empty('classroom-marker')..attributes['id'] = id);
+    return true;
+  }
+}
+
+class _ClassroomMarkerBuilder extends MarkdownElementBuilder {
+  _ClassroomMarkerBuilder(this.ids, this.style, this.scheme, this.open);
+  final Set<String> ids;
+  final TextStyle style;
+  final prism.ColorScheme scheme;
+  final ValueChanged<String> open;
+
+  @override
+  Widget? visitElementAfterWithContext(
+    BuildContext context,
+    md.Element element,
+    TextStyle? preferredStyle,
+    TextStyle? parentStyle,
+  ) {
+    final id = element.attributes['id']!;
+    final valid = ids.contains(id);
+    final body = Text(
+      '[$id]',
+      style: (parentStyle ?? style).copyWith(
+        color: valid ? scheme.primary : scheme.onSurfaceVariant,
+        decoration: valid ? TextDecoration.underline : null,
+        decorationColor: valid ? scheme.primary : null,
+      ),
+    );
+    if (!valid) {
+      return Semantics(
+        label: '无法验证的课堂来源 $id',
+        container: true,
+        excludeSemantics: true,
+        child: prism.Tooltip(
+          message: '无法验证的课堂来源',
+          excludeFromSemantics: true,
+          child: body,
+        ),
+      );
+    }
+    return Semantics(
+      label: '查看课堂来源 $id',
+      container: true,
+      button: true,
+      excludeSemantics: true,
+      onTap: () => open(id),
+      child: GestureDetector(
+        excludeFromSemantics: true,
+        onTap: () => open(id),
+        child: body,
       ),
     );
   }

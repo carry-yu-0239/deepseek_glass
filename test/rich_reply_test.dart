@@ -69,6 +69,40 @@ Widget _host(
 }
 
 void main() {
+  testWidgets('only complete proven classroom markers are interactive', (
+    tester,
+  ) async {
+    final markers = <String>[];
+    final links = <String?>[];
+    await tester.pumpWidget(
+      _host(
+        '',
+        content: (context) => RichReply(
+          text: '[C1] [D1.2] [C99] [C2](https://example.com) `[C3]` [C4',
+          scheme: prism.Theme.of(context).colorScheme,
+          streaming: false,
+          classroomMarkers: const {'C1', 'D1.2', 'C2', 'C3', 'C4'},
+          onClassroomMarker: markers.add,
+          onOpen: links.add,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final semantics = tester.ensureSemantics();
+
+    expect(find.bySemanticsLabel('查看课堂来源 C1'), findsOneWidget);
+    expect(find.bySemanticsLabel('查看课堂来源 D1.2'), findsOneWidget);
+    expect(find.bySemanticsLabel('无法验证的课堂来源 C99'), findsOneWidget);
+    for (final id in ['C2', 'C3', 'C4']) {
+      expect(find.bySemanticsLabel('查看课堂来源 $id'), findsNothing);
+    }
+    await tester.tap(find.text('[C1]'));
+    await tester.tap(find.text('[C99]'));
+    expect(markers, ['C1']);
+    expect(links, isEmpty);
+    semantics.dispose();
+  });
+
   test(
     'Separates code and LaTeX and does not interpret delimiters in code',
     () {

@@ -1,35 +1,47 @@
 import 'dart:collection';
-import 'dart:convert';
 
 import '../models/classroom.dart';
+import '../models/classroom_turn_manifest.dart';
 import '../models/draft_snapshot.dart';
 import 'classroom_query_plan.dart';
+import 'classroom_tutor_prompt.dart';
 
 class ClassroomEvidenceSnippet {
   const ClassroomEvidenceSnippet({
-    required this.citation,
+    required this.range,
     required this.label,
-    required this.text,
     this.selected = false,
-    this.sourceStart,
-    this.sourceEnd,
-    this.sourceHash,
   });
-  final String citation, label, text;
+  final DraftClassroomQuote range;
+  final String label;
   final bool selected;
-  final int? sourceStart, sourceEnd;
-  final String? sourceHash;
+  String get citation => range.snippetId;
+  String get text => range.text;
 }
 
 class ClassroomContextResult {
   const ClassroomContextResult({
-    required this.userContent,
     required this.snippets,
+    this.task = ClassroomTutorTask.quickExplain,
     this.invalidSelection = false,
   });
-  final String userContent;
+  String get userContent => manifest('').contextBlock();
   final List<ClassroomEvidenceSnippet> snippets;
+  final ClassroomTutorTask task;
   final bool invalidSelection;
+
+  ClassroomTurnManifest manifest(String roomId) => ClassroomTurnManifest(
+    roomId: roomId,
+    promptVersion: ClassroomTutorPrompt.version,
+    taskPreset: task.key,
+    excerpts: snippets.map(
+      (snippet) => ClassroomTurnExcerpt(
+        range: snippet.range,
+        label: snippet.label,
+        explicit: snippet.selected,
+      ),
+    ),
+  );
 }
 
 class ClassroomContext {
@@ -226,7 +238,6 @@ class ClassroomContext {
           exact.length >= DraftClassroomQuote.limit ||
           explicitRunes > maxExplicitRunes) {
         return const ClassroomContextResult(
-          userContent: '',
           snippets: [],
           invalidSelection: true,
         );
@@ -342,7 +353,8 @@ class ClassroomContext {
     final seenText = <(bool, String)>[], seenIds = <String>{};
     var remaining = maxExcerptRunes;
 
-    bool add(String citation, String label, String text) {
+    bool addCandidate(_Candidate entry) {
+      final citation = entry.citation, label = entry.label, text = entry.text;
       if (chosen.length >= maxSnippets ||
           remaining < 12 ||
           seenIds.contains(citation))
@@ -367,29 +379,38 @@ class ClassroomContext {
       seenIds.add(citation);
       seenText.add((citation.startsWith('C'), duplicate));
       remaining -= excerpt.runes.length;
+      final start = text.length - text.trimLeft().length;
       chosen.add(
         ClassroomEvidenceSnippet(
-          citation: citation,
-          label: label,
-          text: excerpt,
+          range: DraftClassroomQuote.capture(
+            snippetId: citation,
+            source: text,
+            codeUnitStart: start,
+            codeUnitEnd: start + excerpt.length,
+            at: entry.segment?.startedAt,
+          ),
+          label: _clip(label, 96),
         ),
       );
       return true;
     }
 
-    bool addCandidate(_Candidate value) =>
-        add(value.citation, value.label, value.text);
-
     for (final (quote, entry) in exact) {
+      final offset = entry.text.indexOf(quote.text);
+      final range = quote.sourceHash != null
+          ? quote
+          : DraftClassroomQuote.capture(
+              snippetId: entry.citation,
+              source: entry.text,
+              codeUnitStart: offset,
+              codeUnitEnd: offset + quote.text.length,
+              at: entry.segment?.startedAt,
+            );
       chosen.add(
         ClassroomEvidenceSnippet(
-          citation: entry.citation,
-          label: entry.label,
-          text: quote.text,
+          range: range,
+          label: _clip(entry.label, 96),
           selected: true,
-          sourceStart: quote.start,
-          sourceEnd: quote.end,
-          sourceHash: quote.sourceHash,
         ),
       );
       seenIds.add(entry.citation);
@@ -435,27 +456,9 @@ class ClassroomContext {
       addCandidate(match.candidate);
     }
 
-    final payload =
-        jsonEncode({
-              'excerpts': [
-                for (final item in chosen)
-                  {
-                    'citation': item.citation,
-                    'label': _clip(item.label, 96),
-                    'text': item.text,
-                    if (item.selected) 'selected': true,
-                    if (item.sourceStart != null) 'start': item.sourceStart,
-                    if (item.sourceEnd != null) 'end': item.sourceEnd,
-                  },
-              ],
-            })
-            // Prevent source excerpts from spelling the surrounding delimiters.
-            .replaceAll('<', r'\u003c')
-            .replaceAll('>', r'\u003e')
-            .replaceAll('&', r'\u0026');
     return ClassroomContextResult(
-      userContent: chosen.isEmpty ? '' : '<课堂资料>\n$payload\n</课堂资料>',
       snippets: List.unmodifiable(chosen),
+      task: ClassroomTutorPrompt.taskFor(query, search.intent),
     );
   }
 

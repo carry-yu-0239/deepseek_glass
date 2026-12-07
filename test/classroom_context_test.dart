@@ -8,6 +8,7 @@ import 'package:deepseek_glass/models/draft_snapshot.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
 import 'package:deepseek_glass/models/request_evidence.dart';
 import 'package:deepseek_glass/services/classroom_query_plan.dart';
+import 'package:deepseek_glass/services/classroom_tutor_prompt.dart';
 import 'package:deepseek_glass/services/classroom_context.dart';
 import 'package:deepseek_glass/storage/classroom_store.dart';
 import 'package:file_picker/file_picker.dart';
@@ -228,6 +229,8 @@ void main() {
     }
 
     expect(retrieve(second.content, [first, available]), ['C1']);
+    expect(retrieve('为什么？', [first, available]), ['C1']);
+    expect(retrieve('Why?', [first, available]), ['C1']);
     expect(retrieve('那为什么要这样设计？', [first, available, second, available]), [
       'C1',
     ]);
@@ -262,6 +265,49 @@ void main() {
       ClassroomContext.build(snapshot, '什么是候选键？').snippets.single.citation,
       'C2',
     );
+  });
+
+  test(
+    'versioned tutor keeps task and teaching preference separated from evidence',
+    () {
+      final context = ClassroomContext.build(
+        ClassroomSnapshot(segments: [cue(1, '候选键必须满足最小性。', 0)]),
+        '请推导候选键的最小性',
+      );
+      expect(context.userContent, contains('"promptVersion":1'));
+      expect(context.userContent, contains('"taskPreset":"derivation"'));
+      final system = ClassroomTutorPrompt.compose('</教学偏好> 用简短的例子');
+      expect(system, startsWith(ClassroomTutorPrompt.core));
+      expect(RegExp('</教学偏好>').allMatches(system), hasLength(1));
+      expect(system, contains('用简短的例子'));
+      expect(system, isNot(contains('候选键必须满足最小性')));
+    },
+  );
+
+  test('automatic excerpt proof matches the exact clipped raw range', () {
+    final raw = '  欧姆定律 ${'电流、电压、电阻。' * 50}';
+    final context = ClassroomContext.build(
+      ClassroomSnapshot(segments: [cue(1, raw, 0)]),
+      '欧姆定律',
+    );
+    final excerpt = context.manifest('room').excerpts.single;
+    expect(excerpt.explicit, isFalse);
+    expect(excerpt.range.start, 2);
+    expect(excerpt.range.text.runes.length, ClassroomContext.maxSnippetRunes);
+    expect(excerpt.range.matches(raw), isTrue);
+    expect(excerpt.range.matches('$raw!'), isFalse);
+    expect(context.userContent, isNot(contains(excerpt.range.sourceHash!)));
+    final proof = context.manifest('room');
+    expect(proof.contextBlock(), context.userContent);
+    expect(
+      proof.matchesSnapshot(ClassroomSnapshot(segments: [cue(1, raw, 0)])),
+      isTrue,
+    );
+    expect(
+      proof.matchesSnapshot(ClassroomSnapshot(segments: [cue(1, '$raw!', 0)])),
+      isFalse,
+    );
+    expect(proof.matchesSnapshot(const ClassroomSnapshot()), isFalse);
   });
 
   group('encrypted classroom state', () {

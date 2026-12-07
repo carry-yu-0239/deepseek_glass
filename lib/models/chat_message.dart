@@ -4,6 +4,7 @@ import 'package:uuid/uuid.dart';
 
 import 'classroom.dart';
 import 'classroom_coverage.dart';
+import 'classroom_turn_manifest.dart';
 import 'context_manifest.dart';
 import 'draft_snapshot.dart';
 import 'generation_settings.dart';
@@ -39,6 +40,7 @@ class ChatMessage {
     this.classroomInput,
     Iterable<DraftClassroomQuote> classroomQuotes = const [],
     this.classroomCoverage,
+    this.classroomManifest,
     this.workspaceSourceRevoked = false,
     this.isolatedFromClassroom = false,
     Map<String, String>? attachmentImages,
@@ -82,6 +84,7 @@ class ChatMessage {
   final ClassroomEvidenceBinding? classroomInput;
   final List<DraftClassroomQuote> classroomQuotes;
   final ClassroomCoverage? classroomCoverage;
+  final ClassroomTurnManifest? classroomManifest;
   final bool workspaceSourceRevoked;
 
   /// The client prepared this ordinary turn with a classroom-safe history.
@@ -149,6 +152,8 @@ class ChatMessage {
     if (classroomInput case final input?) 'classroomInput': input.toJson(),
     if (classroomQuotes.isNotEmpty)
       'classroomQuotes': [for (final quote in classroomQuotes) quote.toJson()],
+    if (classroomManifest case final value?)
+      'classroomManifest': value.toJson(),
     if (classroomCoverage case final value?)
       'classroomCoverage': value.toJson(),
     if (workspaceSourceRevoked) 'workspaceSourceRevoked': true,
@@ -190,6 +195,9 @@ class ChatMessage {
           : null,
       requestEvidence: json['requestEvidence'] is Map
           ? RequestEvidence.fromJson(json['requestEvidence'] as Map)
+          : null,
+      classroomManifest: json['classroomManifest'] is Map
+          ? ClassroomTurnManifest.fromJson(json['classroomManifest'] as Map)
           : null,
       classroomCoverage: json['classroomCoverage'] is Map
           ? ClassroomCoverage.fromJson(json['classroomCoverage'] as Map)

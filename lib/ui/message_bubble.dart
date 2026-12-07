@@ -243,21 +243,28 @@ class MessageBubbleState extends State<MessageBubble> {
                   when proof.citations.isNotEmpty) ...[
                 const SizedBox(height: 8),
                 const Text('本轮课堂资料'),
-                Wrap(
-                  spacing: 6,
-                  runSpacing: 6,
-                  children: [
-                    for (final id in proof.citations)
-                      GlassChip(
-                        label: '[$id]',
-                        glass: prism.LiquidGlassStyle.pill(widget.scheme),
-                        onTap: widget.onClassroomCitation == null
-                            ? null
-                            : () =>
-                                  widget.onClassroomCitation!(id, proof, null),
+                if (message.classroomManifest case final manifest?
+                    when manifest.roomId == proof.classroomId) ...[
+                  for (final excerpt in manifest.excerpts)
+                    if (proof.citations.contains(excerpt.range.snippetId))
+                      ElasticControl(
+                        child: prism.TextButton(
+                          onPressed: widget.onClassroomCitation == null
+                              ? null
+                              : () => widget.onClassroomCitation!(
+                                  excerpt.range.snippetId,
+                                  proof,
+                                  excerpt.range,
+                                ),
+                          child: Text(
+                            '[${excerpt.range.snippetId}] ${excerpt.label}',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
                       ),
-                  ],
-                ),
+                ] else
+                  Text(proof.citations.map((id) => '[$id]').join('  ')),
               ],
               if (message.classroomCoverage case final coverage?) ...[
                 const SizedBox(height: 8),
@@ -417,6 +424,16 @@ class MessageBubbleState extends State<MessageBubble> {
     final thought = _showThinking && hasThought
         ? (_joinedThought ??= _thoughts.join('\n\n'))
         : '';
+    final classroom = message.requestEvidence?.classroom;
+    final manifest = message.classroomManifest;
+    final classroomMarkers = classroom == null
+        ? null
+        : (manifest != null &&
+                  manifest.roomId == classroom.classroomId &&
+                  classroom.citations.length == manifest.citations.length &&
+                  manifest.citations.containsAll(classroom.citations)
+              ? classroom.citations
+              : const <String>{});
     final sources = _sources;
     return Padding(
       padding: const EdgeInsets.only(bottom: 23),
@@ -500,6 +517,23 @@ class MessageBubbleState extends State<MessageBubble> {
               scheme: scheme,
               streaming: generating,
               onOpen: _open,
+              classroomMarkers: classroomMarkers,
+              onClassroomMarker: (id) {
+                if (classroom == null ||
+                    manifest == null ||
+                    !classroom.citations.contains(id) ||
+                    manifest.roomId != classroom.classroomId)
+                  return;
+                final excerpt = manifest.excerpts
+                    .where((item) => item.range.snippetId == id)
+                    .firstOrNull;
+                if (excerpt != null)
+                  widget.onClassroomCitation?.call(
+                    id,
+                    classroom,
+                    excerpt.range,
+                  );
+              },
             ),
           if (sources.isNotEmpty) ...[
             const SizedBox(height: 8),
