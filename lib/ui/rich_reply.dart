@@ -363,6 +363,9 @@ class RichReply extends StatefulWidget {
     this.classroomMarkers,
     this.onClassroomMarker,
     this.webCitations = const [],
+    this.searchStart,
+    this.readingStart,
+    this.onReadingAnchor,
   });
 
   final String text;
@@ -373,6 +376,8 @@ class RichReply extends StatefulWidget {
   final Set<String>? classroomMarkers;
   final ValueChanged<String>? onClassroomMarker;
   final List<WebReplyCitation> webCitations;
+  final int? searchStart, readingStart;
+  final ValueChanged<int>? onReadingAnchor;
 
   @override
   State<RichReply> createState() => _RichReplyState();
@@ -390,6 +395,47 @@ class _RichReplyState extends State<RichReply> {
   List<ReplyPart> _parts = const [];
   Map<ReplyPart, Widget> _children = {};
   (double, TextStyle, prism.ColorScheme, bool, Set<String>?)? _renderTheme;
+
+  final _searchKey = GlobalKey();
+  (int, double, TextStyle)? _jumpedAnchor;
+  int? _readingPart(List<ReplyPart> parts) {
+    final start = widget.searchStart;
+    final normalized = start != null && start >= 0 && start < _shown.length
+        ? _shown.substring(0, start).replaceAll('\r\n', '\n').length
+        : widget.readingStart;
+    if (normalized == null || normalized < 0) return null;
+    final index = parts.lastIndexWhere((part) => part.offset <= normalized);
+    return index < 0 ? null : parts[index].offset;
+  }
+
+  Widget _decorateFound(bool found, Widget child) => !found
+      ? child
+      : widget.searchStart != null
+      ? _highlightSearch(child)
+      : KeyedSubtree(
+          key: _searchKey,
+          child: KeyedSubtree(
+            key: const ValueKey('reply-reading-block'),
+            child: child,
+          ),
+        );
+
+  Widget _highlightSearch(Widget child) => DecoratedBox(
+    key: _searchKey,
+    decoration: BoxDecoration(
+      border: Border(
+        left: BorderSide(
+          color: widget.scheme.primary.withValues(alpha: .62),
+          width: 2,
+        ),
+      ),
+    ),
+    child: Padding(
+      key: const ValueKey('active-history-reply-hit'),
+      padding: const EdgeInsetsDirectional.only(start: 6),
+      child: child,
+    ),
+  );
 
   final _outlineKeys = <int, GlobalKey>{};
   final _folded = <int>{};
@@ -425,6 +471,7 @@ class _RichReplyState extends State<RichReply> {
     if (!mounted) return;
     final index = _outline.indexOf(heading);
     if (index < 0) return;
+    widget.onReadingAnchor?.call(heading.offset);
     setState(() {
       _readingSection = index;
       _folded.remove(heading.offset);
@@ -602,6 +649,25 @@ class _RichReplyState extends State<RichReply> {
         builder: (context, size) {
           final width = size.hasBoundedWidth ? size.maxWidth : 420.0;
           final parts = _currentParts();
+          final searchPart = _readingPart(parts);
+          final anchorStamp = searchPart == null
+              ? null
+              : (searchPart, width, style);
+          if (anchorStamp != _jumpedAnchor) {
+            _jumpedAnchor = anchorStamp;
+            if (anchorStamp != null) {
+              WidgetsBinding.instance.addPostFrameCallback((_) async {
+                // The outer chat first places the message sliver at its
+                // center. Align the inner block after that correction.
+                await WidgetsBinding.instance.endOfFrame;
+                if (!mounted || anchorStamp != _jumpedAnchor) return;
+                final anchor = _searchKey.currentContext;
+                if (anchor != null) {
+                  unawaited(Scrollable.ensureVisible(anchor, alignment: .14));
+                }
+              });
+            }
+          }
           if (!identical(parts, _outlineSource)) {
             _outlineSource = parts;
             final found = widget.streaming || widget.reasoning
@@ -735,48 +801,51 @@ class _RichReplyState extends State<RichReply> {
                     ),
                   )
                 else
-                  _children[part] =
-                      previous[part] ??
-                      PrismPresence(
-                        key:
-                            _outlineKeys[part.offset] ??
-                            ValueKey((part.offset, part.kind)),
-                        token: part.offset,
-                        animateOnMount:
-                            widget.streaming && index >= parts.length - 3,
-                        child: switch (part.kind) {
-                          ReplyPartKind.markdown ||
-                          ReplyPartKind.table => _Prose(
-                            source: part.text,
-                            scheme: scheme,
-                            textStyle: style,
-                            width: width,
-                            onOpen: (url) => widget.onOpen(url),
-                            reasoning: reasoning,
-                            table: part.kind == ReplyPartKind.table,
-                            classroomMarkers: widget.classroomMarkers,
-                            onClassroomMarker: (id) =>
-                                widget.onClassroomMarker?.call(id),
-                          ),
-                          ReplyPartKind.equation => _DisplayMath(
-                            source: part.text,
-                            style: style,
-                            scheme: scheme,
-                          ),
-                          ReplyPartKind.code => _CodeBlock(
-                            part: part,
-                            scheme: scheme,
-                            reasoning: reasoning,
-                            rendersGraph:
-                                part.closed &&
-                                part.language.toLowerCase() == 'mermaid',
-                          ),
-                          ReplyPartKind.literal => Text(
-                            part.text,
-                            style: style,
-                          ),
-                        },
-                      ),
+                  _decorateFound(
+                    part.offset == searchPart,
+                    _children[part] =
+                        previous[part] ??
+                        PrismPresence(
+                          key:
+                              _outlineKeys[part.offset] ??
+                              ValueKey((part.offset, part.kind)),
+                          token: part.offset,
+                          animateOnMount:
+                              widget.streaming && index >= parts.length - 3,
+                          child: switch (part.kind) {
+                            ReplyPartKind.markdown ||
+                            ReplyPartKind.table => _Prose(
+                              source: part.text,
+                              scheme: scheme,
+                              textStyle: style,
+                              width: width,
+                              onOpen: (url) => widget.onOpen(url),
+                              reasoning: reasoning,
+                              table: part.kind == ReplyPartKind.table,
+                              classroomMarkers: widget.classroomMarkers,
+                              onClassroomMarker: (id) =>
+                                  widget.onClassroomMarker?.call(id),
+                            ),
+                            ReplyPartKind.equation => _DisplayMath(
+                              source: part.text,
+                              style: style,
+                              scheme: scheme,
+                            ),
+                            ReplyPartKind.code => _CodeBlock(
+                              part: part,
+                              scheme: scheme,
+                              reasoning: reasoning,
+                              rendersGraph:
+                                  part.closed &&
+                                  part.language.toLowerCase() == 'mermaid',
+                            ),
+                            ReplyPartKind.literal => Text(
+                              part.text,
+                              style: style,
+                            ),
+                          },
+                        ),
+                  ),
                 if (part.kind == ReplyPartKind.table && !reasoning)
                   Align(
                     alignment: AlignmentDirectional.centerEnd,

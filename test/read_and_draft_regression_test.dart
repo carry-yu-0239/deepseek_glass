@@ -1,5 +1,8 @@
 import 'package:deepseek_glass/main.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
+import 'package:deepseek_glass/models/draft_snapshot.dart';
+import 'package:deepseek_glass/models/reading_anchor.dart';
+import 'package:deepseek_glass/ui/rich_reply.dart';
 import 'package:deepseek_glass/storage/local_store.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -90,10 +93,140 @@ void main() {
       expect(latest, findsNothing);
     },
   );
+  testWidgets('history opens the matching bubble far from the latest message', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(1050, 800);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final chat = ChatSession(
+      id: 'long-search',
+      name: '学期笔记',
+      messages: [
+        for (var i = 0; i < 90; i++)
+          ChatMessage(
+            id: 'note-$i',
+            role: i == 18 ? 'assistant' : 'user',
+            content: switch (i) {
+              4 => '第一次提到范德蒙行列式。',
+              18 => '# 公式\n\n式子讨论。\n\n第二次提到范德蒙行列式。',
+              _ => '其他主题第 $i 轮。${'说明。' * (i % 5 + 4) * 22}',
+            },
+          ),
+      ],
+    );
+    await tester.pumpWidget(
+      buildGlassSeekApp(liquidGlass: null, store: _FixtureStore([chat])),
+    );
+    await tester.pumpAndSettle();
+    final search = find.descendant(
+      of: find.byType(prism.SearchField),
+      matching: find.byType(EditableText),
+    );
+    await tester.enterText(search, '范德蒙行列式');
+    await tester.pump(const Duration(milliseconds: 280));
+    await tester.pumpAndSettle();
+    final hit = find.byKey(const ValueKey(('history-hit', 'long-search')));
+    expect(
+      tester.widget<Text>(hit).textSpan!.toPlainText(),
+      contains('第二次提到范德蒙行列式'),
+    );
+    await tester.tap(hit);
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('active-history-reply-hit')),
+      findsOneWidget,
+    );
+    expect(find.text('2 / 2'), findsOneWidget);
+    final queryView = find.byKey(
+      const ValueKey(('chat-scroll', 'long-search')),
+    );
+    final centered = tester.widget<CustomScrollView>(queryView);
+    expect(centered.controller!.position.extentAfter, greaterThan(100));
+    await tester.tap(find.byKey(const ValueKey('chat-search-previous')));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('active-history-question-hit')),
+      findsOneWidget,
+    );
+    expect(find.text('1 / 2'), findsOneWidget);
+    await tester.tap(find.byKey(const ValueKey('chat-search-next')));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('active-history-reply-hit')),
+      findsOneWidget,
+    );
+    expect(tester.takeException(), isNull);
+  });
+  testWidgets(
+    'saved reading anchor restores the same answer block after resizing',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1050, 800);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final replyText =
+          '# 开头\n\n${'前面的长段落。\n\n' * 48}# 继续读这里\n\n${'后文长段落。\n\n' * 52}';
+      final reply = ChatMessage(
+        id: 'pinned-reply',
+        versionId: 'reply-v2',
+        role: 'assistant',
+        content: replyText,
+      );
+      final chat = ChatSession(
+        id: 'anchor-chat',
+        name: '课程笔记',
+        messages: [
+          for (var i = 0; i < 21; i++)
+            ChatMessage(role: 'user', content: '别的讨论 $i'),
+          reply,
+          for (var i = 0; i < 21; i++)
+            ChatMessage(role: 'user', content: '后来的讨论 $i'),
+        ],
+      );
+      final offset = replyText.indexOf('# 继续读这里');
+      final store = _FixtureStore(
+        [chat],
+        views: {
+          chat.id: DraftSnapshot.fromJson(
+            DraftSnapshot(
+              readingAnchor: ReadingAnchor(reply.id, reply.versionId, offset),
+            ).toJson(),
+          ),
+        },
+      );
+      await tester.pumpWidget(
+        buildGlassSeekApp(liquidGlass: null, store: store),
+      );
+      await tester.pumpAndSettle();
+      final answer = find.byKey(ValueKey((reply.id, reply.versionId)));
+      final viewport = find.byKey(
+        const ValueKey(('chat-scroll', 'anchor-chat')),
+      );
+      final scroll = tester.widget<ScrollView>(viewport);
+      expect(
+        answer,
+        findsOneWidget,
+        reason: '${scroll.runtimeType} ${scroll.controller?.position}',
+      );
+      expect(tester.widget<RichReply>(answer).readingStart, offset);
+      final marker = find.byKey(const ValueKey('reply-reading-block'));
+      expect(marker, findsOneWidget);
+      expect(tester.getTopLeft(marker).dy, inInclusiveRange(35, 420));
+      tester.view.physicalSize = const Size(680, 660);
+      await tester.pumpAndSettle();
+      expect(tester.getTopLeft(marker).dy, inInclusiveRange(35, 420));
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
 
 class _FixtureStore extends LocalStore {
-  _FixtureStore(this.sessions);
+  _FixtureStore(this.sessions, {this.views = const {}});
+  final Map<String, DraftSnapshot> views;
+  @override
+  Map<String, DraftSnapshot> get draftSnapshots => views;
   final List<ChatSession> sessions;
   @override
   Future<String?> readApiKey() async => null;

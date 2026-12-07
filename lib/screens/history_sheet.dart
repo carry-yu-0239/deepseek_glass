@@ -7,6 +7,7 @@ import 'package:prism_ui/icons/icons.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../models/chat_message.dart';
+import '../models/content_anchor.dart';
 import '../models/history_mutation.dart';
 import '../services/chat_export.dart';
 import '../ui/prism_motion.dart';
@@ -207,6 +208,7 @@ class HistorySheet extends StatefulWidget {
     required this.remove,
     this.onChanged,
     this.onSelect,
+    this.onSearchSelect,
     this.inline = false,
     this.readOnly = false,
     this.showHeading = true,
@@ -218,6 +220,7 @@ class HistorySheet extends StatefulWidget {
   final Future<void> Function(ChatSession session, HistoryMutation change)?
   onChanged;
   final ValueChanged<ChatSession>? onSelect;
+  final void Function(ChatSession, String, HistoryHit)? onSearchSelect;
   final bool inline, showHeading, readOnly;
   final Set<String> generatingSessionIds;
 
@@ -358,6 +361,9 @@ class HistorySheetState extends State<HistorySheet> {
       ];
     }
     final entries = _rows;
+    final pattern = _query.trim().isEmpty
+        ? null
+        : RegExp(RegExp.escape(_query.trim()), caseSensitive: false);
     return Column(
       mainAxisSize: widget.inline ? MainAxisSize.max : MainAxisSize.min,
       children: [
@@ -438,7 +444,19 @@ class HistorySheetState extends State<HistorySheet> {
               }
               final session = entry as ChatSession;
               final selected = session.id == widget.active.id;
-              final preview = _index.preview(session);
+              HistoryHit? hit;
+              if (pattern != null) {
+                for (final message in session.messages.reversed) {
+                  hit = HistoryHit.inMessage(
+                    message,
+                    pattern,
+                    limit: 1,
+                  ).firstOrNull;
+                  if (hit != null) break;
+                }
+              }
+              final preview = pattern == null ? _index.preview(session) : '';
+              final matched = hit;
               final timestamp = session.messages.lastOrNull?.createdAt;
               final generating = widget.generatingSessionIds.contains(
                 session.id,
@@ -451,6 +469,11 @@ class HistorySheetState extends State<HistorySheet> {
                 shape: prism.AppShape.md,
                 selected: selected,
                 onPressed: () {
+                  if (widget.onSearchSelect case final open?
+                      when matched != null) {
+                    open(session, _query, matched);
+                    return;
+                  }
                   final select = widget.onSelect;
                   if (select != null) {
                     select(session);
@@ -495,7 +518,29 @@ class HistorySheetState extends State<HistorySheet> {
                       ],
                     ],
                   ),
-                  subtitle: preview.isEmpty
+                  subtitle: matched != null
+                      ? Text.rich(
+                          key: ValueKey(('history-hit', session.id)),
+                          TextSpan(
+                            children: [
+                              TextSpan(text: matched.leading),
+                              TextSpan(
+                                text: matched.match,
+                                style: TextStyle(
+                                  color: scheme.primary,
+                                  backgroundColor: scheme.primary.withValues(
+                                    alpha: .14,
+                                  ),
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              TextSpan(text: matched.trailing),
+                            ],
+                          ),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        )
+                      : preview.isEmpty
                       ? null
                       : Text(
                           preview,
@@ -768,4 +813,119 @@ class _DialogContent extends StatelessWidget {
       ),
     ),
   );
+}
+
+class ConversationSearchSheet extends StatefulWidget {
+  const ConversationSearchSheet({super.key, required this.session});
+  final ChatSession session;
+
+  @override
+  State<ConversationSearchSheet> createState() =>
+      _ConversationSearchSheetState();
+}
+
+class _ConversationSearchSheetState extends State<ConversationSearchSheet> {
+  Timer? _queryTimer;
+  String _query = '';
+  List<HistoryHit> _hits = const [];
+  bool _working = false;
+
+  void _search(String value) {
+    _queryTimer?.cancel();
+    final next = value.trim();
+    setState(() {
+      _working = next.isNotEmpty;
+      if (!_working) {
+        _query = '';
+        _hits = const [];
+      }
+    });
+    if (next.isEmpty) return;
+    _queryTimer = Timer(const Duration(milliseconds: 220), () {
+      if (!mounted) return;
+      setState(() {
+        _query = next;
+        _hits = HistoryHit.inSession(widget.session, next);
+        _working = false;
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _queryTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = prism.Theme.of(context).colorScheme;
+    final height = (MediaQuery.sizeOf(context).height * .69)
+        .clamp(180, 560)
+        .toDouble();
+    return SizedBox(
+      height: height,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (prism.ScaffoldSurface.of(context).hasDragHandle)
+            const Center(child: prism.SheetDragHandle()),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 10),
+            child: Text('在对话中搜索', style: prism.AppTextStyle.title2.of(context)),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 15),
+            child: prism.SearchField(hintText: '查找消息或附件', onChanged: _search),
+          ),
+          const SizedBox(height: 8),
+          if (_working)
+            const Center(child: prism.ActivityIndicator(size: 17))
+          else if (_query.isNotEmpty && _hits.isEmpty)
+            const Padding(padding: EdgeInsets.all(16), child: Text('没有匹配的消息'))
+          else
+            Expanded(
+              child: ListView.builder(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                itemCount: _hits.length,
+                itemBuilder: (context, index) {
+                  final hit = _hits[index];
+                  return prism.PressSurface(
+                    fill: prism.Colors.transparent,
+                    shape: prism.AppShape.md,
+                    onPressed: () => Navigator.pop(context, (_query, hit)),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 12,
+                      ),
+                      child: Text.rich(
+                        TextSpan(
+                          children: [
+                            TextSpan(text: hit.leading),
+                            TextSpan(
+                              text: hit.match,
+                              style: TextStyle(
+                                color: scheme.primary,
+                                backgroundColor: scheme.primary.withValues(
+                                  alpha: .13,
+                                ),
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            TextSpan(text: hit.trailing),
+                          ],
+                        ),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }

@@ -2,6 +2,8 @@ import 'dart:convert';
 
 import 'package:cryptography/dart.dart';
 
+import 'reading_anchor.dart';
+
 /// A draft owns app-managed asset IDs, never a picker cache path.
 class DraftAttachment {
   const DraftAttachment({
@@ -148,6 +150,7 @@ class DraftSnapshot {
     DraftClassroomQuote? quote,
     Iterable<DraftClassroomQuote> quotes = const [],
     this.updatedAt,
+    this.readingAnchor,
   }) : attachments = List.unmodifiable(attachments),
        references = List.unmodifiable(references),
        quotes = List.unmodifiable([if (quote != null) quote, ...quotes]);
@@ -170,6 +173,7 @@ class DraftSnapshot {
               DraftClassroomQuote.fromJson,
             ),
       updatedAt: DateTime.tryParse(value['updatedAt'] as String? ?? ''),
+      readingAnchor: ReadingAnchor.fromJson(value['readingAnchor']),
     );
   }
 
@@ -178,12 +182,14 @@ class DraftSnapshot {
   final List<String> references;
   final List<DraftClassroomQuote> quotes;
   final DateTime? updatedAt;
+  final ReadingAnchor? readingAnchor;
 
   bool get isEmpty =>
       text.isEmpty &&
       attachments.isEmpty &&
       references.isEmpty &&
-      quotes.isEmpty;
+      quotes.isEmpty &&
+      readingAnchor == null;
 
   Map<String, Object?> toJson() => {
     'version': 2,
@@ -193,5 +199,6 @@ class DraftSnapshot {
     if (references.isNotEmpty) 'references': references,
     if (quotes.isNotEmpty) 'quotes': [for (final item in quotes) item.toJson()],
     if (updatedAt != null) 'updatedAt': updatedAt!.toUtc().toIso8601String(),
+    if (readingAnchor != null) 'readingAnchor': readingAnchor!.toJson(),
   };
 }

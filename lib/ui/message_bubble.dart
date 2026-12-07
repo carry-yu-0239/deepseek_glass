@@ -8,6 +8,7 @@ import 'package:prism_ui/icons/icons.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/chat_message.dart';
+import '../models/content_anchor.dart';
 import '../models/draft_snapshot.dart';
 import '../models/request_evidence.dart';
 import '../models/project_citation.dart';
@@ -22,6 +23,9 @@ class MessageBubble extends StatefulWidget {
   const MessageBubble({
     required this.message,
     required this.scheme,
+    this.historyHit,
+    this.readingStart,
+    this.onReadingAnchor,
     this.onRetry,
     this.onRetryOriginal,
     this.onContinue,
@@ -37,6 +41,9 @@ class MessageBubble extends StatefulWidget {
     this.onReuseAttachment,
   });
   final ChatMessage message;
+  final HistoryHit? historyHit;
+  final int? readingStart;
+  final ValueChanged<int>? onReadingAnchor;
   final prism.ColorScheme scheme;
   final VoidCallback? onRetry, onRetryOriginal, onContinue, onEdit, onSpeak;
   final ValueChanged<String>? onSelectVersion;
@@ -346,6 +353,34 @@ class MessageBubbleState extends State<MessageBubble> {
     super.dispose();
   }
 
+  Widget _questionText(BuildContext context, ChatMessage message) {
+    final scheme = widget.scheme;
+    final style = GlassAppearanceScope.of(context).applyReadingTypography(
+      prism.AppTextStyle.body.of(context).copyWith(color: scheme.onSurface),
+    );
+    final text = message.content;
+    final hit = widget.historyHit?.anchor;
+    if (hit == null || hit.attachment != null || !hit.matches(message)) {
+      return Text(text, style: style);
+    }
+    return Text.rich(
+      key: const ValueKey('active-history-question-hit'),
+      TextSpan(
+        children: [
+          TextSpan(text: text.substring(0, hit.start)),
+          TextSpan(
+            text: text.substring(hit.start, hit.end),
+            style: TextStyle(
+              backgroundColor: scheme.primary.withValues(alpha: .23),
+            ),
+          ),
+          TextSpan(text: text.substring(hit.end)),
+        ],
+      ),
+      style: style,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final current = widget.message;
@@ -390,15 +425,7 @@ class MessageBubbleState extends State<MessageBubble> {
                           horizontal: 15,
                           vertical: 11,
                         ),
-                        child: Text(
-                          message.content,
-                          style: GlassAppearanceScope.of(context)
-                              .applyReadingTypography(
-                                prism.AppTextStyle.body
-                                    .of(context)
-                                    .copyWith(color: scheme.onSurface),
-                              ),
-                        ),
+                        child: _questionText(context, message),
                       ),
                     ),
                   ),
@@ -560,6 +587,13 @@ class MessageBubbleState extends State<MessageBubble> {
               streaming: generating,
               onOpen: _open,
               webCitations: message.webCitations,
+              readingStart: isLatest ? widget.readingStart : null,
+              onReadingAnchor: isLatest ? widget.onReadingAnchor : null,
+              searchStart:
+                  widget.historyHit?.anchor.attachment == null &&
+                      widget.historyHit?.anchor.matches(message) == true
+                  ? widget.historyHit?.anchor.start
+                  : null,
               classroomMarkers: classroomMarkers,
               onClassroomMarker: (id) {
                 if (classroom == null ||

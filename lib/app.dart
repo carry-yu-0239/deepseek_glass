@@ -24,6 +24,9 @@ import 'api/context_compiler.dart';
 import 'api/request_history.dart';
 import 'api/request_policy.dart';
 import 'models/chat_message.dart';
+import 'models/content_anchor.dart';
+import 'models/reading_anchor.dart';
+import 'ui/chat_message_viewport.dart';
 import 'models/context_selection.dart';
 import 'models/context_manifest.dart';
 import 'screens/context_inspector_sheet.dart';
@@ -200,6 +203,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   final _scroll = ScrollController(keepScrollOffset: false);
   final _showLatest = ValueNotifier<bool>(false);
   final _nextContext = <String, Set<ContextSource>>{};
+  final _readingAnchors = <String, ReadingAnchor>{};
+  final _messageCenters = <String, String>{};
+  final _messageCenterRevisions = <String, int>{};
+  (String sessionId, List<HistoryHit> hits, int selected)? _chatSearch;
   final _readingOffsets = <String, double>{};
   final _dirtySessions = <String>{};
   Completer<void>? _historyMutationBarrier;
@@ -956,6 +963,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         _classroomQuotes.clear();
         _draftUpdatedAt.clear();
         _readingOffsets.clear();
+        _readingAnchors.clear();
+        _messageCenters.clear();
         if (saved.sessions.isNotEmpty) {
           _sessions
             ..clear()
@@ -992,13 +1001,17 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           if (draft.references.isNotEmpty) {
             _restoredReferenceIds[session.id] = draft.references;
           }
+          if (draft.readingAnchor case final anchor?)
+            _readingAnchors[session.id] = anchor;
           if (draft.quotes.isNotEmpty)
             _classroomQuotes[session.id] = draft.quotes;
         }
         _resolveRestoredReferences();
         _files.addAll(_drafts[_activeSession.id]?.files ?? const []);
         _readingOffsets.addAll(_store.readingOffsets);
-        _pendingOffset = _readingOffsets[_activeSession.id];
+        _pendingOffset = _restoreReadingCenter(_activeSession)
+            ? 0
+            : _readingOffsets[_activeSession.id];
         _following = _pendingOffset == null;
         _showLatest.value = !_following;
         _restoringDraft = true;
@@ -1080,6 +1093,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       }.where((id) => !omitReferences.contains(id)),
       quotes: _classroomQuotes[id] ?? const [],
       updatedAt: _draftUpdatedAt[id],
+      readingAnchor: _readingAnchors[id],
     );
   }
 
@@ -4105,8 +4119,17 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         notice.direction == ScrollDirection.forward) {
       _following = false;
     }
+    if (notice is ScrollUpdateNotification &&
+        notice.dragDetails != null &&
+        _readingAnchors.remove(_activeSession.id) != null) {
+      _readingSaveTimer?.cancel();
+      _readingSaveTimer = Timer(const Duration(milliseconds: 450), () {
+        if (mounted && _canNavigate) unawaited(_saveSafely());
+      });
+    }
     if (notice is ScrollUpdateNotification || notice is ScrollEndNotification) {
-      if (notice.metrics.extentAfter < 1 &&
+      if (!_readingAnchors.containsKey(_activeSession.id) &&
+          notice.metrics.extentAfter < 1 &&
           (notice is ScrollEndNotification ||
               notice is ScrollUpdateNotification &&
                   (notice.scrollDelta ?? 0) > 0)) {
@@ -4121,12 +4144,13 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   void _saveReadingOffset() {
     final id = _activeSession.id;
     final previous = _readingOffsets[id];
+    final removedAnchor = _following && _readingAnchors.remove(id) != null;
     if (_following) {
       _readingOffsets.remove(id);
     } else if (_scroll.hasClients && _pendingOffset == null) {
       _readingOffsets[id] = _scroll.offset;
     }
-    if (_readingOffsets[id] == previous) return;
+    if (_readingOffsets[id] == previous && !removedAnchor) return;
     _readingSaveTimer?.cancel();
     _readingSaveTimer = Timer(const Duration(milliseconds: 450), () {
       if (mounted && _canNavigate) unawaited(_saveSafely());
@@ -4255,7 +4279,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         _readingOffsets.remove(_activeSession.id);
       }
     }
-    _pendingOffset = _readingOffsets[session.id];
+    _pendingOffset = _restoreReadingCenter(session)
+        ? 0
+        : _readingOffsets[session.id];
     _following = _pendingOffset == null;
     _showLatest.value = !_following;
     final draft = _drafts[session.id];
@@ -4435,6 +4461,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       _drafts.remove(session.id);
       _referenceDrafts.remove(session.id);
       _readingOffsets.remove(session.id);
+      _messageCenters.remove(session.id);
+      _readingAnchors.remove(session.id);
+      _messageCenterRevisions.remove(session.id);
+      if (_chatSearch?.$1 == session.id) _chatSearch = null;
       _dirtySessions.remove(session.id);
       if (next != null && existing == null) _sessions.insert(0, next);
       if (next != null && isCurrentSession(session)) {
@@ -4545,6 +4575,154 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     }
   }
 
+  bool _restoreReadingCenter(ChatSession owner) {
+    final anchor = _readingAnchors[owner.id];
+    if (anchor == null ||
+        !owner.messages.any(
+          (message) =>
+              message.id == anchor.messageId &&
+              message.versionId == anchor.revision &&
+              anchor.offset < message.content.replaceAll('\r\n', '\n').length,
+        )) {
+      _readingAnchors.remove(owner.id);
+      return false;
+    }
+    _messageCenters[owner.id] = anchor.messageId;
+    return true;
+  }
+
+  void _rememberReadingAnchor(
+    ChatSession owner,
+    ChatMessage reply,
+    int offset,
+  ) {
+    if (!isCurrentSession(owner) || !owner.messages.contains(reply)) return;
+    _following = false;
+    _showLatest.value = true;
+    _readingAnchors[owner.id] = ReadingAnchor(
+      reply.id,
+      reply.versionId,
+      offset,
+    );
+    _readingSaveTimer?.cancel();
+    _readingSaveTimer = Timer(const Duration(milliseconds: 450), () {
+      if (mounted && _canNavigate) unawaited(_saveSafely());
+    });
+  }
+
+  int? get _centerMessageIndex {
+    final id = _messageCenters[_activeSession.id];
+    if (id == null) return null;
+    final index = _messages.indexWhere((message) => message.id == id);
+    return index < 0 ? null : index;
+  }
+
+  Future<void> _searchConversation() async {
+    if (!_canNavigate || _messages.isEmpty) return;
+    final owner = _activeSession;
+    _endComposerEditing();
+    final selected = await prism.showFormSheet<(String, HistoryHit)>(
+      context: context,
+      builder: (_) => ConversationSearchSheet(session: owner),
+    );
+    if (!mounted || selected == null || !isCurrentSession(owner)) return;
+    _openHistoryHit(owner, selected.$1, selected.$2);
+  }
+
+  void _openHistoryHit(ChatSession session, String query, HistoryHit chosen) {
+    if (!_canNavigate) return;
+    FocusManager.instance.primaryFocus?.unfocus();
+    final hits = HistoryHit.inSession(session, query);
+    final select = hits.indexWhere(
+      (hit) =>
+          hit.anchor.messageId == chosen.anchor.messageId &&
+          hit.anchor.revision == chosen.anchor.revision &&
+          hit.anchor.attachment == chosen.anchor.attachment &&
+          hit.anchor.start == chosen.anchor.start,
+    );
+    _activate(session);
+    if (!isCurrentSession(session)) return;
+    _showConversation();
+    if (select >= 0) _moveSearchHit(hits, select);
+  }
+
+  void _moveSearchHit(List<HistoryHit> hits, int index) {
+    final anchor = hits[index].anchor;
+    final message = _messages.where(anchor.matches).firstOrNull;
+    if (message == null) return;
+    if (anchor.attachment == null && message.content.isNotEmpty) {
+      _rememberReadingAnchor(
+        _activeSession,
+        message,
+        message.content
+            .substring(0, anchor.start)
+            .replaceAll('\r\n', '\n')
+            .length,
+      );
+    } else {
+      _readingAnchors.remove(_activeSession.id);
+    }
+    setState(() {
+      _chatSearch = (_activeSession.id, hits, index);
+      _messageCenters[_activeSession.id] = anchor.messageId;
+      _messageCenterRevisions.update(
+        _activeSession.id,
+        (value) => value + 1,
+        ifAbsent: () => 1,
+      );
+      _readingOffsets.remove(_activeSession.id);
+      _following = false;
+      _pendingOffset = 0;
+    });
+    _showLatest.value = true;
+    _scheduleFollow();
+  }
+
+  HistoryHit? _searchHitFor(ChatMessage message) {
+    final search = _chatSearch;
+    if (search == null || search.$1 != _activeSession.id) return null;
+    final hit = search.$2[search.$3];
+    return hit.anchor.matches(message) ? hit : null;
+  }
+
+  Widget _searchNavigation() {
+    final search = _chatSearch;
+    if (search == null || search.$1 != _activeSession.id) {
+      return const SizedBox.shrink();
+    }
+    final (_, hits, index) = search;
+    return GlassToolGroup(
+      children: [
+        prism.IconButton(
+          key: const ValueKey('chat-search-previous'),
+          tooltip: '上一个匹配',
+          icon: const GlyphIcon(Glyphs.chevronBack),
+          onPressed: index > 0 ? () => _moveSearchHit(hits, index - 1) : null,
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 4),
+          child: Text(
+            '${index + 1} / ${hits.length}',
+            semanticsLabel: '第 ${index + 1} 个，共 ${hits.length} 个匹配',
+          ),
+        ),
+        prism.IconButton(
+          key: const ValueKey('chat-search-next'),
+          tooltip: '下一个匹配',
+          icon: const GlyphIcon(Glyphs.chevronForward),
+          onPressed: index + 1 < hits.length
+              ? () => _moveSearchHit(hits, index + 1)
+              : null,
+        ),
+        prism.IconButton(
+          tooltip: '关闭匹配定位',
+          icon: const GlyphIcon(Glyphs.close),
+          onPressed: () => setState(() => _chatSearch = null),
+        ),
+      ],
+    );
+  }
+
   HistorySheet _history({bool inline = false, bool showHeading = true}) =>
       HistorySheet(
         sessions: _workspaceSessions,
@@ -4555,6 +4733,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         onChanged: _storageReadOnly ? null : _historyChanged,
         readOnly: _storageReadOnly,
         inline: inline,
+        onSearchSelect: inline ? _openHistoryHit : null,
         onSelect: inline
             ? (session) {
                 if (_canNavigate) {
@@ -5006,6 +5185,12 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                   glyph: ChatGlyphs.thinking,
                                   onPressed: _showGenerationTasks,
                                 ),
+                                if (_messages.isNotEmpty)
+                                  prism.PopupMenuItem(
+                                    label: '在对话中搜索',
+                                    glyph: ChatGlyphs.context,
+                                    onPressed: _searchConversation,
+                                  ),
                                 prism.PopupMenuItem(
                                   label: '课堂模式',
                                   glyph: ChatGlyphs.reference,
@@ -5109,15 +5294,20 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                                       glass,
                                                     ),
                                                   )
-                                                : ListView.builder(
+                                                : ChatMessageViewport(
                                                     key: ValueKey((
+                                                      'chat-viewport',
+                                                      _activeSession.id,
+                                                      _messageCenterRevisions[_activeSession
+                                                          .id],
+                                                    )),
+                                                    scrollKey: ValueKey((
                                                       'chat-scroll',
                                                       _activeSession.id,
                                                     )),
                                                     controller: _scroll,
-                                                    keyboardDismissBehavior:
-                                                        ScrollViewKeyboardDismissBehavior
-                                                            .onDrag,
+                                                    centerIndex:
+                                                        _centerMessageIndex,
                                                     padding:
                                                         EdgeInsets.fromLTRB(
                                                           18,
@@ -5148,6 +5338,30 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                                             );
                                                         return MessageBubble(
                                                           message: message,
+                                                          historyHit:
+                                                              _searchHitFor(
+                                                                message,
+                                                              ),
+                                                          readingStart: switch (_readingAnchors[ownerSession
+                                                              .id]) {
+                                                            final ReadingAnchor
+                                                                mark
+                                                                when mark.messageId ==
+                                                                        message
+                                                                            .id &&
+                                                                    mark.revision ==
+                                                                        message
+                                                                            .versionId =>
+                                                              mark.offset,
+                                                            _ => null,
+                                                          },
+                                                          onReadingAnchor:
+                                                              (offset) =>
+                                                                  _rememberReadingAnchor(
+                                                                    ownerSession,
+                                                                    message,
+                                                                    offset,
+                                                                  ),
                                                           resolveSentAttachment:
                                                               (
                                                                 label,
@@ -5313,6 +5527,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                         ),
                                       ),
                                     ),
+                                  ),
+                                  Positioned(
+                                    bottom: _composerHeight + 16,
+                                    left: 18,
+                                    child: _searchNavigation(),
                                   ),
                                   Positioned(
                                     bottom: _composerHeight + 16,
