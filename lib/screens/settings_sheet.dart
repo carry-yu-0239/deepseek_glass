@@ -131,6 +131,91 @@ class _SettingsSheetState extends State<SettingsSheet> {
     _error = null;
   });
 
+  Future<void> _setRemotePredictions(bool enable) async {
+    if (_busy || _confirming) return;
+    if (enable) {
+      _confirming = true;
+      try {
+        final accepted = await prism.showFloatingDialog<bool>(
+          context: context,
+          child: Builder(
+            builder: (context) {
+              final scheme = prism.Theme.of(context).colorScheme;
+              return Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(18),
+                  child: SizedBox(
+                    width: 340,
+                    child: prism.LiquidGlass(
+                      style: prism.LiquidGlassStyle.alert(scheme),
+                      borderRadius: prism.AppRadius.xl,
+                      child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '启用远程提示词预测？',
+                              style: prism.AppTextStyle.headline.of(context),
+                            ),
+                            const SizedBox(height: 8),
+                            Text(
+                              '预测会将部分未发送草稿和最近一轮对话发给 DeepSeek，可能产生 API 用量。',
+                              style: prism.AppTextStyle.body.of(context),
+                            ),
+                            const SizedBox(height: 12),
+                            Align(
+                              alignment: AlignmentDirectional.centerEnd,
+                              child: Wrap(
+                                spacing: 6,
+                                runSpacing: 4,
+                                children: [
+                                  ElasticControl(
+                                    child: prism.TextButton(
+                                      onPressed: () =>
+                                          Navigator.pop(context, false),
+                                      child: const Text('取消'),
+                                    ),
+                                  ),
+                                  ElasticControl(
+                                    child: prism.FilledButton(
+                                      onPressed: () =>
+                                          Navigator.pop(context, true),
+                                      child: const Text('启用预测'),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              );
+            },
+          ),
+        );
+        if (accepted != true || !mounted) return;
+      } finally {
+        _confirming = false;
+      }
+    }
+    if (!mounted) return;
+    setState(() {
+      _draft = GenerationSettings.fromJson({
+        ..._draft.toJson(),
+        'predictions': enable,
+        'predictionDisclosure': enable
+            ? GenerationSettings.currentPredictionDisclosure
+            : 0,
+      });
+      _error = null;
+    });
+  }
+
   Future<void> _save() async {
     if (_busy || !_isDirty) return;
     final edited = _edited;
@@ -473,8 +558,8 @@ class _SettingsSheetState extends State<SettingsSheet> {
                           _toggle(
                             context,
                             '提示词预测',
-                            _draft.predictions,
-                            (value) => _change('predictions', value),
+                            _draft.remotePredictionsEnabled,
+                            _setRemotePredictions,
                           ),
                         ]),
                         const SizedBox(height: 10),

@@ -156,6 +156,10 @@ class DeepSeekClient {
       model: settings.model,
       startedAt: startedAt,
       reportedAt: startedAt,
+      measured: false,
+      purpose: prefix == null
+          ? DeepSeekUsagePurpose.chat
+          : DeepSeekUsagePurpose.continuation,
     );
     void updateUsage(Object? raw, {required bool complete}) {
       if (raw is! Map ||
@@ -250,7 +254,9 @@ class DeepSeekClient {
     String? eventName;
     String? stopReason;
     String? suggestedTitle;
+    var attempted = false;
     try {
+      attempted = true;
       final response = await _client.send(request).timeout(connectionTimeout);
       if (response.statusCode < 200 || response.statusCode >= 300) {
         final body = await response.stream.bytesToString().timeout(
@@ -411,6 +417,8 @@ class DeepSeekClient {
     } on http.ClientException {
       throw const DeepSeekFailure('网络连接已断开', kind: ReplyFailureKind.connection);
     } finally {
+      if (attempted && !usage.measured)
+        usageObserver?.call(DeepSeekUsage([usage]));
       timer.cancel();
       if (!deadline.isCompleted) deadline.complete();
     }

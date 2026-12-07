@@ -18,7 +18,11 @@ Widget _settings({
   required ValueChanged<GenerationSettings> onSave,
   Future<void> Function(GenerationSettings)? write,
   double scale = 1,
+  bool dialogs = false,
 }) => prism.PrismApp(
+  localizationsDelegates: dialogs
+      ? const [GlassLocalizationsDelegate()]
+      : const [],
   builder: (context, child) => MediaQuery(
     data: MediaQuery.of(
       context,
@@ -55,6 +59,54 @@ void _inOneToolbar() {
 }
 
 void main() {
+  test('previous prediction settings require a current disclosure receipt', () {
+    final legacy = GenerationSettings.fromJson({'predictions': true});
+    expect(legacy.predictions, isFalse);
+  });
+
+  testWidgets(
+    'enabling remote prediction requires explicit disclosure and save',
+    (tester) async {
+      _viewport(tester, const Size(650, 1050));
+      final saved = <GenerationSettings>[];
+      await tester.pumpWidget(
+        _settings(
+          onAppearance: () {},
+          onUsage: () {},
+          onSave: saved.add,
+          dialogs: true,
+        ),
+      );
+      await tester.pumpAndSettle();
+      final toggle = find.byWidgetPredicate(
+        (widget) => widget is prism.Switch && widget.semanticLabel == '提示词预测',
+      );
+      await tester.ensureVisible(toggle);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      expect(find.text('启用远程提示词预测？'), findsOneWidget);
+      expect(find.textContaining('未发送草稿'), findsOneWidget);
+      expect(find.textContaining('API 用量'), findsOneWidget);
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<prism.Switch>(toggle).value, isFalse);
+      expect(saved, isEmpty);
+      await tester.tap(toggle);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('启用预测'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<prism.Switch>(toggle).value, isTrue);
+      expect(saved, isEmpty);
+      await tester.tap(find.byKey(_save));
+      await tester.pumpAndSettle();
+      expect(saved.single.predictions, isTrue);
+      expect(
+        GenerationSettings.fromJson(saved.single.toJson()).predictions,
+        isTrue,
+      );
+    },
+  );
+
   testWidgets('text edits invalidate the saved status', (tester) async {
     _viewport(tester, const Size(650, 1050));
     final saved = <GenerationSettings>[];

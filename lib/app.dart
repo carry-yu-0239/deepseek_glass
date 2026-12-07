@@ -158,7 +158,15 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   bool _workspaceReady = false;
   bool _migratingProjects = false;
   late final _predictions =
-      widget.predictionFactory?.call() ?? PromptPredictionController();
+      (widget.predictionFactory?.call() ?? PromptPredictionController())
+        ..onUsage = _observeAuxiliaryUsage;
+
+  void _observeAuxiliaryUsage(DeepSeekUsageRecord record) {
+    if (!mounted || _storageUnavailable || _storageReadOnly) return;
+    _store.usageLedger = _store.usageLedger.plus(DeepSeekUsage([record]));
+    unawaited(_saveSafely());
+  }
+
   ChatProject? get _project => _workspace.project(_activeSession.projectId);
   bool _projectContextAvailable(ChatSession session) =>
       session.projectId == null ||
@@ -586,23 +594,31 @@ class _GlassSeekAppState extends State<GlassSeekApp>
 
   void _refreshPredictions() {
     if (!mounted) return;
+    final owner = _activeSession;
+    final key = _apiKey;
+    bool authorized() =>
+        mounted &&
+        isCurrentSession(owner) &&
+        key == _apiKey &&
+        _settings.remotePredictionsEnabled &&
+        !owner.classroomMode &&
+        _projectContextAvailable(owner) &&
+        _focus.hasFocus &&
+        _chatVisible &&
+        !_busy &&
+        !_uploading &&
+        _canNavigate &&
+        _activeMention(_input.value) == null &&
+        _attachmentCount == 0;
+    final enabled = authorized();
     _predictions.update(
-      apiKey: _apiKey,
-      history: _policyFor(
-        _activeSession,
-      ).safeHistory(classroomSafeHistory(_messages)),
+      apiKey: key,
+      history: enabled
+          ? _policyFor(owner).safeHistory(classroomSafeHistory(owner.messages))
+          : const [],
       draft: _input.text,
-      enabled:
-          _settings.predictions &&
-          !_activeSession.classroomMode &&
-          _projectContextAvailable(_activeSession) &&
-          _focus.hasFocus &&
-          _chatVisible &&
-          !_busy &&
-          !_uploading &&
-          _canNavigate &&
-          _activeMention(_input.value) == null &&
-          _attachmentCount == 0,
+      enabled: enabled,
+      canDispatch: authorized,
     );
   }
 
@@ -1038,6 +1054,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     onAppearance: () => showGlassAppearance(context),
     onUsage: _showUsage,
     onSave: (key, settings) async {
+      if (!settings.remotePredictionsEnabled)
+        _predictions.clear(discardCache: true);
       if (key != (_apiKey ?? '')) {
         if (key.isEmpty) {
           await _store.clearApiKey();
@@ -5481,7 +5499,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                           ),
                         )
                       else if (mention == null &&
-                          _settings.predictions &&
+                          _settings.remotePredictionsEnabled &&
                           !_activeSession.classroomMode &&
                           !_busy &&
                           !_recording &&

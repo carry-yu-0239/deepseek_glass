@@ -160,15 +160,40 @@ class _UsageSheetState extends State<UsageSheet> {
                       const Text('暂无用量记录')
                     else ...[
                       _line(context, '请求', _groupDigits(usage.requests)),
-                      _line(
-                        context,
-                        '总 Token',
-                        _groupDigits(usage.total),
-                        prominent: true,
-                      ),
-                      _line(context, '输入', _groupDigits(usage.input)),
-                      _line(context, '命中缓存', _groupDigits(usage.cachedInput)),
-                      _line(context, '输出', _groupDigits(usage.output)),
+                      for (final purpose in DeepSeekUsagePurpose.values)
+                        if (usage.forPurpose(purpose) case final category
+                            when category.requests > 0)
+                          _line(
+                            context,
+                            purpose.label,
+                            [
+                              '${_groupDigits(category.requests)} 次',
+                              if (category.unmeasured < category.requests)
+                                '${_groupDigits(category.total)} Token',
+                              if (category.unmeasured > 0)
+                                '${category.unmeasured} 次用量未知',
+                            ].join(' · '),
+                          ),
+                      if (usage.unmeasured > 0)
+                        _line(context, '未回传用量', _groupDigits(usage.unmeasured)),
+                      if (usage.unmeasured < usage.requests)
+                        _line(
+                          context,
+                          usage.unmeasured > 0 ? '已回传 Token' : '总 Token',
+                          _groupDigits(usage.total),
+                          prominent: true,
+                        ),
+                      if (usage.unmeasured < usage.requests) ...[
+                        _line(context, '输入', _groupDigits(usage.input)),
+                        _line(
+                          context,
+                          usage.records.any((item) => !item.priceBreakdownKnown)
+                              ? '命中缓存 · 已回传'
+                              : '命中缓存',
+                          _groupDigits(usage.cachedInput),
+                        ),
+                        _line(context, '输出', _groupDigits(usage.output)),
+                      ],
                       if (usage.thought > 0)
                         _line(context, '其中：思考', _groupDigits(usage.thought)),
                       if (usage.searches > 0)
@@ -183,8 +208,8 @@ class _UsageSheetState extends State<UsageSheet> {
                         ),
                       _line(
                         context,
-                        'Token 费用估算',
-                        _displayCost(usage.cost),
+                        usage.unmeasured > 0 ? '已回传费用估算' : 'Token 费用估算',
+                        _displayCost(usage.measuredOnly.cost),
                         prominent: true,
                       ),
                     ],

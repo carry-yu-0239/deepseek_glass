@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:deepseek_glass/models/chat_message.dart';
+import 'package:deepseek_glass/models/usage.dart';
 import 'package:deepseek_glass/services/prompt_prediction.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -71,6 +72,85 @@ void main() {
       ],
     ),
   ];
+
+  test(
+    'completions events classify real usage and leave missing amounts unknown',
+    () async {
+      final metering = <DeepSeekUsageRecord>[];
+      var calls = 0;
+      final client = PromptPredictionClient(
+        client: MockClient((_) async {
+          final response = _response('补全句。', plain: true);
+          final body = jsonDecode(utf8.decode(response.bodyBytes)) as Map;
+          if (calls++ == 0)
+            body['usage'] = {
+              'prompt_tokens': 120,
+              'prompt_cache_hit_tokens': 25,
+              'prompt_cache_miss_tokens': 95,
+              'completion_tokens': 7,
+            };
+          return http.Response.bytes(utf8.encode(jsonEncode(body)), 200);
+        }),
+      )..onUsage = metering.add;
+      addTearDown(client.close);
+      for (var i = 0; i < 2; i++) {
+        await client.suggest(
+          apiKey: 'fixture',
+          lastUser: '',
+          lastAssistant: '',
+          draft: '解释',
+        );
+      }
+      expect(metering, hasLength(2));
+      expect(metering.first.cachedInput, 25);
+      expect(metering.first.uncachedInput, 95);
+      expect(metering.first.output, 7);
+      expect(metering.first.complete, isTrue);
+      expect(metering.last.measured, isFalse);
+      expect(metering.last.cost, isNull);
+      final parts = DeepSeekUsage.fromJson(
+        DeepSeekUsage([...metering, metering.first]).toJson(),
+      ).forPurpose(DeepSeekUsagePurpose.prediction);
+      expect(parts.requests, 2);
+      expect(parts.unmeasured, 1);
+      expect(parts.total, 127);
+      expect(parts.cost, isNull);
+      expect(parts.measuredOnly.cost, isNotNull);
+    },
+  );
+
+  testWidgets(
+    'dispatch rechecks live consent; late optional output never displays',
+    (tester) async {
+      final remote = _QueuedPredictionClient();
+      final controller = PromptPredictionController(
+        client: remote,
+        debounce: const Duration(milliseconds: 50),
+        minimumInterval: Duration.zero,
+      );
+      addTearDown(controller.dispose);
+      var permitted = true;
+      void update(String draft) => controller.update(
+        apiKey: 'fixture',
+        history: history,
+        draft: draft,
+        enabled: true,
+        canDispatch: () => permitted,
+      );
+      update('不再外发');
+      permitted = false;
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(remote.requests, isEmpty);
+      permitted = true;
+      update('允许这一段');
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(remote.requests, hasLength(1));
+      permitted = false;
+      remote.requests.single.reply.complete(['不应显示']);
+      await tester.pump();
+      expect(controller.suggestions, isEmpty);
+    },
+  );
 
   test(
     'uses no-thinking Flash with bounded text and accepts legacy provider JSON',

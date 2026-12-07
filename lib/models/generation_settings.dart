@@ -13,6 +13,7 @@ class GenerationSettings {
     this.search = false,
     this.readLinks = true,
     this.predictions = false,
+    this.predictionDisclosureVersion = 0,
   });
 
   final String model;
@@ -23,6 +24,10 @@ class GenerationSettings {
   final double topP;
   final String system;
   final bool thinking, search, readLinks, predictions;
+  final int predictionDisclosureVersion;
+  static const currentPredictionDisclosure = 1;
+  bool get remotePredictionsEnabled =>
+      predictions && predictionDisclosureVersion == currentPredictionDisclosure;
 
   bool get isPro => model == 'deepseek-v4-pro';
 
@@ -37,7 +42,10 @@ class GenerationSettings {
     'thinking': thinking,
     'search': search,
     'readLinks': readLinks,
-    if (predictions) 'predictions': true,
+    if (remotePredictionsEnabled) ...{
+      'predictions': true,
+      'predictionDisclosure': predictionDisclosureVersion,
+    },
   };
 
   factory GenerationSettings.fromJson(Map<String, dynamic> json) {
@@ -69,7 +77,13 @@ class GenerationSettings {
       thinking: json['thinking'] != false,
       search: json['search'] == true,
       readLinks: json['readLinks'] != false,
-      predictions: json['predictions'] == true,
+      predictions:
+          json['predictions'] == true &&
+          json['predictionDisclosure'] == currentPredictionDisclosure,
+      predictionDisclosureVersion:
+          json['predictionDisclosure'] == currentPredictionDisclosure
+          ? currentPredictionDisclosure
+          : 0,
     );
   }
 
