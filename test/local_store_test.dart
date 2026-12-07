@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
+import 'package:deepseek_glass/models/draft_snapshot.dart';
 import 'package:deepseek_glass/models/generation_settings.dart';
 import 'package:deepseek_glass/models/usage.dart';
 import 'package:deepseek_glass/storage/local_store.dart';
@@ -230,22 +231,64 @@ void main() {
     },
   );
 
-  test('authenticated slot names reject replaced ciphertext', () async {
-    final store = LocalStore();
-    await store.saveSessions([
-      _CountingSession('one', 'first'),
-      _CountingSession('two', 'second'),
-    ], 'two');
+  test(
+    'damaged history slot is isolated without touching encrypted data',
+    () async {
+      final store = LocalStore();
+      await store.saveSessions([
+        _CountingSession('one', 'first'),
+        _CountingSession('two', 'second'),
+      ], 'one');
+      final prefs = await SharedPreferences.getInstance();
+      final slots = _slots(prefs);
+      await prefs.setString(slots.keys.first, slots.values.last);
+      final damaged = _slots(prefs);
+      final manifest = prefs.getString(_marker);
+      final key = await const FlutterSecureStorage().read(key: _key);
+
+      final recovered = LocalStore();
+      final healthy = await recovered.readSessions();
+      expect(healthy.sessions.map((s) => s.id), ['two']);
+      expect(healthy.activeId, 'two');
+      await expectLater(
+        recovered.saveSessions(healthy.sessions, 'two'),
+        throwsStateError,
+      );
+      // A new writer that has not read history must also refuse to replace it.
+      await expectLater(
+        LocalStore().saveSessions(healthy.sessions, 'two'),
+        throwsStateError,
+      );
+      expect(_slots(prefs), damaged);
+      expect(prefs.getString(_marker), manifest);
+      expect(await const FlutterSecureStorage().read(key: _key), key);
+    },
+  );
+
+  test('damaged draft view does not hide its healthy conversation', () async {
+    final store = LocalStore()..draftTexts = {'one': 'unfinished'};
+    await store.saveSessions([_CountingSession('one', 'hello')], 'one');
     final prefs = await SharedPreferences.getInstance();
     final slots = _slots(prefs);
-    await prefs.setString(slots.keys.first, slots.values.last);
-
+    final view = slots.keys.last;
+    final manifest = prefs.getString(_marker);
+    await prefs.setString(view, 'invalid draft slot');
+    final recovery = LocalStore();
+    final saved = await recovery.readSessions();
+    expect(saved.sessions.single.messages.single.content, 'hello');
+    expect(recovery.draftTexts, isEmpty);
+    expect(recovery.recoveryIssues.single.kind, LocalRecordKind.view);
+    expect(recovery.recoveryIssues.single.sessionId, 'one');
     await expectLater(
-      LocalStore().readSessions(),
-      throwsA(isA<SecretBoxAuthenticationError>()),
+      recovery.saveSessions(saved.sessions, 'one'),
+      throwsStateError,
     );
-    expect(prefs.getString(_marker), isNotNull);
-    expect(await const FlutterSecureStorage().read(key: _key), isNotNull);
+    expect(prefs.getString(_marker), manifest);
+    expect(prefs.getString(view), 'invalid draft slot');
+    await prefs.setString(view, slots[view]!);
+    await recovery.retryRecovery();
+    expect(recovery.recoveryIssues, isEmpty);
+    expect(recovery.draftTexts, {'one': 'unfinished'});
   });
 
   test(
@@ -289,6 +332,89 @@ void main() {
       expect(finalRestart.draftTexts, isEmpty);
       expect(finalRestart.readingOffsets, {'two': 78.0});
       expect(_slots(prefs), hasLength(2));
+    },
+  );
+
+  test('attachment-only and quote drafts survive reopen by session', () async {
+    final one = _CountingSession('one', 'first');
+    final two = _CountingSession('two', 'second');
+    final store = LocalStore()..draftTexts = {'two': 'legacy draft'};
+    await store.saveSessions([one, two], 'one');
+    final migrated = LocalStore();
+    await migrated.readSessions();
+    expect(migrated.draftSnapshots['two']?.text, 'legacy draft');
+
+    final old = DraftSnapshot(
+      attachments: const [
+        DraftAttachment(assetId: 'first', name: 'same.pdf', size: 8),
+        DraftAttachment(assetId: 'second', name: 'same.pdf', size: 8),
+      ],
+    );
+    final other = DraftSnapshot(
+      references: const ['workspace-ref'],
+      quote: DraftClassroomQuote(
+        snippetId: 'C13',
+        text: '引用原文',
+        at: DateTime.utc(2026, 12, 7),
+      ),
+      updatedAt: DateTime.utc(2026, 12, 7),
+    );
+    migrated.draftSnapshots = {'one': old, 'two': other};
+    await migrated.saveSessions([one, two], 'two');
+    final restart = LocalStore();
+    await restart.readSessions();
+    expect(restart.draftSnapshots['one']?.toJson(), old.toJson());
+    expect(restart.draftSnapshots['two']?.toJson(), other.toJson());
+    final prefs = await SharedPreferences.getInstance();
+    expect(_slots(prefs).values.join(), isNot(contains('same.pdf')));
+  });
+
+  test(
+    'failed draft manifest preserves the previously committed asset IDs',
+    () async {
+      final backend = _FailingPrefs();
+      SharedPreferencesStorePlatform.instance = backend;
+      final session = _CountingSession('one', 'history');
+      final attachments = [
+        const DraftAttachment(assetId: 'original', name: 'draft.pdf', size: 8),
+      ];
+      final original = DraftSnapshot(attachments: attachments);
+      attachments.clear();
+      final store = LocalStore()..draftSnapshots = {'one': original};
+      await store.saveSessions([session], 'one');
+
+      final replacement = DraftSnapshot(
+        attachments: const [
+          DraftAttachment(assetId: 'replacement', name: 'draft.pdf', size: 8),
+        ],
+      );
+      backend.failMarker = true;
+      store
+        ..dirtySessionIds = {}
+        ..draftSnapshots = {'one': replacement};
+      await expectLater(store.saveSessions([session], 'one'), throwsStateError);
+
+      final previous = LocalStore();
+      await previous.readSessions();
+      expect(
+        previous.draftSnapshots['one']?.attachments.single.assetId,
+        'original',
+      );
+
+      store.dirtySessionIds = {};
+      await store.saveSessions([session], 'one');
+      final recovered = LocalStore();
+      await recovered.readSessions();
+      expect(
+        recovered.draftSnapshots['one']?.attachments.single.assetId,
+        'replacement',
+      );
+
+      recovered.draftSnapshots = {};
+      await recovered.saveSessions([session], 'one');
+      final cleared = LocalStore();
+      await cleared.readSessions();
+      expect(cleared.draftSnapshots, isEmpty);
     },
   );
 
@@ -361,6 +487,50 @@ void main() {
       expect(recovered.readingOffsets, {'one': 50.0});
       expect(_slots(prefs), hasLength(2));
       expect(one.exports, 2);
+    },
+  );
+  test(
+    'failed explicit history mutation never reappears in a later checkpoint',
+    () async {
+      final backend = _FailingPrefs();
+      SharedPreferencesStorePlatform.instance = backend;
+      final store = LocalStore();
+      final one = _CountingSession('one', 'first');
+      final two = _CountingSession('two', 'second');
+      await store.saveSessions([one, two], 'one');
+      backend.failMarker = true;
+      store
+        ..dirtySessionIds = {}
+        ..draftTexts = {'two': 'retryable draft'};
+      await expectLater(
+        store.saveSessions([one, two], 'one'),
+        throwsStateError,
+      );
+
+      final staged = ChatSession(
+        id: 'one',
+        archived: true,
+        messages: one.messages,
+      );
+      backend.failMarker = true;
+      store
+        ..dirtySessionIds = {'one'}
+        ..keepFailedSave = false;
+      await expectLater(
+        store.saveSessions([staged, two], 'two'),
+        throwsStateError,
+      );
+      final afterFailure = await LocalStore().readSessions();
+      expect(afterFailure.activeId, 'one');
+      expect(afterFailure.sessions.first.archived, isFalse);
+
+      store.dirtySessionIds = {};
+      await store.saveSessions([one, two], 'one');
+      final reopened = LocalStore();
+      final afterCheckpoint = await reopened.readSessions();
+      expect(afterCheckpoint.activeId, 'one');
+      expect(afterCheckpoint.sessions.first.archived, isFalse);
+      expect(reopened.draftTexts, {'two': 'retryable draft'});
     },
   );
 }

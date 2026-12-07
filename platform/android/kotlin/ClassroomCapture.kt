@@ -18,7 +18,20 @@ internal class ClassroomCapture private constructor(
     private val directory: File,
     private val mic: AudioRecord,
     private val epochMs: Long,
+    private val spool: ClassroomSpool?,
+    private val owner: ClassroomSpool.Owner?,
 ) {
+    private var captureSeq = 0L
+    @Volatile private var capturedSamples = 0L
+    @Volatile private var sealedSamples = 0L
+
+    fun belongsTo(classroom: String): Boolean = owner?.classroomId == classroom
+    fun hasFinished(): Boolean = ended && done.count == 0L
+    fun fence(): Map<String, Any> = mapOf(
+        "captureEpoch" to (owner?.epoch ?: ""),
+        "sealedThrough" to sealedSamples,
+        "capturedThrough" to capturedSamples,
+    )
     private val lock = Any()
     private val completed = ArrayDeque<Map<String, Any>>()
     private val done = CountDownLatch(1)
@@ -33,10 +46,15 @@ internal class ClassroomCapture private constructor(
         try { mic.stop() } catch (_: IllegalStateException) {}
     }
 
-    fun take(): Map<String, Any> = synchronized(lock) {
-        val result = mapOf("chunks" to completed.toList(), "ended" to ended, "error" to error)
-        completed.clear()
-        result
+    fun take(): Map<String, Any> {
+        if (spool != null && owner != null) {
+            return mapOf("chunks" to spool.peek(owner.classroomId), "ended" to ended, "error" to error) + fence()
+        }
+        return synchronized(lock) {
+            val result = mapOf("chunks" to completed.toList(), "ended" to ended, "error" to error)
+            completed.clear()
+            result
+        }
     }
 
     fun flush(): Map<String, Any> {
@@ -51,13 +69,17 @@ internal class ClassroomCapture private constructor(
     fun finish(): Map<String, Any> {
         stop()
         if (!done.await(3, TimeUnit.SECONDS)) {
-            discard()
-            return mapOf("chunks" to emptyList<Any>(), "ended" to true, "error" to true)
+            if (spool == null) discard()
+            return take() + mapOf("ended" to true, "error" to true)
         }
         return take()
     }
 
     fun discard() {
+        if (spool != null) {
+            stop()
+            return
+        }
         synchronized(lock) {
             discarded = true
             for (chunk in completed) File(chunk.getValue("path") as String).delete()
@@ -78,8 +100,23 @@ internal class ClassroomCapture private constructor(
             val opened = wav ?: return
             opened.seek(0)
             opened.write(header(count))
+            if (spool != null) opened.fd.sync()
             opened.close()
             wav = null
+            if (spool != null && owner != null) {
+                if (count >= RATE * 2 / 2 && signal >= MIN_SIGNAL_SAMPLES) {
+                    spool.seal(owner, target, captureSeq++, (total - count) / 2L, total / 2L,
+                        epochMs + (total - count) * 1000 / (RATE * 2),
+                        epochMs + total * 1000 / (RATE * 2))
+                } else {
+                    target.delete()
+                }
+                sealedSamples = total / 2L
+                file = null
+                count = 0
+                signal = 0
+                return
+            }
             synchronized(lock) {
                 // Never transmit empty/no-signal chunks or retain an unbounded backlog.
                 if (!discarded && count >= RATE * 2 / 2 && signal >= MIN_SIGNAL_SAMPLES && completed.size < MAX_QUEUED) {
@@ -109,7 +146,8 @@ internal class ClassroomCapture private constructor(
                 val valid = read and 1.inv()
                 if (valid == 0) continue
                 if (wav == null) {
-                    val target = File.createTempFile("classroom-", ".wav", directory)
+                    val target = if (spool != null && owner != null) spool.newPart(owner)
+                        else File.createTempFile("classroom-", ".wav", directory)
                     file = target
                     wav = RandomAccessFile(target, "rw").also { it.write(ByteArray(44)) }
                 }
@@ -120,6 +158,7 @@ internal class ClassroomCapture private constructor(
                 }
                 count += valid
                 total += valid
+                capturedSamples = total / 2L
                 if (count == CHUNK_BYTES) finishChunk()
                 val flush = synchronized(lock) { flushRequest.also { flushRequest = null } }
                 if (flush != null) {
@@ -131,7 +170,7 @@ internal class ClassroomCapture private constructor(
             error = true
         } finally {
             try { wav?.close() } catch (_: IOException) {}
-            file?.delete()
+            file?.let { if (spool != null) spool.abandonUnregisteredPart(it) else it.delete() }
             stop()
             mic.release()
             synchronized(lock) {
@@ -150,7 +189,11 @@ internal class ClassroomCapture private constructor(
         private const val MAX_QUEUED = 4
 
         @SuppressLint("MissingPermission")
-        fun start(directory: File): ClassroomCapture {
+        fun start(
+            directory: File,
+            spool: ClassroomSpool? = null,
+            owner: ClassroomSpool.Owner? = null,
+        ): ClassroomCapture {
             val min = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             if (min <= 0) throw IOException("No recorder")
             val mic = AudioRecord(MediaRecorder.AudioSource.MIC, RATE, AudioFormat.CHANNEL_IN_MONO,
@@ -159,7 +202,7 @@ internal class ClassroomCapture private constructor(
                 if (mic.state != AudioRecord.STATE_INITIALIZED) throw IOException("No recorder")
                 mic.startRecording()
                 if (mic.recordingState != AudioRecord.RECORDSTATE_RECORDING) throw IOException("No microphone")
-                return ClassroomCapture(directory, mic, System.currentTimeMillis()).also { capture ->
+                return ClassroomCapture(directory, mic, System.currentTimeMillis(), spool, owner).also { capture ->
                     thread(name = "GlassSeek-classroom") { capture.writeChunks() }
                 }
             } catch (error: Exception) {

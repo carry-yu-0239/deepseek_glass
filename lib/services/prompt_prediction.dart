@@ -5,8 +5,10 @@ import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:uuid/uuid.dart';
 
 import '../models/chat_message.dart';
+import '../models/usage.dart';
 
 /// Generates suggestions only. The caller owns the composer and must insert
 /// suggestions on an explicit selection, never from this controller alone.
@@ -18,6 +20,8 @@ class PromptPredictionController extends ChangeNotifier {
   }) : _client = client ?? PromptPredictionClient();
 
   final PromptPredictionClient _client;
+  set onUsage(ValueChanged<DeepSeekUsageRecord>? observer) =>
+      _client.onUsage = observer;
   final Duration debounce, minimumInterval;
   final _networkClock = Stopwatch()..start();
   final _cache = LinkedHashMap<_PredictionInput, _Result>();
@@ -34,6 +38,7 @@ class PromptPredictionController extends ChangeNotifier {
   Duration? _lastSent;
   _PredictionInput? _input;
   String? _apiKey;
+  bool Function()? _canDispatch;
   var _generation = 0;
   var _disposed = false;
 
@@ -42,6 +47,7 @@ class PromptPredictionController extends ChangeNotifier {
     required List<ChatMessage> history,
     required String draft,
     bool enabled = false,
+    bool Function()? canDispatch,
   }) {
     if (_disposed) return;
     final key = apiKey?.trim();
@@ -51,6 +57,7 @@ class PromptPredictionController extends ChangeNotifier {
       _apiKey = key;
       clear();
     }
+    _canDispatch = canDispatch;
     final input = enabled && key != null && key.isNotEmpty
         ? _fromHistory(history, draft)
         : null;
@@ -90,6 +97,10 @@ class PromptPredictionController extends ChangeNotifier {
   ) async {
     _timer = null;
     if (_disposed || generation != _generation) return;
+    if (_canDispatch?.call() == false) {
+      clear(discardCache: true);
+      return;
+    }
     final abort = Completer<void>();
     _abort = abort;
     _lastSent = _networkClock.elapsed;
@@ -106,6 +117,10 @@ class PromptPredictionController extends ChangeNotifier {
       result = const [];
     }
     if (_disposed || generation != _generation) return;
+    if (_canDispatch?.call() == false) {
+      clear(discardCache: true);
+      return;
+    }
     _abort = null;
     _cache[input] = (items: result, at: _networkClock.elapsed);
     while (_cache.length > _maxCacheEntries) {
@@ -116,10 +131,12 @@ class PromptPredictionController extends ChangeNotifier {
 
   /// Dismiss suggestions and cancel pending/in-flight generation. The bounded
   /// cache is available for future inputs until the account changes.
-  void clear() {
+  void clear({bool discardCache = false}) {
     if (_disposed) return;
+    if (discardCache) _cache.clear();
     _cancelPending();
     _input = null;
+    _canDispatch = null;
     _draft = '';
     _publish(const []);
   }
@@ -196,6 +213,7 @@ class PromptPredictionClient {
 
   final http.Client _client;
   final Duration timeout;
+  ValueChanged<DeepSeekUsageRecord>? onUsage;
   bool _closed = false;
 
   static const _system =
@@ -264,6 +282,16 @@ class PromptPredictionClient {
             ],
           });
 
+    final startedAt = DateTime.now().toUtc();
+    final usage = DeepSeekUsageRecord(
+      id: const Uuid().v4(),
+      model: 'deepseek-flash',
+      startedAt: startedAt,
+      reportedAt: startedAt,
+      purpose: DeepSeekUsagePurpose.prediction,
+      measured: false,
+    );
+    Map<dynamic, dynamic>? measured;
     Future<List<String>> receive() async {
       final response = await _client.send(request);
       final body = BytesBuilder(copy: false);
@@ -282,7 +310,9 @@ class PromptPredictionClient {
       if (response.statusCode < 200 || response.statusCode >= 300)
         return const [];
       final value = jsonDecode(utf8.decode(body.takeBytes()));
-      if (value is! Map || value['choices'] is! List) return const [];
+      if (value is! Map) return const [];
+      if (value['usage'] case final Map report) measured = report;
+      if (value['choices'] is! List) return const [];
       final choices = value['choices'] as List;
       final first = choices.firstOrNull;
       if (first is! Map || first['finish_reason'] != 'stop') return const [];
@@ -306,6 +336,7 @@ class PromptPredictionClient {
     } finally {
       timer.cancel();
       cancel();
+      onUsage?.call(usage.withCompletions(measured, DateTime.now().toUtc()));
     }
   }
 

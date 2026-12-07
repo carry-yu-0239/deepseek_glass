@@ -78,6 +78,13 @@ jobs:
       - name: Apply native Android integrations
         run: python3 platform/android/apply_overlay.py
 
+      - name: Prepare searchable PDF font
+        run: |
+          python3 -m venv "$RUNNER_TEMP/glassseek-font"
+          "$RUNNER_TEMP/glassseek-font/bin/pip" install --disable-pip-version-check fonttools==4.61.1
+          "$RUNNER_TEMP/glassseek-font/bin/python" tool/prepare_pdf_font.py
+          test -s assets/pdf/document-sans.ttf
+
       - name: Install Flutter dependencies
         run: flutter pub get
 
@@ -89,6 +96,9 @@ jobs:
 
       - name: Build release APK
         run: flutter build apk --release
+
+      - name: Verify APK identity and signature
+        run: bash tool/verify_android_artifact.sh build/app/outputs/flutter-apk/app-release.apk
 
       - name: Generate SHA256 checksum
         run: |
@@ -102,6 +112,7 @@ jobs:
           path: |
             build/app/outputs/flutter-apk/app-release.apk
             build/app/outputs/flutter-apk/SHA256SUMS.txt
+            build/app/outputs/flutter-apk/SIGNING.txt
             pubspec.lock
           if-no-files-found: error
           retention-days: 30
@@ -114,7 +125,9 @@ jobs:
           tag_name: ${{ steps.release.outputs.tag }}
           target_commitish: ${{ github.sha }}
           generate_release_notes: true
+          body_path: build/app/outputs/flutter-apk/RELEASE_BODY.md
           fail_on_unmatched_files: true
           files: |
             build/app/outputs/flutter-apk/app-release.apk
             build/app/outputs/flutter-apk/SHA256SUMS.txt
+            build/app/outputs/flutter-apk/SIGNING.txt

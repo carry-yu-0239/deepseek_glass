@@ -4,6 +4,7 @@ import 'package:deepseek_glass/api/deepseek_client.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
 import 'package:deepseek_glass/models/generation_settings.dart';
 import 'package:deepseek_glass/models/usage.dart';
+import 'package:deepseek_glass/models/web_reply_citation.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -15,6 +16,73 @@ http.Response _eventStream(List<Map<String, dynamic>> events) => http.Response(
 );
 
 void main() {
+  test(
+    'keeps provider citations beside their streamed reply content',
+    () async {
+      final rows = <WebReplyCitation>[];
+      final transport = DeepSeekClient(
+        client: MockClient(
+          (_) async => _eventStream([
+            {
+              'type': 'content_block_start',
+              'index': 0,
+              'content_block': {'type': 'text', 'text': ''},
+            },
+            {
+              'type': 'content_block_delta',
+              'index': 0,
+              'delta': {'type': 'text_delta', 'text': '结论🧊。'},
+            },
+            {
+              'type': 'content_block_delta',
+              'index': 0,
+              'delta': {
+                'type': 'citations_delta',
+                'citation': {
+                  'url': 'https://example.com/source',
+                  'title': '原文',
+                },
+              },
+            },
+            {
+              'type': 'content_block_delta',
+              'index': 0,
+              'delta': {'type': 'text_delta', 'text': '\n\n另一个段落。'},
+            },
+            {
+              'type': 'content_block_delta',
+              'index': 0,
+              'delta': {
+                'type': 'citations_delta',
+                'citation': {'url': 'javascript:ignore', 'title': '拒绝'},
+              },
+            },
+            {'type': 'content_block_stop', 'index': 0},
+            {'type': 'message_stop'},
+          ]),
+        ),
+      )..onWebCitation = rows.add;
+      addTearDown(transport.close);
+      await transport
+          .streamReply(
+            apiKey: 'fixture',
+            history: [ChatMessage(role: 'user', content: '说明')],
+            thinking: false,
+            webSearch: true,
+          )
+          .join();
+      expect(rows.single.offset, '结论🧊。'.length);
+      final reply = ChatMessage(
+        role: 'assistant',
+        content: '结论🧊。\n\n另一个段落。',
+        webCitations: rows,
+      );
+      final restored = ChatMessage.fromJson(reply.toJson());
+      expect(restored.webCitations.single.url, 'https://example.com/source');
+      expect(restored.toApiJson().containsKey('webCitations'), isFalse);
+    },
+  );
+
   test(
     'uses integrated first-reply title and merges cumulative usage',
     () async {

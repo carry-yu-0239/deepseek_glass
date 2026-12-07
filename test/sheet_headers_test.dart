@@ -136,6 +136,9 @@ void main() {
     expect(tester.widget<prism.Switch>(toggle).value, isFalse);
     await tester.tap(toggle);
     await tester.pumpAndSettle();
+    expect(tester.widget<prism.Switch>(toggle).value, isFalse);
+    await tester.tap(find.text('启用预测'));
+    await tester.pumpAndSettle();
     expect(tester.widget<prism.Switch>(toggle).value, isTrue);
     expect((await LocalStore().readGenerationSettings()).predictions, isFalse);
     await tester.tap(find.text('保存'));

@@ -22,6 +22,31 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
+  test(
+    'clipboard paste checks media type and retires rejected cache files',
+    () async {
+      final calls = <MethodCall>[];
+      var valid = true;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        if (call.method != 'pasteClipboardImage') return null;
+        return {
+          'name': valid ? '截图.png' : '正文.pdf',
+          'path': '/clipboard-cache/content',
+          'size': 21,
+        };
+      });
+      expect(calls, isEmpty);
+      final image = await AndroidBridge.pasteClipboardImage();
+      expect(image?.name, '截图.png');
+      expect(calls.map((call) => call.method), ['pasteClipboardImage']);
+      valid = false;
+      expect(await AndroidBridge.pasteClipboardImage(), isNull);
+      expect(calls.last.method, 'releaseClipboardImage');
+      expect(calls.last.arguments, {'path': '/clipboard-cache/content'});
+    },
+  );
+
   test('cold intent drains and validates draft files', () async {
     messenger.setMockMethodCallHandler(channel, (call) async {
       if (call.method == 'takeOpenSession') return 'chat-4';

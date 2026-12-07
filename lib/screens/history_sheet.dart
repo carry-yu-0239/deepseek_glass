@@ -7,6 +7,9 @@ import 'package:prism_ui/icons/icons.dart';
 import 'package:share_plus/share_plus.dart';
 
 import '../models/chat_message.dart';
+import '../models/content_anchor.dart';
+import '../models/history_mutation.dart';
+import 'chat_export_sheet.dart';
 import '../services/chat_export.dart';
 import '../ui/prism_motion.dart';
 import '../ui/glass_controls.dart';
@@ -206,16 +209,25 @@ class HistorySheet extends StatefulWidget {
     required this.remove,
     this.onChanged,
     this.onSelect,
+    this.onSearchSelect,
+    this.captureExport,
+    this.captureImages,
     this.inline = false,
+    this.readOnly = false,
     this.showHeading = true,
     this.generatingSessionIds = const {},
   });
   final List<ChatSession> sessions;
   final ChatSession active;
   final Future<void> Function(ChatSession session) rename, remove;
-  final Future<void> Function(ChatSession session)? onChanged;
+  final Future<void> Function(ChatSession session, HistoryMutation change)?
+  onChanged;
   final ValueChanged<ChatSession>? onSelect;
-  final bool inline, showHeading;
+  final void Function(ChatSession, String, HistoryHit)? onSearchSelect;
+  final Future<ChatExportSnapshot?> Function(ChatSession)? captureExport;
+  final Future<ChatExportImages> Function(ChatSession, ChatExportSnapshot)?
+  captureImages;
+  final bool inline, showHeading, readOnly;
   final Set<String> generatingSessionIds;
 
   @override
@@ -265,22 +277,17 @@ class HistorySheetState extends State<HistorySheet> {
     return '${date.year}/${date.month}/${date.day}';
   }
 
-  Future<void> _toggle(ChatSession session, VoidCallback action) async {
+  Future<void> _toggle(ChatSession session, HistoryMutation change) async {
     if (_changingId != null) return;
     final changed = widget.onChanged;
     if (changed == null) return;
-    final previous = (session.pinned, session.favorite, session.archived);
     setState(() {
       _changingId = session.id;
       _notice = null;
-      action();
     });
     try {
-      await changed(session);
+      await changed(session, change);
     } catch (_) {
-      session.pinned = previous.$1;
-      session.favorite = previous.$2;
-      session.archived = previous.$3;
       if (mounted) setState(() => _notice = '无法保存对话');
     } finally {
       if (mounted) setState(() => _changingId = null);
@@ -288,9 +295,8 @@ class HistorySheetState extends State<HistorySheet> {
   }
 
   Future<void> _export(ChatSession session, ChatExportFormat format) async {
-    if (_sharingId != null) return;
-    // Snapshot while the tapped conversation and anchor are still current.
-    final source = ChatExportSnapshot.fromSession(session);
+    final capture = widget.captureExport;
+    if (_sharingId != null || capture == null) return;
     final scheme = prism.Theme.of(context).colorScheme;
     final textStyle = prism.AppTextStyle.body.of(context);
     final box = context.findRenderObject() as RenderBox?;
@@ -302,7 +308,31 @@ class HistorySheetState extends State<HistorySheet> {
       _notice = null;
     });
     try {
-      final parts = await source.build(
+      final source = await capture(session);
+      if (!mounted) return;
+      if (source == null || source.turns.isEmpty) {
+        setState(() => _notice = '没有可导出的消息');
+        return;
+      }
+      final selection = await prism.showFormSheet<ChatExportSelection>(
+        context: context,
+        builder: (_) => ChatExportSheet(
+          source: source,
+          format: format,
+          loadImages: widget.captureImages == null
+              ? null
+              : (picked) => widget.captureImages!(session, picked),
+        ),
+      );
+      if (!mounted || selection == null) return;
+      final selected = source.select(selection.origins);
+      final current = (await capture(session))?.select(selection.origins);
+      if (!mounted) return;
+      if (current == null || !selected.sameContent(current)) {
+        setState(() => _notice = '消息或权限已变化，请重新预览');
+        return;
+      }
+      final parts = await current.build(
         format,
         ChatExportTheme(
           surface: scheme.surface,
@@ -312,8 +342,15 @@ class HistorySheetState extends State<HistorySheet> {
           fontFamily: textStyle.fontFamily,
           fontFamilyFallback: textStyle.fontFamilyFallback,
         ),
+        images: selection.images,
       );
       if (!mounted) return;
+      final checked = (await capture(session))?.select(selection.origins);
+      if (!mounted) return;
+      if (checked == null || !selected.sameContent(checked)) {
+        setState(() => _notice = '消息或权限已变化，请重新预览');
+        return;
+      }
       if (format != ChatExportFormat.image) {
         final file = parts.single;
         final saved = await FilePicker.platform.saveFile(
@@ -360,6 +397,9 @@ class HistorySheetState extends State<HistorySheet> {
       ];
     }
     final entries = _rows;
+    final pattern = _query.trim().isEmpty
+        ? null
+        : RegExp(RegExp.escape(_query.trim()), caseSensitive: false);
     return Column(
       mainAxisSize: widget.inline ? MainAxisSize.max : MainAxisSize.min,
       children: [
@@ -440,7 +480,19 @@ class HistorySheetState extends State<HistorySheet> {
               }
               final session = entry as ChatSession;
               final selected = session.id == widget.active.id;
-              final preview = _index.preview(session);
+              HistoryHit? hit;
+              if (pattern != null) {
+                for (final message in session.messages.reversed) {
+                  hit = HistoryHit.inMessage(
+                    message,
+                    pattern,
+                    limit: 1,
+                  ).firstOrNull;
+                  if (hit != null) break;
+                }
+              }
+              final preview = pattern == null ? _index.preview(session) : '';
+              final matched = hit;
               final timestamp = session.messages.lastOrNull?.createdAt;
               final generating = widget.generatingSessionIds.contains(
                 session.id,
@@ -453,6 +505,11 @@ class HistorySheetState extends State<HistorySheet> {
                 shape: prism.AppShape.md,
                 selected: selected,
                 onPressed: () {
+                  if (widget.onSearchSelect case final open?
+                      when matched != null) {
+                    open(session, _query, matched);
+                    return;
+                  }
                   final select = widget.onSelect;
                   if (select != null) {
                     select(session);
@@ -497,7 +554,29 @@ class HistorySheetState extends State<HistorySheet> {
                       ],
                     ],
                   ),
-                  subtitle: preview.isEmpty
+                  subtitle: matched != null
+                      ? Text.rich(
+                          key: ValueKey(('history-hit', session.id)),
+                          TextSpan(
+                            children: [
+                              TextSpan(text: matched.leading),
+                              TextSpan(
+                                text: matched.match,
+                                style: TextStyle(
+                                  color: scheme.primary,
+                                  backgroundColor: scheme.primary.withValues(
+                                    alpha: .14,
+                                  ),
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              TextSpan(text: matched.trailing),
+                            ],
+                          ),
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                        )
+                      : preview.isEmpty
                       ? null
                       : Text(
                           preview,
@@ -573,38 +652,42 @@ class HistorySheetState extends State<HistorySheet> {
           label: session.pinned ? '取消置顶' : '置顶',
           glyph: _HistoryGlyphs.pin,
           onPressed: enabled
-              ? () => _toggle(session, () => session.pinned = !session.pinned)
+              ? () => _toggle(session, HistoryMutation.pin(!session.pinned))
               : null,
         ),
         prism.PopupMenuItem(
           label: session.favorite ? '取消收藏' : '收藏',
           glyph: _HistoryGlyphs.star,
           onPressed: enabled
-              ? () =>
-                    _toggle(session, () => session.favorite = !session.favorite)
+              ? () => _toggle(
+                  session,
+                  HistoryMutation.favorite(!session.favorite),
+                )
               : null,
         ),
         prism.PopupMenuItem(
           label: session.archived ? '取消归档' : '归档',
           onPressed: enabled
               ? () =>
-                    _toggle(session, () => session.archived = !session.archived)
+                    _toggle(session, HistoryMutation.archive(!session.archived))
               : null,
         ),
       ],
-      prism.PopupMenuItem(
-        label: '重命名',
-        glyph: ChatGlyphs.edit,
-        onPressed: enabled
-            ? () async {
-                await widget.rename(session);
-                if (mounted) setState(() {});
-              }
-            : null,
-      ),
+      if (!widget.readOnly)
+        prism.PopupMenuItem(
+          label: '重命名',
+          glyph: ChatGlyphs.edit,
+          onPressed: enabled
+              ? () async {
+                  await widget.rename(session);
+                  if (mounted) setState(() {});
+                }
+              : null,
+        ),
       prism.PopupMenuItem(
         label: '导出',
-        subItems: hasContent && _sharingId == null
+        subItems:
+            hasContent && _sharingId == null && widget.captureExport != null
             ? [
                 for (final format in ChatExportFormat.values)
                   prism.PopupMenuItem(
@@ -614,17 +697,19 @@ class HistorySheetState extends State<HistorySheet> {
               ]
             : const [],
       ),
-      prism.PopupMenuItem(
-        label: '删除',
-        danger: true,
-        section: const prism.PopupMenuSection(),
-        onPressed: enabled && !widget.generatingSessionIds.contains(session.id)
-            ? () async {
-                await widget.remove(session);
-                if (mounted) setState(() {});
-              }
-            : null,
-      ),
+      if (!widget.readOnly)
+        prism.PopupMenuItem(
+          label: '删除',
+          danger: true,
+          section: const prism.PopupMenuSection(),
+          onPressed:
+              enabled && !widget.generatingSessionIds.contains(session.id)
+              ? () async {
+                  await widget.remove(session);
+                  if (mounted) setState(() {});
+                }
+              : null,
+        ),
     ];
   }
 }
@@ -765,4 +850,119 @@ class _DialogContent extends StatelessWidget {
       ),
     ),
   );
+}
+
+class ConversationSearchSheet extends StatefulWidget {
+  const ConversationSearchSheet({super.key, required this.session});
+  final ChatSession session;
+
+  @override
+  State<ConversationSearchSheet> createState() =>
+      _ConversationSearchSheetState();
+}
+
+class _ConversationSearchSheetState extends State<ConversationSearchSheet> {
+  Timer? _queryTimer;
+  String _query = '';
+  List<HistoryHit> _hits = const [];
+  bool _working = false;
+
+  void _search(String value) {
+    _queryTimer?.cancel();
+    final next = value.trim();
+    setState(() {
+      _working = next.isNotEmpty;
+      if (!_working) {
+        _query = '';
+        _hits = const [];
+      }
+    });
+    if (next.isEmpty) return;
+    _queryTimer = Timer(const Duration(milliseconds: 220), () {
+      if (!mounted) return;
+      setState(() {
+        _query = next;
+        _hits = HistoryHit.inSession(widget.session, next);
+        _working = false;
+      });
+    });
+  }
+
+  @override
+  void dispose() {
+    _queryTimer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = prism.Theme.of(context).colorScheme;
+    final height = (MediaQuery.sizeOf(context).height * .69)
+        .clamp(180, 560)
+        .toDouble();
+    return SizedBox(
+      height: height,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (prism.ScaffoldSurface.of(context).hasDragHandle)
+            const Center(child: prism.SheetDragHandle()),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 10),
+            child: Text('在对话中搜索', style: prism.AppTextStyle.title2.of(context)),
+          ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 15),
+            child: prism.SearchField(hintText: '查找消息或附件', onChanged: _search),
+          ),
+          const SizedBox(height: 8),
+          if (_working)
+            const Center(child: prism.ActivityIndicator(size: 17))
+          else if (_query.isNotEmpty && _hits.isEmpty)
+            const Padding(padding: EdgeInsets.all(16), child: Text('没有匹配的消息'))
+          else
+            Expanded(
+              child: ListView.builder(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                itemCount: _hits.length,
+                itemBuilder: (context, index) {
+                  final hit = _hits[index];
+                  return prism.PressSurface(
+                    fill: prism.Colors.transparent,
+                    shape: prism.AppShape.md,
+                    onPressed: () => Navigator.pop(context, (_query, hit)),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 12,
+                      ),
+                      child: Text.rich(
+                        TextSpan(
+                          children: [
+                            TextSpan(text: hit.leading),
+                            TextSpan(
+                              text: hit.match,
+                              style: TextStyle(
+                                color: scheme.primary,
+                                backgroundColor: scheme.primary.withValues(
+                                  alpha: .13,
+                                ),
+                                fontWeight: FontWeight.w700,
+                              ),
+                            ),
+                            TextSpan(text: hit.trailing),
+                          ],
+                        ),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+        ],
+      ),
+    );
+  }
 }

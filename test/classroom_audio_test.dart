@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:deepseek_glass/services/classroom_audio.dart';
+import 'package:deepseek_glass/models/classroom_audio_job.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -87,6 +88,109 @@ void main() {
         }
         expect(await file.exists(), isFalse);
       }
+    },
+  );
+  test(
+    'durable audio transport classifies retries, account errors and terminal input',
+    () async {
+      var code = 503;
+      final audio = ClassroomAudio(
+        client: MockClient(
+          (request) async => http.Response.bytes(
+            utf8.encode('{"text":"保留原文"}'),
+            code,
+            headers: {'x-request-id': 'fixture-request'},
+          ),
+        ),
+      );
+      final wav = Uint8List(100)..[80] = 89;
+      for (final expected in {
+        503: ClassroomAsrFailureKind.retryable,
+        429: ClassroomAsrFailureKind.retryable,
+        401: ClassroomAsrFailureKind.account,
+        413: ClassroomAsrFailureKind.invalidAudio,
+      }.entries) {
+        code = expected.key;
+        await expectLater(
+          audio.recognize(wav, 'fixture'),
+          throwsA(
+            isA<ClassroomAsrFailure>()
+                .having((error) => error.kind, 'kind', expected.value)
+                .having((error) => error.httpStatus, 'status', code),
+          ),
+        );
+        expect(wav[80], 89);
+      }
+      code = 200;
+      final result = await audio.recognize(wav, 'fixture');
+      expect(result.text, '保留原文');
+      expect(result.providerRequestId, 'fixture-request');
+    },
+  );
+  test(
+    'durable handoff peeks without ACK and does not confuse audio with gaps',
+    () async {
+      final events = <MethodCall>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        events.add(call);
+        if (call.method == 'classroomTake' || call.method == 'classroomFence') {
+          return {
+            'captureEpoch': 'epoch-one',
+            'sealedThrough': 32000,
+            'capturedThrough': 33500,
+            'chunks': [
+              {
+                'chunkId': 'one',
+                'captureEpoch': 'epoch-one',
+                'captureSeq': 0,
+                'sampleStart': 0,
+                'sampleEnd': 16000,
+                'startedAt': 1000,
+                'endedAt': 2000,
+                'bytes': 32044,
+                'expiresAt': 920000,
+                'path': '/private/one.wav',
+              },
+              {
+                'chunkId': 'two',
+                'captureEpoch': 'epoch-one',
+                'captureSeq': 1,
+                'sampleStart': 16000,
+                'sampleEnd': 32000,
+                'startedAt': 2000,
+                'endedAt': 3000,
+                'bytes': 32044,
+                'expiresAt': 920000,
+                'gap': 'overflow',
+              },
+              {'chunkId': 'bad', 'path': '/private/bad.wav'},
+            ],
+          };
+        }
+        return null;
+      });
+      final audio = ClassroomAudio();
+      await audio.start(classroomId: 'room-one', captureEpoch: 'epoch-one');
+      final first = await audio.takeDurable('room-one');
+      final again = await audio.takeDurable('room-one');
+      expect(first.offers.map((o) => o.job.chunkId), ['one', 'two']);
+      expect(again.offers.map((o) => o.job.chunkId), ['one', 'two']);
+      expect(first.error, isTrue);
+      expect(first.offers.last.job.gapReason, AudioGapReason.overflow);
+      expect(first.offers.last.path, isNull);
+      expect(first.fence?.sealedThrough, 32000);
+      expect((await audio.captureFence('room-one'))?.capturedThrough, 33500);
+      expect(events.map((call) => call.method), [
+        'classroomStart',
+        'classroomTake',
+        'classroomTake',
+        'classroomFence',
+      ]);
+      await audio.acknowledge('room-one', ['one', 'one']);
+      expect(events.last.arguments, {
+        'classroomId': 'room-one',
+        'chunkIds': ['one'],
+      });
     },
   );
 }

@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
+import 'dart:typed_data' show BytesBuilder;
 import 'dart:ui' as ui;
 
 import 'package:file_picker/file_picker.dart';
@@ -14,6 +15,9 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 import 'package:uuid/uuid.dart';
 import 'package:share_plus/share_plus.dart';
 
+import '../services/image_ocr.dart';
+import 'image_ocr_sheet.dart';
+import 'glass_chip.dart';
 import 'prism_motion.dart';
 
 class AttachmentImages {
@@ -88,14 +92,17 @@ class AttachmentStrip extends StatelessWidget {
     super.key,
     required this.items,
     this.onRemove,
+    this.onReuse,
     this.progress,
     this.processing = false,
     this.alignEnd = false,
+    this.isHistory = false,
   });
   final List<({String name, PlatformFile? draft, String? saved})> items;
   final ValueChanged<int>? onRemove;
+  final Future<void> Function(int)? onReuse;
   final double? progress;
-  final bool processing, alignEnd;
+  final bool processing, alignEnd, isHistory;
 
   @override
   Widget build(BuildContext context) {
@@ -128,10 +135,13 @@ class AttachmentStrip extends StatelessWidget {
                           i,
                           items[i].name,
                           items[i].draft?.path,
+                          items[i].draft?.identifier,
                           items[i].saved,
                         )),
                         item: items[i],
+                        isHistory: isHistory,
                         remove: onRemove == null ? null : () => onRemove!(i),
+                        reuse: onReuse == null ? null : () => onReuse!(i),
                       ),
                     ),
                 ],
@@ -179,9 +189,17 @@ class AttachmentStrip extends StatelessWidget {
 }
 
 class _AttachmentTile extends StatefulWidget {
-  const _AttachmentTile({super.key, required this.item, this.remove});
+  const _AttachmentTile({
+    super.key,
+    required this.item,
+    this.remove,
+    this.reuse,
+    required this.isHistory,
+  });
   final ({String name, PlatformFile? draft, String? saved}) item;
   final VoidCallback? remove;
+  final bool isHistory;
+  final Future<void> Function()? reuse;
 
   @override
   State<_AttachmentTile> createState() => _AttachmentTileState();
@@ -189,6 +207,58 @@ class _AttachmentTile extends StatefulWidget {
 
 class _AttachmentTileState extends State<_AttachmentTile> {
   late Future<_LocalAttachment> _resolved = _resolve();
+  bool _previewFailed = false, _openingManaged = false;
+
+  Future<_LocalAttachment> _readManaged(PlatformFile file) async {
+    final stream = file.readStream;
+    if (stream == null) return const _LocalAttachment();
+    final builder = BytesBuilder(copy: false);
+    await for (final bytes in stream) {
+      if (bytes.length > file.size - builder.length) {
+        throw const FormatException('Attachment length mismatch');
+      }
+      builder.add(bytes);
+    }
+    if (builder.length != file.size) {
+      throw const FormatException('Attachment length mismatch');
+    }
+    final bytes = builder.takeBytes();
+    final mime = _AttachmentDetails.from(file.name, file.size).mime;
+    return _LocalAttachment(
+      image: AttachmentImages.isImage(file) ? MemoryImage(bytes) : null,
+      file: XFile.fromData(bytes, name: file.name, mimeType: mime),
+      bytes: bytes,
+    );
+  }
+
+  Future<void> _openManaged(
+    PlatformFile file,
+    _AttachmentDetails details,
+  ) async {
+    if (_openingManaged) return;
+    setState(() {
+      _openingManaged = true;
+      _previewFailed = false;
+    });
+    try {
+      final local = await _readManaged(file);
+      if (!mounted || !identical(widget.item.draft, file)) return;
+      if (local.image case final image?) {
+        await _openImage(
+          context,
+          image,
+          details.name,
+          actions: (ctx) => _openFile(ctx, local, details, reuse: widget.reuse),
+        );
+      } else if (local.file != null) {
+        await _openFile(context, local, details, reuse: widget.reuse);
+      }
+    } catch (_) {
+      if (mounted) setState(() => _previewFailed = true);
+    } finally {
+      if (mounted) setState(() => _openingManaged = false);
+    }
+  }
 
   @override
   void didUpdateWidget(_AttachmentTile oldWidget) {
@@ -203,6 +273,19 @@ class _AttachmentTileState extends State<_AttachmentTile> {
     final image = saved == null ? null : await AttachmentImages.load(saved);
     if (draft == null) return _LocalAttachment(image: image);
     final isImage = AttachmentImages.isImage(draft);
+    // Load only small thumbnail candidates eagerly. Files and full images
+    // decrypt on demand, and no plaintext path is kept in a saved draft.
+    if (draft.readStream != null &&
+        draft.path == null &&
+        draft.bytes == null &&
+        isImage &&
+        draft.size <= 1024 * 1024) {
+      try {
+        return await _readManaged(draft);
+      } catch (_) {
+        return _LocalAttachment(image: image);
+      }
+    }
     final mime = _AttachmentDetails.from(draft.name, draft.size).mime;
     if (draft.bytes case final bytes? when bytes.isNotEmpty) {
       return _LocalAttachment(
@@ -241,11 +324,30 @@ class _AttachmentTileState extends State<_AttachmentTile> {
             ? snap.data
             : null;
         final image = local?.image;
+        final draft = widget.item.draft;
         final tap = image != null
-            ? () => unawaited(_openImage(context, image, details.name))
-            : local?.file == null
-            ? null
-            : () => unawaited(_openFile(context, local!, details));
+            ? () => unawaited(
+                _openImage(
+                  context,
+                  image,
+                  details.name,
+                  actions: local?.file == null
+                      ? null
+                      : (ctx) => _openFile(
+                          ctx,
+                          local!,
+                          details,
+                          reuse: widget.reuse,
+                        ),
+                ),
+              )
+            : local?.file != null
+            ? () => unawaited(
+                _openFile(context, local!, details, reuse: widget.reuse),
+              )
+            : draft != null && draft.readStream != null
+            ? () => unawaited(_openManaged(draft, details))
+            : null;
         final detailsRow = Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -286,7 +388,15 @@ class _AttachmentTileState extends State<_AttachmentTile> {
                   ),
                   const SizedBox(height: 2),
                   Text(
-                    details.subtitle,
+                    _previewFailed
+                        ? '附件不可用，请重新选择'
+                        : _openingManaged
+                        ? '正在打开…'
+                        : widget.isHistory &&
+                              snap.connectionState == ConnectionState.done &&
+                              tap == null
+                        ? '${details.type} · 原件不可用'
+                        : details.subtitle,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: prism.AppTextStyle.caption2
@@ -504,8 +614,9 @@ class _FileIcon extends StatelessWidget {
 Future<void> _openImage(
   BuildContext context,
   ImageProvider image,
-  String name,
-) async {
+  String name, {
+  Future<void> Function(BuildContext)? actions,
+}) async {
   final reduced = MediaQuery.disableAnimationsOf(context);
   final seed = prism.Theme.of(context).colorScheme.primary;
   await Navigator.of(context).push<void>(
@@ -524,7 +635,7 @@ Future<void> _openImage(
             brightness: Brightness.dark,
           ),
         ),
-        child: _CinemaImage(image: image, name: name),
+        child: _CinemaImage(image: image, name: name, actions: actions),
       ),
       transitionsBuilder: (_, animation, _, child) =>
           FadeTransition(opacity: animation, child: child),
@@ -533,7 +644,8 @@ Future<void> _openImage(
 }
 
 class _CinemaImage extends StatefulWidget {
-  const _CinemaImage({required this.image, required this.name});
+  const _CinemaImage({required this.image, required this.name, this.actions});
+  final Future<void> Function(BuildContext)? actions;
   final ImageProvider image;
   final String name;
 
@@ -576,6 +688,39 @@ class _CinemaImageState extends State<_CinemaImage> {
         child: SafeArea(
           child: Column(
             children: [
+              if (LocalImageRecognition.available)
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Padding(
+                    padding: const EdgeInsetsDirectional.only(
+                      start: 12,
+                      top: 6,
+                    ),
+                    child: GlassChip(
+                      key: const ValueKey('attachment-ocr'),
+                      label: '提取文字',
+                      glass: prism.LiquidGlassStyle.pill(scheme),
+                      onTap: () =>
+                          showImageOcrSheet(context, widget.image, widget.name),
+                    ),
+                  ),
+                ),
+              if (widget.actions case final actions?)
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Padding(
+                    padding: const EdgeInsetsDirectional.only(
+                      start: 12,
+                      top: 6,
+                    ),
+                    child: ElasticControl(
+                      child: prism.TextButton(
+                        onPressed: () => unawaited(actions(context)),
+                        child: const Text('文件操作'),
+                      ),
+                    ),
+                  ),
+                ),
               Align(
                 alignment: AlignmentDirectional.centerEnd,
                 child: Padding(
@@ -673,16 +818,24 @@ class _CinemaImageState extends State<_CinemaImage> {
 Future<void> _openFile(
   BuildContext context,
   _LocalAttachment local,
-  _AttachmentDetails details,
-) async {
-  await prism.showFormSheet<void>(
+  _AttachmentDetails details, {
+  Future<void> Function()? reuse,
+}) async {
+  final shouldReuse = await prism.showFormSheet<bool>(
     context: context,
-    builder: (_) => _FileSheet(local: local, details: details),
+    builder: (_) =>
+        _FileSheet(local: local, details: details, canReuse: reuse != null),
   );
+  if (shouldReuse == true) await reuse?.call();
 }
 
 class _FileSheet extends StatefulWidget {
-  const _FileSheet({required this.local, required this.details});
+  const _FileSheet({
+    required this.local,
+    required this.details,
+    required this.canReuse,
+  });
+  final bool canReuse;
   final _LocalAttachment local;
   final _AttachmentDetails details;
 
@@ -692,7 +845,8 @@ class _FileSheet extends StatefulWidget {
 
 class _FileSheetState extends State<_FileSheet> {
   static const _maxPreview = 64 * 1024;
-  bool _sharing = false, _shareError = false;
+  bool _sharing = false;
+  String? _actionError;
   late final _text = widget.details.isText ? _read() : null;
 
   Future<(String, bool)?> _read() async {
@@ -725,7 +879,7 @@ class _FileSheetState extends State<_FileSheet> {
         : null;
     setState(() {
       _sharing = true;
-      _shareError = false;
+      _actionError = null;
     });
     try {
       await SharePlus.instance.share(
@@ -736,7 +890,27 @@ class _FileSheetState extends State<_FileSheet> {
         ),
       );
     } catch (_) {
-      if (mounted) setState(() => _shareError = true);
+      if (mounted) setState(() => _actionError = '无法分享文件');
+    } finally {
+      if (mounted) setState(() => _sharing = false);
+    }
+  }
+
+  Future<void> _save() async {
+    if (_sharing) return;
+    setState(() {
+      _sharing = true;
+      _actionError = null;
+    });
+    try {
+      final bytes =
+          widget.local.bytes ?? await widget.local.file!.readAsBytes();
+      await FilePicker.platform.saveFile(
+        fileName: widget.details.name,
+        bytes: bytes,
+      );
+    } catch (_) {
+      if (mounted) setState(() => _actionError = '无法保存文件');
     } finally {
       if (mounted) setState(() => _sharing = false);
     }
@@ -841,21 +1015,46 @@ class _FileSheetState extends State<_FileSheet> {
               ),
             ],
             const SizedBox(height: 8),
-            if (_shareError)
+            if (_actionError case final error?)
               Text(
-                '无法分享文件',
+                error,
                 style: prism.AppTextStyle.footnote
                     .of(context)
                     .copyWith(color: scheme.error),
               ),
-            Builder(
-              builder: (button) => ElasticControl(
-                enabled: !_sharing,
-                child: prism.TextButton(
-                  onPressed: _sharing ? null : () => unawaited(_share(button)),
-                  child: const Text('分享文件'),
+            Wrap(
+              alignment: WrapAlignment.end,
+              spacing: 2,
+              children: [
+                Builder(
+                  builder: (button) => ElasticControl(
+                    enabled: !_sharing,
+                    child: prism.TextButton(
+                      onPressed: _sharing
+                          ? null
+                          : () => unawaited(_share(button)),
+                      child: const Text('分享文件'),
+                    ),
+                  ),
                 ),
-              ),
+                ElasticControl(
+                  enabled: !_sharing,
+                  child: prism.TextButton(
+                    onPressed: _sharing ? null : () => unawaited(_save()),
+                    child: const Text('保存文件'),
+                  ),
+                ),
+                if (widget.canReuse)
+                  ElasticControl(
+                    enabled: !_sharing,
+                    child: prism.TextButton(
+                      onPressed: _sharing
+                          ? null
+                          : () => Navigator.of(context).pop(true),
+                      child: const Text('添加到输入栏'),
+                    ),
+                  ),
+              ],
             ),
           ],
         ),

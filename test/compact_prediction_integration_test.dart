@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:deepseek_glass/main.dart';
 import 'package:deepseek_glass/models/generation_settings.dart';
+import 'package:deepseek_glass/models/usage.dart';
 import 'package:deepseek_glass/services/prompt_prediction.dart';
 import 'package:deepseek_glass/storage/local_store.dart';
 import 'package:flutter/widgets.dart';
@@ -18,7 +19,11 @@ class _PredictionStore extends LocalStore {
 
   @override
   Future<GenerationSettings> readGenerationSettings() async =>
-      const GenerationSettings(predictions: true);
+      const GenerationSettings(
+        predictions: true,
+        predictionDisclosureVersion:
+            GenerationSettings.currentPredictionDisclosure,
+      );
 }
 
 void main() {
@@ -84,10 +89,11 @@ void main() {
   ) async {
     size(tester, const Size(390, 844));
     final requests = <Map<String, dynamic>>[];
+    final storage = _PredictionStore();
     await tester.pumpWidget(
       buildGlassSeekApp(
         liquidGlass: null,
-        store: _PredictionStore(),
+        store: storage,
         predictionFactory: () => PromptPredictionController(
           debounce: const Duration(milliseconds: 200),
           minimumInterval: Duration.zero,
@@ -97,6 +103,11 @@ void main() {
               return http.Response.bytes(
                 utf8.encode(
                   jsonEncode({
+                    'usage': {
+                      'prompt_tokens': 30,
+                      'prompt_cache_hit_tokens': 0,
+                      'completion_tokens': 3,
+                    },
                     'choices': [
                       {
                         'finish_reason': 'stop',
@@ -122,6 +133,11 @@ void main() {
     await tester.pump(const Duration(milliseconds: 110));
     await tester.pumpAndSettle();
     expect(requests, hasLength(1));
+    final usage = storage.usageLedger.forPurpose(
+      DeepSeekUsagePurpose.prediction,
+    );
+    expect(usage.requests, 1);
+    expect(usage.total, 33);
     expect(requests.single['model'], 'deepseek-flash');
     expect(requests.single['thinking'], {'type': 'disabled'});
     final prediction = find.byKey(const ValueKey('prompt-prediction'));

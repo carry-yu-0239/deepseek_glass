@@ -1,24 +1,32 @@
+import 'generation_overrides.dart';
+
 class ChatProject {
   const ChatProject({
     required this.id,
     required this.name,
     this.systemPrompt = '',
+    this.overrides = const GenerationOverrides(),
   });
 
   final String id;
   final String name;
   final String systemPrompt;
+  final GenerationOverrides overrides;
 
   factory ChatProject.fromJson(Map<String, dynamic> value) => ChatProject(
     id: value['id'] as String,
     name: value['name'] as String,
     systemPrompt: value['systemPrompt'] as String? ?? '',
+    overrides: value['overrides'] is Map
+        ? GenerationOverrides.fromJson(value['overrides'] as Map)
+        : const GenerationOverrides(),
   );
 
   Map<String, dynamic> toJson() => {
     'id': id,
     'name': name,
     'systemPrompt': systemPrompt,
+    if (!overrides.isEmpty) 'overrides': overrides.toJson(),
   };
 }
 
@@ -60,10 +68,17 @@ class WorkspaceFile {
 }
 
 class WorkspaceSnapshot {
-  const WorkspaceSnapshot({this.projects = const [], this.files = const []});
+  const WorkspaceSnapshot({
+    this.projects = const [],
+    this.files = const [],
+    this.pendingDeletions = const {},
+  });
 
   final List<ChatProject> projects;
   final List<WorkspaceFile> files;
+
+  /// Durable deletion receipts: project ID -> removed project-owned file IDs.
+  final Map<String, Set<String>> pendingDeletions;
 
   ChatProject? project(String? id) {
     if (id == null) return null;

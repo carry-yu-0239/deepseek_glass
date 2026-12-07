@@ -2,6 +2,7 @@ package com.carryyu.glassseek.deepseek_glass
 
 import android.Manifest
 import android.content.Intent
+import android.content.ClipboardManager
 import android.content.pm.PackageManager
 import android.content.res.Resources
 import android.net.Uri
@@ -26,8 +27,12 @@ class MainActivity : FlutterActivity() {
     private val audioJobs = Executors.newSingleThreadExecutor()
     private val incoming = ArrayDeque<Map<String, Any>>()
     private var sessionToOpen: String? = null
+    private var messageLinkToOpen: String? = null
+    private val imageOcr by lazy { LocalImageOcr(imports) }
     private var classroom: ClassroomCapture? = null
     private var awaitingClassroom: MethodChannel.Result? = null
+    private var awaitingClassroomOwner: ClassroomSpool.Owner? = null
+    private val classroomSpool by lazy { ClassroomSpool(File(filesDir, "glassseek-classroom-handoff-v1")) }
     private val classroomJobs = Executors.newSingleThreadExecutor()
     private var awaitingMic: MethodChannel.Result? = null
     private var capture: WavCapture? = null
@@ -52,6 +57,7 @@ class MainActivity : FlutterActivity() {
         classroom?.stop()
         awaitingClassroom?.error("MIC_CANCELLED", "转录已取消", null)
         awaitingClassroom = null
+        awaitingClassroomOwner = null
         super.onStop()
     }
 
@@ -103,6 +109,7 @@ class MainActivity : FlutterActivity() {
         discardRecording()
         awaitingClassroom?.error("MIC_CANCELLED", "转录已取消", null)
         awaitingClassroom = null
+        awaitingClassroomOwner = null
         classroom?.discard()
         classroom = null
         classroomJobs.shutdown()
@@ -125,27 +132,94 @@ class MainActivity : FlutterActivity() {
                 sessionToOpen = null
                 result.success(session)
             }
+            "takeMessageLink" -> {
+                val link = messageLinkToOpen
+                messageLinkToOpen = null
+                result.success(link)
+            }
+            "recognizeLocalImage" -> imageOcr.recognize(call.argument<ByteArray>("png"), result)
             "capturePhoto" -> camera.start(result)
+            "pasteClipboardImage" -> pasteClipboardImage(result)
+            "releaseClipboardImage" -> {
+                val path = call.argument<String>("path")
+                val workspace = File(cacheDir, SHARE_DIR)
+                try {
+                    if (path != null) {
+                        val file = File(path).canonicalFile
+                        if (file.parentFile == workspace.canonicalFile && file.name.startsWith("clipboard-")) file.delete()
+                    }
+                    result.success(null)
+                } catch (_: IOException) {
+                    result.success(null)
+                }
+            }
             "classroomStart" -> {
+                val ownerId = call.argument<String>("classroomId")
+                val epoch = call.argument<String>("captureEpoch")
+                val owner = try {
+                    if (ownerId == null && epoch == null) null
+                    else ClassroomSpool.Owner(ownerId ?: "", epoch ?: "")
+                } catch (_: IllegalArgumentException) {
+                    return result.error("AUDIO_OWNER", "无效的课堂录音会话", null)
+                }
+                if (classroom?.hasFinished() == true) classroom = null
                 if (awaitingClassroom != null || awaitingMic != null || capture != null || finishingCapture != null || classroom != null) {
                     result.error("MIC_BUSY", "麦克风正在使用", null)
                 } else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
                     awaitingClassroom = result
+                    awaitingClassroomOwner = owner
                     requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQUEST_CLASSROOM_MIC)
-                } else startClassroom(result)
+                } else startClassroom(result, owner)
             }
-            "classroomTake" -> result.success(classroom?.take() ?: mapOf("ended" to true))
-            "classroomFlush" -> {
-                val current = classroom ?: return result.success(mapOf("ended" to true))
-                classroomJobs.execute {
-                    val value = try { current.flush() } catch (_: Exception) { mapOf("error" to true) }
-                    runOnUiThread { result.success(value) }
+            "classroomTake" -> {
+                val owner = call.argument<String>("classroomId")
+                val current = classroom
+                if (owner == null) {
+                    result.success(current?.take() ?: mapOf("ended" to true))
+                } else classroomIo(result) {
+                    if (current != null && current.belongsTo(owner)) current.take()
+                    else mapOf("chunks" to classroomSpool.peek(owner), "ended" to true)
                 }
             }
+            "classroomFlush" -> {
+                val owner = call.argument<String>("classroomId")
+                val current = classroom
+                classroomIo(result) {
+                    if (current != null && (owner == null || current.belongsTo(owner))) current.flush()
+                    else if (owner != null) mapOf("chunks" to classroomSpool.peek(owner), "ended" to true)
+                    else mapOf("ended" to true)
+                }
+            }
+            "classroomFence" -> {
+                val owner = call.argument<String>("classroomId")
+                val current = classroom
+                result.success(if (owner != null && current?.belongsTo(owner) == true) current.fence() else null)
+            }
+            "classroomAck" -> {
+                val owner = call.argument<String>("classroomId") ?: return result.error("AUDIO_OWNER", "缺少课堂会话", null)
+                val ids = call.argument<List<String>>("chunkIds") ?: return result.error("AUDIO_OWNER", "缺少录音分片", null)
+                classroomIo(result) { classroomSpool.acknowledge(owner, ids); null }
+            }
+            "classroomDeletePending" -> {
+                val owner = call.argument<String>("classroomId") ?: return result.error("AUDIO_OWNER", "缺少课堂会话", null)
+                if (classroom?.belongsTo(owner) == true || awaitingClassroomOwner?.classroomId == owner) {
+                    return result.error("MIC_BUSY", "请先停止课堂录音", null)
+                }
+                classroomIo(result) { classroomSpool.deleteClassroom(owner); null }
+            }
             "classroomStop" -> {
-                awaitingClassroom?.error("MIC_CANCELLED", "转录已取消", null)
-                awaitingClassroom = null
-                val current = classroom ?: return result.success(mapOf("ended" to true))
+                val owner = call.argument<String>("classroomId")
+                val pendingOwner = awaitingClassroomOwner?.classroomId
+                if (owner == null || owner == pendingOwner) {
+                    awaitingClassroom?.error("MIC_CANCELLED", "转录已取消", null)
+                    awaitingClassroom = null
+                    awaitingClassroomOwner = null
+                }
+                val current = classroom
+                if (current == null || (owner != null && !current.belongsTo(owner))) {
+                    if (owner == null) return result.success(mapOf("ended" to true))
+                    return classroomIo(result) { mapOf("chunks" to classroomSpool.peek(owner), "ended" to true) }
+                }
                 current.stop()
                 classroomJobs.execute {
                     val value = try { current.finish() } catch (_: Exception) {
@@ -153,19 +227,21 @@ class MainActivity : FlutterActivity() {
                         mapOf("ended" to true, "error" to true)
                     }
                     runOnUiThread {
-                        if (classroom === current) classroom = null
+                        if (classroom === current && current.hasFinished()) classroom = null
                         result.success(value)
                     }
                 }
             }
-            "classroomReadPdf" -> {
+            "classroomReadPdf", "classroomReadPdfPages" -> {
                 val path = call.argument<String>("path") ?: return result.error("PDF", "无法读取 PDF", null)
                 imports.execute {
                     try {
                         val file = File(path).canonicalFile
                         if (!file.path.startsWith(cacheDir.canonicalPath + File.separator) &&
                             !file.path.startsWith(filesDir.canonicalPath + File.separator)) throw IOException("Not app-local")
-                        val text = ClassroomPdf.read(this, file)
+                        val text = if (call.method == "classroomReadPdfPages")
+                            ClassroomPdf.pages(this, file)
+                        else ClassroomPdf.read(this, file)
                         runOnUiThread { result.success(text) }
                     } catch (_: Exception) {
                         runOnUiThread { result.error("PDF", "无法读取 PDF 文本", null) }
@@ -280,7 +356,9 @@ class MainActivity : FlutterActivity() {
         if (requestCode == REQUEST_CLASSROOM_MIC) {
             val pending = awaitingClassroom ?: return
             awaitingClassroom = null
-            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startClassroom(pending)
+            val owner = awaitingClassroomOwner
+            awaitingClassroomOwner = null
+            if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startClassroom(pending, owner)
             else pending.error("MIC_PERMISSION", "未授予麦克风权限", null)
             return
         }
@@ -294,14 +372,25 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun startClassroom(result: MethodChannel.Result) {
+    private fun classroomIo(result: MethodChannel.Result, work: () -> Any?) {
+        classroomJobs.execute {
+            try {
+                val response = work()
+                runOnUiThread { result.success(response) }
+            } catch (_: Exception) {
+                runOnUiThread { result.error("AUDIO_STORAGE", "无法读取或保存课堂录音", null) }
+            }
+        }
+    }
+
+    private fun startClassroom(result: MethodChannel.Result, owner: ClassroomSpool.Owner?) {
         if (!GenerationService.appVisible || capture != null || finishingCapture != null || classroom != null) {
             result.error("MIC_BUSY", "请在前台启动转录", null)
             return
         }
         try {
             val dir = File(cacheDir, CLASSROOM_DIR).apply { mkdirs() }
-            classroom = ClassroomCapture.start(dir)
+            classroom = ClassroomCapture.start(dir, if (owner == null) null else classroomSpool, owner)
             result.success(null)
         } catch (_: Exception) {
             result.error("AUDIO", "无法打开麦克风", null)
@@ -362,6 +451,13 @@ class MainActivity : FlutterActivity() {
         val intent = source ?: return
         try {
             when (intent.action) {
+                Intent.ACTION_VIEW -> {
+                    val link = intent.data
+                    if (link?.scheme == "glassseek" && link.host == "message") {
+                        messageLinkToOpen = link.toString().takeIf { it.length <= 512 }
+                        if (messageLinkToOpen != null) channel?.invokeMethod("messageLinkAvailable", null)
+                    }
+                }
                 GenerationService.OPEN -> {
                     sessionToOpen = intent.getStringExtra(GenerationService.SESSION)
                         ?.takeIf { it.isNotBlank() && it.length <= 160 }
@@ -420,7 +516,30 @@ class MainActivity : FlutterActivity() {
         return uris.toList()
     }
 
-    private fun copyShare(uri: Uri, remaining: Long): Map<String, Any>? {
+    private fun pasteClipboardImage(result: MethodChannel.Result) {
+        val clipboard = getSystemService(CLIPBOARD_SERVICE) as ClipboardManager
+        val clip = try {
+            if (clipboard.primaryClipDescription?.hasMimeType("image/*") == true) clipboard.primaryClip else null
+        } catch (_: SecurityException) { null }
+        val uri = (if (clip != null && clip.itemCount > 0) clip.getItemAt(0).uri else null)
+            ?: return result.success(null)
+        if (uri.scheme != "content") return result.success(null)
+        imports.execute {
+            val image = try {
+                val extension = when (contentResolver.getType(uri)?.lowercase(Locale.ROOT)) {
+                    "image/jpeg" -> "jpg"
+                    "image/png" -> "png"
+                    "image/webp" -> "webp"
+                    "image/gif" -> "gif"
+                    else -> null
+                }
+                if (extension == null) null else copyShare(uri, 32L * MB, extension)
+            } catch (_: Exception) { null }
+            runOnUiThread { result.success(image) }
+        }
+    }
+
+    private fun copyShare(uri: Uri, remaining: Long, clipboardExt: String? = null): Map<String, Any>? {
         if (uri.scheme != "content" || remaining <= 0) return null
         var target: File? = null
         try {
@@ -437,7 +556,7 @@ class MainActivity : FlutterActivity() {
                 }
             }
             val fallbackExt = MimeTypeMap.getSingleton().getExtensionFromMimeType(contentResolver.getType(uri))
-            val safeTitle = (title ?: "附件" + (fallbackExt?.let { ".$it" } ?: ""))
+            val safeTitle = (clipboardExt?.let { "粘贴图片.$it" } ?: title ?: "附件" + (fallbackExt?.let { ".$it" } ?: ""))
                 .substringAfterLast('/').substringAfterLast('\\')
                 .replace(Regex("[\\u0000-\\u001f]"), "_")
                 .takeLast(180)
@@ -447,7 +566,7 @@ class MainActivity : FlutterActivity() {
             if (declaredSize?.let { it > limit } == true) return null
 
             val workspace = File(cacheDir, SHARE_DIR).apply { mkdirs() }
-            val destination = File.createTempFile("shared-", ".$ext", workspace)
+            val destination = File.createTempFile(if (clipboardExt == null) "shared-" else "clipboard-", ".$ext", workspace)
             target = destination
             val total = contentResolver.openInputStream(uri)?.use { input ->
                 destination.outputStream().use { output ->

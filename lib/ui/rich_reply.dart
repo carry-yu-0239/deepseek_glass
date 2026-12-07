@@ -1,5 +1,7 @@
 import 'dart:async';
+import 'dart:convert';
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart' as material;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -9,7 +11,9 @@ import 'package:highlight/highlight.dart' as syntax;
 import 'package:markdown/markdown.dart' as md;
 import 'package:prism_ui/prism_ui.dart' as prism;
 
+import '../models/web_reply_citation.dart';
 import 'appearance_scope.dart';
+import 'glass_chip.dart';
 import 'prism_motion.dart';
 import 'rich_flowchart.dart';
 
@@ -29,6 +33,37 @@ class ReplyPart {
   final String text;
   final String language;
   final bool closed;
+}
+
+class ReplyHeading {
+  const ReplyHeading(this.offset, this.level, this.title);
+
+  final int offset, level;
+  final String title;
+
+  static final _atx = RegExp(r'^ {0,3}(#{1,6})[ \t]+(\S.*)$');
+  static final _setext = RegExp(r'^ {0,3}(=+|-+)[ \t]*$');
+
+  static ReplyHeading? at(ReplyPart part) {
+    if (part.kind != ReplyPartKind.markdown) return null;
+    final lines = part.text.split('\n');
+    final first = lines.first;
+    final atx = _atx.firstMatch(first);
+    final underline = lines.length < 2 ? null : _setext.firstMatch(lines[1]);
+    final raw = atx == null
+        ? (underline != null && first.trim().isNotEmpty ? first.trim() : '')
+        : atx[2]!.replaceFirst(RegExp(r'[ \t]+#+[ \t]*$'), '').trim();
+    if (raw.isEmpty) return null;
+    final level =
+        atx?.group(1)?.length ??
+        (underline?.group(1)?.startsWith('=') == true ? 1 : 2);
+    final text = md.Document()
+        .parseInline(raw)
+        .map((node) => node.textContent)
+        .join()
+        .trim();
+    return text.isEmpty ? null : ReplyHeading(part.offset, level, text);
+  }
 }
 
 /// Keep CommonMark prose together unless the response consists of standalone
@@ -58,30 +93,54 @@ List<ReplyPart> splitRichReply(String source) {
     if (end <= plainStart) return;
     final text = lines.sublist(plainStart, end).join('\n');
     if (text.trim().isEmpty) return;
-    if (complexMarkdown.hasMatch(text)) {
+    final references = RegExp(r'^ {0,3}\[[^\]]+\]:', multiLine: true);
+    if (references.hasMatch(text)) {
+      // A later definition can serve an earlier link; keep this document's
+      // link resolver together rather than splitting at heading boundaries.
       parts.add(ReplyPart(offsets[plainStart], ReplyPartKind.markdown, text));
       return;
     }
+    final headingLine = RegExp(r'^#{1,6}[ \t]+\S');
+    final setextLine = RegExp(r'^(?:=+|-+)[ \t]*$');
     final blankLines = RegExp(r'\n[ \t]*\n(?:[ \t]*\n)*');
-    int start = 0;
-    void append(int end) {
-      final segment = text.substring(start, end);
-      if (segment.trim().isNotEmpty) {
-        parts.add(
-          ReplyPart(
-            offsets[plainStart] + start,
-            ReplyPartKind.markdown,
-            segment,
-          ),
-        );
+    void section(int lo, int hi) {
+      if (hi <= lo) return;
+      final value = lines.getRange(lo, hi).join('\n');
+      if (value.trim().isEmpty) return;
+      if (complexMarkdown.hasMatch(value)) {
+        parts.add(ReplyPart(offsets[lo], ReplyPartKind.markdown, value));
+        return;
       }
+      var start = 0;
+      void append(int right) {
+        final segment = value.substring(start, right);
+        if (segment.trim().isNotEmpty) {
+          parts.add(
+            ReplyPart(offsets[lo] + start, ReplyPartKind.markdown, segment),
+          );
+        }
+      }
+
+      for (final blank in blankLines.allMatches(value)) {
+        append(blank.start);
+        start = blank.end;
+      }
+      append(value.length);
     }
 
-    for (final blank in blankLines.allMatches(text)) {
-      append(blank.start);
-      start = blank.end;
+    var from = plainStart;
+    for (var i = plainStart + 1; i < end; i++) {
+      final startOfSetext =
+          i + 1 < end &&
+          lines[i - 1].trim().isEmpty &&
+          lines[i].trim().isNotEmpty &&
+          !lines[i].startsWith(' ') &&
+          setextLine.hasMatch(lines[i + 1]);
+      if (!headingLine.hasMatch(lines[i]) && !startOfSetext) continue;
+      section(from, i);
+      from = i;
     }
-    append(text.length);
+    section(from, end);
   }
 
   for (int i = 0; i < lines.length; i++) {
@@ -301,6 +360,12 @@ class RichReply extends StatefulWidget {
     required this.streaming,
     required this.onOpen,
     this.reasoning = false,
+    this.classroomMarkers,
+    this.onClassroomMarker,
+    this.webCitations = const [],
+    this.searchStart,
+    this.readingStart,
+    this.onReadingAnchor,
   });
 
   final String text;
@@ -308,6 +373,11 @@ class RichReply extends StatefulWidget {
   final bool streaming;
   final ValueChanged<String?> onOpen;
   final bool reasoning;
+  final Set<String>? classroomMarkers;
+  final ValueChanged<String>? onClassroomMarker;
+  final List<WebReplyCitation> webCitations;
+  final int? searchStart, readingStart;
+  final ValueChanged<int>? onReadingAnchor;
 
   @override
   State<RichReply> createState() => _RichReplyState();
@@ -324,7 +394,155 @@ class _RichReplyState extends State<RichReply> {
   bool? _parsedStreaming;
   List<ReplyPart> _parts = const [];
   Map<ReplyPart, Widget> _children = {};
-  (double, TextStyle, prism.ColorScheme, bool)? _renderTheme;
+  (double, TextStyle, prism.ColorScheme, bool, Set<String>?)? _renderTheme;
+
+  final _searchKey = GlobalKey();
+  (int, double, TextStyle)? _jumpedAnchor;
+  int? _readingPart(List<ReplyPart> parts) {
+    final start = widget.searchStart;
+    final normalized = start != null && start >= 0 && start < _shown.length
+        ? _shown.substring(0, start).replaceAll('\r\n', '\n').length
+        : widget.readingStart;
+    if (normalized == null || normalized < 0) return null;
+    final index = parts.lastIndexWhere((part) => part.offset <= normalized);
+    return index < 0 ? null : parts[index].offset;
+  }
+
+  Widget _decorateFound(bool found, Widget child) => !found
+      ? child
+      : widget.searchStart != null
+      ? _highlightSearch(child)
+      : KeyedSubtree(
+          key: _searchKey,
+          child: KeyedSubtree(
+            key: const ValueKey('reply-reading-block'),
+            child: child,
+          ),
+        );
+
+  Widget _highlightSearch(Widget child) => DecoratedBox(
+    key: _searchKey,
+    decoration: BoxDecoration(
+      border: Border(
+        left: BorderSide(
+          color: widget.scheme.primary.withValues(alpha: .62),
+          width: 2,
+        ),
+      ),
+    ),
+    child: Padding(
+      key: const ValueKey('active-history-reply-hit'),
+      padding: const EdgeInsetsDirectional.only(start: 6),
+      child: child,
+    ),
+  );
+
+  final _outlineKeys = <int, GlobalKey>{};
+  final _folded = <int>{};
+  List<ReplyHeading> _outline = const [];
+  List<ReplyPart>? _outlineSource;
+  ScrollPosition? _outlineScroll;
+  ScrollableState? _outlineViewport;
+  Timer? _outlineMeasure;
+  int _readingSection = 0;
+
+  void _observeOutline() {
+    if (_outline.length < 2 || _outlineMeasure?.isActive == true) return;
+    _outlineMeasure = Timer(const Duration(milliseconds: 100), () {
+      if (!mounted || _outline.length < 2) return;
+      final viewport = _outlineViewport?.context.findRenderObject();
+      if (viewport is! RenderBox || !viewport.attached || !viewport.hasSize)
+        return;
+      final threshold =
+          viewport.localToGlobal(Offset.zero).dy + viewport.size.height * .18;
+      var index = 0;
+      for (final (i, heading) in _outline.indexed) {
+        final target = _outlineKeys[heading.offset]?.currentContext
+            ?.findRenderObject();
+        if (target is! RenderBox || !target.attached || !target.hasSize)
+          continue;
+        if (target.localToGlobal(Offset.zero).dy <= threshold) index = i;
+      }
+      if (index != _readingSection) setState(() => _readingSection = index);
+    });
+  }
+
+  Future<void> _readFrom(ReplyHeading heading) async {
+    if (!mounted) return;
+    final index = _outline.indexOf(heading);
+    if (index < 0) return;
+    widget.onReadingAnchor?.call(heading.offset);
+    setState(() {
+      _readingSection = index;
+      _folded.remove(heading.offset);
+    });
+    await WidgetsBinding.instance.endOfFrame;
+    if (!mounted) return;
+    if (_outlineKeys[heading.offset]?.currentContext case final anchor?) {
+      await Scrollable.ensureVisible(
+        anchor,
+        alignment: .09,
+        duration: MediaQuery.disableAnimationsOf(context)
+            ? Duration.zero
+            : const Duration(milliseconds: 260),
+        curve: Curves.easeOutCubic,
+      );
+    }
+  }
+
+  Future<void> _openOutline() async {
+    final selected = await prism.showFormSheet<ReplyHeading>(
+      context: context,
+      builder: (context) => SizedBox(
+        height: (MediaQuery.sizeOf(context).height * .68)
+            .clamp(230, 560)
+            .toDouble(),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (prism.ScaffoldSurface.of(context).hasDragHandle)
+              const Center(child: prism.SheetDragHandle()),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(18, 10, 18, 7),
+              child: Text('回答目录', style: prism.AppTextStyle.title2.of(context)),
+            ),
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(13, 0, 13, 14),
+                children: [
+                  for (final (i, heading) in _outline.indexed)
+                    Padding(
+                      padding: EdgeInsetsDirectional.only(
+                        start: (heading.level - 1) * 7.0,
+                      ),
+                      child: Align(
+                        alignment: AlignmentDirectional.centerStart,
+                        child: ElasticControl(
+                          child: prism.TextButton(
+                            key: ValueKey(
+                              'reply-outline-target-${heading.offset}',
+                            ),
+                            onPressed: () => Navigator.pop(context, heading),
+                            child: Text(
+                              i == _readingSection
+                                  ? '• ${heading.title}'
+                                  : heading.title,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (selected != null) await _readFrom(selected);
+  }
 
   void _cancelReveal() {
     _revealTimer?.cancel();
@@ -334,6 +552,14 @@ class _RichReplyState extends State<RichReply> {
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    final viewport = Scrollable.maybeOf(context);
+    final position = viewport?.position;
+    if (!identical(position, _outlineScroll)) {
+      _outlineScroll?.removeListener(_observeOutline);
+      _outlineViewport = viewport;
+      _outlineScroll = position;
+      position?.addListener(_observeOutline);
+    }
     final wasEnabled = _tickerEnabled;
     _tickerEnabled = TickerMode.valuesOf(context).enabled;
     _reducedMotion = MediaQuery.disableAnimationsOf(context);
@@ -399,6 +625,8 @@ class _RichReplyState extends State<RichReply> {
 
   @override
   void dispose() {
+    _outlineMeasure?.cancel();
+    _outlineScroll?.removeListener(_observeOutline);
     _cancelReveal();
     super.dispose();
   }
@@ -421,7 +649,66 @@ class _RichReplyState extends State<RichReply> {
         builder: (context, size) {
           final width = size.hasBoundedWidth ? size.maxWidth : 420.0;
           final parts = _currentParts();
-          final theme = (width, style, widget.scheme, widget.reasoning);
+          final searchPart = _readingPart(parts);
+          final anchorStamp = searchPart == null
+              ? null
+              : (searchPart, width, style);
+          if (anchorStamp != _jumpedAnchor) {
+            _jumpedAnchor = anchorStamp;
+            if (anchorStamp != null) {
+              WidgetsBinding.instance.addPostFrameCallback((_) async {
+                // The outer chat first places the message sliver at its
+                // center. Align the inner block after that correction.
+                await WidgetsBinding.instance.endOfFrame;
+                if (!mounted || anchorStamp != _jumpedAnchor) return;
+                final anchor = _searchKey.currentContext;
+                if (anchor != null) {
+                  unawaited(Scrollable.ensureVisible(anchor, alignment: .14));
+                }
+              });
+            }
+          }
+          if (!identical(parts, _outlineSource)) {
+            _outlineSource = parts;
+            final found = widget.streaming || widget.reasoning
+                ? const <ReplyHeading>[]
+                : parts.map(ReplyHeading.at).nonNulls.take(60).toList();
+            _outline = found.length > 1 ? found : const [];
+            final offsets = _outline.map((heading) => heading.offset).toSet();
+            if (offsets.length != _outlineKeys.length ||
+                !offsets.every(_outlineKeys.containsKey)) {
+              _children = {};
+            }
+            _outlineKeys.removeWhere((offset, _) => !offsets.contains(offset));
+            _folded.removeWhere((offset) => !offsets.contains(offset));
+            _readingSection = _outline.isEmpty
+                ? 0
+                : _readingSection.clamp(0, _outline.length - 1);
+            for (final heading in _outline) {
+              _outlineKeys.putIfAbsent(heading.offset, GlobalKey.new);
+            }
+          }
+          final anchors = {
+            for (final heading in _outline) heading.offset: heading,
+          };
+          final shownParts = <ReplyPart>[];
+          var folded = false;
+          for (final part in parts) {
+            if (anchors.containsKey(part.offset)) {
+              folded = _folded.contains(part.offset);
+              shownParts.add(part);
+            } else if (!folded) {
+              shownParts.add(part);
+            }
+          }
+
+          final theme = (
+            width,
+            style,
+            widget.scheme,
+            widget.reasoning,
+            widget.classroomMarkers,
+          );
           if (_renderTheme != theme) {
             _renderTheme = theme;
             _children = {};
@@ -430,51 +717,173 @@ class _RichReplyState extends State<RichReply> {
           _children = {};
           final reasoning = widget.reasoning;
           final scheme = widget.scheme;
+          final webMarkers = <ReplyPart, List<(int, WebReplyCitation)>>{};
+          if (!reasoning && widget.webCitations.isNotEmpty) {
+            final hasCr = _shown.contains('\r\n');
+            for (final (i, citation) in widget.webCitations.indexed) {
+              if (citation.offset > _shown.length) continue;
+              final offset = hasCr
+                  ? _shown
+                        .substring(0, citation.offset)
+                        .replaceAll('\r\n', '\n')
+                        .length
+                  : citation.offset;
+              // An emitted marker belongs after the part containing the
+              // final text character at its observed stream position.
+              final anchor = parts.lastIndexWhere(
+                (part) => part.offset < offset,
+              );
+              if (anchor < 0 ||
+                  parts[anchor].kind != ReplyPartKind.markdown ||
+                  _folded.contains(parts[anchor].offset))
+                continue;
+              (webMarkers[parts[anchor]] ??= []).add((i + 1, citation));
+            }
+          }
           return Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              for (final (index, part) in parts.indexed) ...[
+              if (_outline.isNotEmpty) ...[
+                Align(
+                  alignment: AlignmentDirectional.centerStart,
+                  child: Wrap(
+                    spacing: 6,
+                    runSpacing: 5,
+                    children: [
+                      GlassChip(
+                        key: const ValueKey('reply-outline'),
+                        label: '目录 · ${_readingSection + 1}/${_outline.length}',
+                        glass: prism.LiquidGlassStyle.pill(scheme),
+                        onTap: _openOutline,
+                      ),
+                      if (_readingSection > 0 || _folded.isNotEmpty)
+                        GlassChip(
+                          label: _folded.isEmpty ? '折叠前文' : '展开前文',
+                          glass: prism.LiquidGlassStyle.pill(scheme),
+                          onTap: () {
+                            final keep = _outline[_readingSection];
+                            setState(() {
+                              if (_folded.isNotEmpty) {
+                                _folded.clear();
+                              } else {
+                                _folded.addAll(
+                                  _outline
+                                      .take(_readingSection)
+                                      .map((e) => e.offset),
+                                );
+                              }
+                            });
+                            unawaited(_readFrom(keep));
+                          },
+                        ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 9),
+              ],
+              for (final (index, part) in shownParts.indexed) ...[
                 if (index != 0)
                   SizedBox(
-                    height: switch (parts[index - 1].kind) {
+                    height: switch (shownParts[index - 1].kind) {
                       ReplyPartKind.markdown => reasoning ? 9 : 13,
                       ReplyPartKind.literal => 0,
                       _ => 16,
                     },
                   ),
-                _children[part] =
-                    previous[part] ??
-                    PrismPresence(
-                      key: ValueKey((part.offset, part.kind)),
-                      token: part.offset,
-                      animateOnMount:
-                          widget.streaming && index >= parts.length - 3,
-                      child: switch (part.kind) {
-                        ReplyPartKind.markdown || ReplyPartKind.table => _Prose(
-                          source: part.text,
-                          scheme: scheme,
-                          textStyle: style,
-                          width: width,
-                          onOpen: (url) => widget.onOpen(url),
-                          reasoning: reasoning,
-                          table: part.kind == ReplyPartKind.table,
-                        ),
-                        ReplyPartKind.equation => _DisplayMath(
-                          source: part.text,
-                          style: style,
-                          scheme: scheme,
-                        ),
-                        ReplyPartKind.code => _CodeBlock(
-                          part: part,
-                          scheme: scheme,
-                          reasoning: reasoning,
-                          rendersGraph:
-                              part.closed &&
-                              part.language.toLowerCase() == 'mermaid',
-                        ),
-                        ReplyPartKind.literal => Text(part.text, style: style),
-                      },
+                if (_folded.contains(part.offset))
+                  Align(
+                    key: _outlineKeys[part.offset],
+                    alignment: AlignmentDirectional.centerStart,
+                    child: GlassChip(
+                      label: '${anchors[part.offset]!.title} · 已折叠',
+                      glass: prism.LiquidGlassStyle.pill(scheme),
+                      onTap: () => _readFrom(anchors[part.offset]!),
                     ),
+                  )
+                else
+                  _decorateFound(
+                    part.offset == searchPart,
+                    _children[part] =
+                        previous[part] ??
+                        PrismPresence(
+                          key:
+                              _outlineKeys[part.offset] ??
+                              ValueKey((part.offset, part.kind)),
+                          token: part.offset,
+                          animateOnMount:
+                              widget.streaming && index >= parts.length - 3,
+                          child: switch (part.kind) {
+                            ReplyPartKind.markdown ||
+                            ReplyPartKind.table => _Prose(
+                              source: part.text,
+                              scheme: scheme,
+                              textStyle: style,
+                              width: width,
+                              onOpen: (url) => widget.onOpen(url),
+                              reasoning: reasoning,
+                              table: part.kind == ReplyPartKind.table,
+                              classroomMarkers: widget.classroomMarkers,
+                              onClassroomMarker: (id) =>
+                                  widget.onClassroomMarker?.call(id),
+                            ),
+                            ReplyPartKind.equation => _DisplayMath(
+                              source: part.text,
+                              style: style,
+                              scheme: scheme,
+                            ),
+                            ReplyPartKind.code => _CodeBlock(
+                              part: part,
+                              scheme: scheme,
+                              reasoning: reasoning,
+                              rendersGraph:
+                                  part.closed &&
+                                  part.language.toLowerCase() == 'mermaid',
+                            ),
+                            ReplyPartKind.literal => Text(
+                              part.text,
+                              style: style,
+                            ),
+                          },
+                        ),
+                  ),
+                if (part.kind == ReplyPartKind.table && !reasoning)
+                  Align(
+                    alignment: AlignmentDirectional.centerEnd,
+                    child: Wrap(
+                      children: [
+                        ElasticControl(
+                          child: prism.TextButton(
+                            onPressed: () => _chooseCell(context, part.text),
+                            child: const Text('复制单元格'),
+                          ),
+                        ),
+                        _CopyReadingValue(
+                          label: '复制 CSV',
+                          value: () => replyTableCsv(part.text),
+                        ),
+                      ],
+                    ),
+                  ),
+                if (webMarkers[part] case final markers?)
+                  Padding(
+                    padding: const EdgeInsets.only(top: 5),
+                    child: Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: Wrap(
+                        spacing: 5,
+                        runSpacing: 4,
+                        children: [
+                          for (final (number, cite) in markers)
+                            GlassChip(
+                              key: ValueKey('inline-web-cite-$number'),
+                              label: '$number · ${cite.title}',
+                              glass: prism.LiquidGlassStyle.pill(scheme),
+                              onTap: () => widget.onOpen(cite.url),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
               ],
             ],
           );
@@ -493,6 +902,8 @@ class _Prose extends StatelessWidget {
     required this.onOpen,
     required this.reasoning,
     required this.table,
+    required this.classroomMarkers,
+    required this.onClassroomMarker,
   });
 
   final String source;
@@ -502,6 +913,8 @@ class _Prose extends StatelessWidget {
   final ValueChanged<String?> onOpen;
   final bool reasoning;
   final bool table;
+  final Set<String>? classroomMarkers;
+  final ValueChanged<String> onClassroomMarker;
 
   @override
   Widget build(BuildContext context) {
@@ -534,8 +947,20 @@ class _Prose extends StatelessWidget {
         data: source,
         selectable: !table,
         onTapLink: reasoning ? null : (_, href, title) => onOpen(href),
-        inlineSyntaxes: [_MathSyntax()],
-        builders: {'glass-math': _InlineMathBuilder(width, textStyle)},
+        inlineSyntaxes: [
+          _MathSyntax(),
+          if (!reasoning && classroomMarkers != null) _ClassroomMarkerSyntax(),
+        ],
+        builders: {
+          'glass-math': _InlineMathBuilder(width, textStyle),
+          if (classroomMarkers case final ids? when !reasoning)
+            'classroom-marker': _ClassroomMarkerBuilder(
+              ids,
+              textStyle,
+              scheme,
+              onClassroomMarker,
+            ),
+        },
         // An answer can open a reference explicitly. Never fetch model-
         // provided image URLs as part of Markdown layout or rendering.
         sizedImageBuilder: (image) {
@@ -635,6 +1060,77 @@ class _Prose extends StatelessWidget {
   }
 }
 
+/// Parse a standalone bracketed classroom marker as presentation only. Inline
+/// code is consumed by the Markdown code syntax; fenced code never enters
+/// the Markdown widget. A real Markdown link or reference remains a link.
+class _ClassroomMarkerSyntax extends md.InlineSyntax {
+  _ClassroomMarkerSyntax()
+    : super(
+        r'\[(C[1-9][0-9]{0,8}|D[1-9][0-9]{0,8}\.[1-9][0-9]{0,8}|Q[1-9][0-9]{0,8})\](?![\[(:])',
+      );
+
+  @override
+  bool onMatch(md.InlineParser parser, Match match) {
+    final id = match[1]!;
+    if (parser.document.linkReferences.containsKey(id.toLowerCase()))
+      return false;
+    parser.addNode(md.Element.empty('classroom-marker')..attributes['id'] = id);
+    return true;
+  }
+}
+
+class _ClassroomMarkerBuilder extends MarkdownElementBuilder {
+  _ClassroomMarkerBuilder(this.ids, this.style, this.scheme, this.open);
+  final Set<String> ids;
+  final TextStyle style;
+  final prism.ColorScheme scheme;
+  final ValueChanged<String> open;
+
+  @override
+  Widget? visitElementAfterWithContext(
+    BuildContext context,
+    md.Element element,
+    TextStyle? preferredStyle,
+    TextStyle? parentStyle,
+  ) {
+    final id = element.attributes['id']!;
+    final valid = ids.contains(id);
+    final source = id.startsWith('Q') ? '对话引用' : '课堂来源';
+    final body = Text(
+      '[$id]',
+      style: (parentStyle ?? style).copyWith(
+        color: valid ? scheme.primary : scheme.onSurfaceVariant,
+        decoration: valid ? TextDecoration.underline : null,
+        decorationColor: valid ? scheme.primary : null,
+      ),
+    );
+    if (!valid) {
+      return Semantics(
+        label: '无法验证的$source $id',
+        container: true,
+        excludeSemantics: true,
+        child: prism.Tooltip(
+          message: '无法验证的$source',
+          excludeFromSemantics: true,
+          child: body,
+        ),
+      );
+    }
+    return Semantics(
+      label: '查看$source $id',
+      container: true,
+      button: true,
+      excludeSemantics: true,
+      onTap: () => open(id),
+      child: GestureDetector(
+        excludeFromSemantics: true,
+        onTap: () => open(id),
+        child: body,
+      ),
+    );
+  }
+}
+
 class _MathSyntax extends md.InlineSyntax {
   _MathSyntax()
     : super(
@@ -698,6 +1194,133 @@ Widget _formula(String tex, TextStyle style, MathStyle mathStyle) {
   );
 }
 
+List<List<String>> replyTableCells(String source) {
+  final doc = md.Document(
+    extensionSet: md.ExtensionSet.gitHubFlavored,
+    encodeHtml: false,
+  );
+  final rows = <List<String>>[];
+  void visit(md.Node node) {
+    if (node is! md.Element) return;
+    if (node.tag == 'tr') {
+      rows.add([
+        for (final cell
+            in (node.children ?? const <md.Node>[]).whereType<md.Element>())
+          if (cell.tag == 'td' || cell.tag == 'th') cell.textContent,
+      ]);
+    } else if (const {'table', 'thead', 'tbody', 'tfoot'}.contains(node.tag)) {
+      for (final child in node.children ?? const <md.Node>[]) {
+        visit(child);
+      }
+    }
+  }
+
+  for (final node in doc.parseLines(source.split('\n'))) {
+    visit(node);
+  }
+  return rows;
+}
+
+String replyTableCsv(String source) {
+  String escape(String text) {
+    final safe = RegExp(r'^[=\t\r]|^[+@-][A-Za-z_]').hasMatch(text)
+        ? "'$text"
+        : text;
+    return '"${safe.replaceAll('"', '""')}"';
+  }
+
+  return replyTableCells(
+    source,
+  ).map((row) => row.map(escape).join(',')).join('\r\n');
+}
+
+Future<void> _chooseCell(BuildContext context, String source) async {
+  final cells = replyTableCells(source);
+  final selected = await prism.showFormSheet<String>(
+    context: context,
+    builder: (context) => SizedBox(
+      height: (MediaQuery.sizeOf(context).height * .62)
+          .clamp(160, 500)
+          .toDouble(),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (prism.ScaffoldSurface.of(context).hasDragHandle)
+            const Center(child: prism.SheetDragHandle()),
+          Padding(
+            padding: const EdgeInsets.all(14),
+            child: Text('复制单元格', style: prism.AppTextStyle.title2.of(context)),
+          ),
+          Expanded(
+            child: ListView.builder(
+              itemCount: cells.length,
+              itemBuilder: (_, index) => SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: Row(
+                  children: [
+                    for (final cell in cells[index])
+                      SizedBox(
+                        width: 124,
+                        child: prism.TextButton(
+                          onPressed: () => Navigator.pop(context, cell),
+                          child: Text(
+                            cell,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+  if (selected != null) await Clipboard.setData(ClipboardData(text: selected));
+}
+
+class _CopyReadingValue extends StatefulWidget {
+  const _CopyReadingValue({required this.label, required this.value});
+  final String label;
+  final String Function() value;
+  @override
+  State<_CopyReadingValue> createState() => _CopyReadingValueState();
+}
+
+class _CopyReadingValueState extends State<_CopyReadingValue> {
+  bool _copied = false;
+  Timer? _timer;
+  Future<void> _copy() async {
+    final text = widget.value();
+    if (text.isEmpty) return;
+    await Clipboard.setData(ClipboardData(text: text));
+    if (!mounted) return;
+    _timer?.cancel();
+    setState(() => _copied = true);
+    _timer = Timer(const Duration(seconds: 1), () {
+      if (mounted) setState(() => _copied = false);
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => ElasticControl(
+    child: prism.TextButton(
+      onPressed: _copy,
+      child: Text(_copied ? '已复制' : widget.label),
+    ),
+  );
+}
+
 class _DisplayMath extends StatelessWidget {
   const _DisplayMath({
     required this.source,
@@ -714,13 +1337,19 @@ class _DisplayMath extends StatelessWidget {
       color: scheme.primary.withValues(alpha: .04),
       shape: prism.AppShape.md,
     ),
-    child: Align(
-      alignment: AlignmentDirectional.centerStart,
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 13),
-        child: _formula(source, style, MathStyle.display),
-      ),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 13),
+          child: _formula(source, style, MathStyle.display),
+        ),
+        Align(
+          alignment: AlignmentDirectional.centerEnd,
+          child: _CopyReadingValue(label: '复制 LaTeX', value: () => source),
+        ),
+      ],
     ),
   );
 }
@@ -743,8 +1372,9 @@ class _CodeBlock extends StatefulWidget {
 }
 
 class _CodeBlockState extends State<_CodeBlock> {
-  bool _copied = false;
-  bool _source = false;
+  bool _copied = false, _saving = false;
+  String? _saveError;
+  bool _source = false, _wrap = false;
   Timer? _timer;
   String? _lastSource;
   String? _lastLanguage;
@@ -759,6 +1389,86 @@ class _CodeBlockState extends State<_CodeBlock> {
     _timer = Timer(const Duration(seconds: 1), () {
       if (mounted) setState(() => _copied = false);
     });
+  }
+
+  Future<void> _saveDiagram() async {
+    if (_saving) return;
+    final data = mermaidFlowchartSvg(widget.part.text);
+    if (data == null) return;
+    setState(() {
+      _saving = true;
+      _saveError = null;
+    });
+    try {
+      await FilePicker.platform.saveFile(
+        fileName: '流程图.svg',
+        bytes: Uint8List.fromList(utf8.encode(data)),
+      );
+    } catch (_) {
+      if (mounted) setState(() => _saveError = '无法保存流程图');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Future<void> _enlargeDiagram() => prism.showFormSheet<void>(
+    context: context,
+    builder: (context) => Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (prism.ScaffoldSurface.of(context).hasDragHandle)
+          const Center(child: prism.SheetDragHandle()),
+        MermaidFlowchart(
+          source: widget.part.text,
+          scheme: widget.scheme,
+          maxHeight: (MediaQuery.sizeOf(context).height * .63)
+              .clamp(120, 580)
+              .toDouble(),
+          fallback: const Text('此图仅支持查看源码'),
+        ),
+      ],
+    ),
+  );
+
+  Future<void> _saveSource() async {
+    if (_saving) return;
+    final extension = switch (widget.part.language.toLowerCase()) {
+      'dart' => 'dart',
+      'python' || 'py' => 'py',
+      'javascript' || 'js' => 'js',
+      'typescript' || 'ts' => 'ts',
+      'cpp' || 'c++' => 'cpp',
+      'c' ||
+      'cs' ||
+      'java' ||
+      'kt' ||
+      'go' ||
+      'rs' ||
+      'html' ||
+      'css' ||
+      'sql' ||
+      'json' ||
+      'xml' ||
+      'yaml' ||
+      'sh' ||
+      'swift' => widget.part.language.toLowerCase(),
+      'mermaid' => 'mmd',
+      _ => 'txt',
+    };
+    setState(() {
+      _saving = true;
+      _saveError = null;
+    });
+    try {
+      await FilePicker.platform.saveFile(
+        fileName: '代码.$extension',
+        bytes: Uint8List.fromList(utf8.encode(widget.part.text)),
+      );
+    } catch (_) {
+      if (mounted) setState(() => _saveError = '无法保存源码');
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
   }
 
   @override
@@ -826,6 +1536,27 @@ class _CodeBlockState extends State<_CodeBlock> {
                       onPressed: () => unawaited(_copy()),
                       child: Text(_copied ? '已复制' : '复制代码'),
                     ),
+                    if (graph && !widget.reasoning) ...[
+                      prism.TextButton(
+                        onPressed: _enlargeDiagram,
+                        child: const Text('放大'),
+                      ),
+                      prism.TextButton(
+                        onPressed: _saving ? null : _saveDiagram,
+                        child: const Text('保存 SVG'),
+                      ),
+                    ],
+                    if (!graph && part.closed)
+                      prism.TextButton(
+                        key: const ValueKey('code-wrap-toggle'),
+                        onPressed: () => setState(() => _wrap = !_wrap),
+                        child: Text(_wrap ? '取消换行' : '自动换行'),
+                      ),
+                    if (!widget.reasoning && part.closed)
+                      prism.TextButton(
+                        onPressed: _saving ? null : _saveSource,
+                        child: const Text('保存源码'),
+                      ),
                   ],
                 );
                 final narrow =
@@ -853,6 +1584,11 @@ class _CodeBlockState extends State<_CodeBlock> {
             ),
           ),
         ),
+        if (_saveError case final error?)
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 11, vertical: 5),
+            child: Semantics(liveRegion: true, child: Text(error)),
+          ),
         if (graph)
           MermaidFlowchart(
             source: part.text,
@@ -887,32 +1623,37 @@ class _CodeBlockState extends State<_CodeBlock> {
       return _LazyCodeBody(
         source: part.text,
         language: part.closed ? part.language : '',
+        wrap: _wrap,
         scheme: scheme,
       );
     }
-    return SingleChildScrollView(
-      scrollDirection: Axis.horizontal,
-      padding: const EdgeInsetsDirectional.fromSTEB(13, 10, 13, 13),
-      child: prism.SelectionArea(
-        child: Text.rich(
-          TextSpan(
-            style: TextStyle(
-              fontFamily: 'monospace',
-              fontSize: 13,
-              height: 1.5,
-              color: scheme.onSurface,
-            ),
-            children: [
-              if (part.closed && _parsed(part.text, part.language) != null)
-                for (final node in _nodes!) _token(node, scheme)
-              else
-                TextSpan(text: part.text),
-            ],
+    const inset = EdgeInsetsDirectional.fromSTEB(13, 10, 13, 13);
+    final code = prism.SelectionArea(
+      child: Text.rich(
+        TextSpan(
+          style: TextStyle(
+            fontFamily: 'monospace',
+            fontSize: 13,
+            height: 1.5,
+            color: scheme.onSurface,
           ),
-          softWrap: false,
+          children: [
+            if (part.closed && _parsed(part.text, part.language) != null)
+              for (final node in _nodes!) _token(node, scheme)
+            else
+              TextSpan(text: part.text),
+          ],
         ),
+        softWrap: _wrap,
       ),
     );
+    return _wrap
+        ? Padding(padding: inset, child: code)
+        : SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            padding: inset,
+            child: code,
+          );
   }
 }
 
@@ -924,9 +1665,11 @@ class _LazyCodeBody extends StatefulWidget {
     required this.source,
     required this.language,
     required this.scheme,
+    required this.wrap,
   });
 
   final String source, language;
+  final bool wrap;
   final prism.ColorScheme scheme;
 
   @override
@@ -994,7 +1737,12 @@ class _LazyCodeBodyState extends State<_LazyCodeBody> {
       color: widget.scheme.onSurface,
     );
     if (_runs.isEmpty || text.isEmpty) {
-      return Text(text, maxLines: 1, softWrap: false, style: style);
+      return Text(
+        text,
+        maxLines: widget.wrap ? null : 1,
+        softWrap: widget.wrap,
+        style: style,
+      );
     }
     final end = start + text.length;
     var lo = 0, hi = _runs.length;
@@ -1028,8 +1776,8 @@ class _LazyCodeBodyState extends State<_LazyCodeBody> {
     if (end > cursor) spans.add(TextSpan(text: text.substring(cursor - start)));
     return Text.rich(
       TextSpan(children: spans),
-      maxLines: 1,
-      softWrap: false,
+      maxLines: widget.wrap ? null : 1,
+      softWrap: widget.wrap,
       style: style,
     );
   }
@@ -1064,6 +1812,18 @@ class _LazyCodeBodyState extends State<_LazyCodeBody> {
         final contentWidth = (_widest * size + 26)
             .clamp(box.maxWidth, double.infinity)
             .toDouble();
+        final rows = ListView.builder(
+          key: const ValueKey('lazy-code-viewport'),
+          controller: _scroll,
+          primary: false,
+          padding: const EdgeInsets.symmetric(vertical: 8),
+          itemExtent: widget.wrap ? null : rowHeight,
+          itemCount: _rows.length,
+          itemBuilder: (_, i) => Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 13),
+            child: _line(i),
+          ),
+        );
         return SizedBox(
           height: (_rows.length * rowHeight + 20).clamp(56.0, 340.0).toDouble(),
           child: RawScrollbar(
@@ -1072,25 +1832,13 @@ class _LazyCodeBodyState extends State<_LazyCodeBody> {
             padding: const EdgeInsets.symmetric(horizontal: 3),
             thumbColor: widget.scheme.onSurface.withValues(alpha: .3),
             notificationPredicate: (note) => note.metrics.axis == Axis.vertical,
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              primary: false,
-              child: SizedBox(
-                width: contentWidth,
-                child: ListView.builder(
-                  key: const ValueKey('lazy-code-viewport'),
-                  controller: _scroll,
-                  primary: false,
-                  padding: const EdgeInsets.symmetric(vertical: 8),
-                  itemExtent: rowHeight,
-                  itemCount: _rows.length,
-                  itemBuilder: (_, i) => Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 13),
-                    child: _line(i),
+            child: widget.wrap
+                ? rows
+                : SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    primary: false,
+                    child: SizedBox(width: contentWidth, child: rows),
                   ),
-                ),
-              ),
-            ),
           ),
         );
       },

@@ -1,3 +1,13 @@
+enum DeepSeekUsagePurpose {
+  chat('对话'),
+  continuation('续写'),
+  prediction('提示词预测'),
+  auxiliary('辅助请求');
+
+  const DeepSeekUsagePurpose(this.label);
+  final String label;
+}
+
 /// Usage is measured by DeepSeek and grouped by API request, not by message.
 /// A continued response has multiple requests; a fork may share old requests.
 class DeepSeekUsage {
@@ -26,7 +36,13 @@ class DeepSeekUsage {
       DeepSeekUsage([...records, ...other.records]);
 
   int get requests => records.length;
-  int get incomplete => records.where((record) => !record.complete).length;
+  int get incomplete =>
+      records.where((record) => !record.complete && record.measured).length;
+  int get unmeasured => records.where((record) => !record.measured).length;
+  DeepSeekUsage forPurpose(DeepSeekUsagePurpose purpose) =>
+      DeepSeekUsage(records.where((record) => record.purpose == purpose));
+  DeepSeekUsage get measuredOnly =>
+      DeepSeekUsage(records.where((record) => record.measured));
   int get uncachedInput => _sum((record) => record.uncachedInput);
   int get cachedInput => _sum((record) => record.cachedInput);
   int get cacheCreationInput => _sum((record) => record.cacheCreationInput);
@@ -86,13 +102,17 @@ class DeepSeekUsageRecord {
     this.searches = 0,
     this.fetches = 0,
     this.complete = false,
+    this.purpose = DeepSeekUsagePurpose.chat,
+    this.measured = true,
+    this.priceBreakdownKnown = true,
   });
 
   final String id, model;
   final DateTime startedAt, reportedAt;
   final int uncachedInput, cachedInput, cacheCreationInput, output;
   final int thought, safety, searches, fetches;
-  final bool complete;
+  final bool complete, measured, priceBreakdownKnown;
+  final DeepSeekUsagePurpose purpose;
 
   /// DeepSeek Messages uses cumulative usage across the current request.
   /// message_start often has only input; later deltas may omit unchanged keys.
@@ -123,12 +143,65 @@ class DeepSeekUsageRecord {
       searches: _count(tools is Map ? tools['tool_search'] : null, searches),
       fetches: _count(tools is Map ? tools['tool_fetch'] : null, fetches),
       complete: this.complete || complete,
+      purpose: purpose,
+      priceBreakdownKnown: priceBreakdownKnown,
+      measured:
+          measured ||
+          const [
+            'input_tokens',
+            'cache_read_input_tokens',
+            'cache_creation_input_tokens',
+            'output_tokens',
+          ].any((key) => usage[key] is int && (usage[key] as int) >= 0),
+    );
+  }
+
+  /// Chat Completions usage counts total input, unlike Messages usage.
+  DeepSeekUsageRecord withCompletions(
+    Map<dynamic, dynamic>? usage,
+    DateTime at,
+  ) {
+    bool valid(Object? value) => value is int && value >= 0;
+    final rawInput = usage?['prompt_tokens'];
+    final rawOutput = usage?['completion_tokens'];
+    final details = usage?['prompt_tokens_details'];
+    final hit =
+        usage?['prompt_cache_hit_tokens'] ??
+        (details is Map ? details['cached_tokens'] : null);
+    final miss = usage?['prompt_cache_miss_tokens'];
+    final knownInput = valid(rawInput) || (valid(hit) && valid(miss));
+    final knownOutput = valid(rawOutput);
+    final totalInput = valid(rawInput)
+        ? _count(rawInput)
+        : _count(hit) + _count(miss);
+    final knownHit =
+        (valid(hit)
+                ? _count(hit)
+                : valid(miss)
+                ? totalInput - _count(miss)
+                : 0)
+            .clamp(0, totalInput);
+    return DeepSeekUsageRecord(
+      id: id,
+      model: model,
+      startedAt: startedAt,
+      reportedAt: at,
+      purpose: purpose,
+      measured: knownInput || knownOutput,
+      complete: knownInput && knownOutput,
+      priceBreakdownKnown:
+          knownInput &&
+          knownOutput &&
+          (valid(hit) || valid(miss) || totalInput == 0),
+      uncachedInput: knownInput ? totalInput - knownHit : 0,
+      cachedInput: knownInput ? knownHit : 0,
+      output: _count(rawOutput),
     );
   }
 
   TokenCost? get cost {
     final rate = _pricing[model];
-    if (rate == null) return null;
+    if (rate == null || !measured || !priceBreakdownKnown) return null;
     final regular =
         (uncachedInput + cacheCreationInput) * rate.uncached +
         cachedInput * rate.cached +
@@ -155,6 +228,9 @@ class DeepSeekUsageRecord {
     'searches': searches,
     'fetches': fetches,
     'complete': complete,
+    'purpose': purpose.name,
+    'measured': measured,
+    if (!priceBreakdownKnown) 'priceBreakdownKnown': false,
   };
 
   static DeepSeekUsageRecord? tryFromJson(Map<dynamic, dynamic> json) {
@@ -183,6 +259,12 @@ class DeepSeekUsageRecord {
       searches: _count(json['searches']),
       fetches: _count(json['fetches']),
       complete: json['complete'] == true,
+      purpose: DeepSeekUsagePurpose.values.firstWhere(
+        (item) => item.name == json['purpose'],
+        orElse: () => DeepSeekUsagePurpose.chat,
+      ),
+      measured: json['measured'] != false,
+      priceBreakdownKnown: json['priceBreakdownKnown'] != false,
     );
   }
 }

@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
@@ -322,6 +323,128 @@ _Layout _layout(Flowchart graph) {
   );
 }
 
+(Offset start, Offset first, Offset second, Offset end) _curve(
+  _Layout layout,
+  FlowEdge edge,
+) {
+  final a = layout.boxes[edge.from]!, b = layout.boxes[edge.to]!;
+  if (edge.from == edge.to) {
+    final start = a.centerRight.translate(0, -10);
+    final end = a.centerRight.translate(0, 10);
+    return (start, start.translate(28, -20), end.translate(28, 20), end);
+  }
+  if (layout.horizontal) {
+    final advances = (b.center.dx - a.center.dx).abs() > 1
+        ? b.center.dx > a.center.dx
+        : b.center.dy > a.center.dy;
+    final same = (a.center.dx - b.center.dx).abs() < 1;
+    final start = same || advances ? a.centerRight : a.centerLeft;
+    final end = !same && advances ? b.centerLeft : b.centerRight;
+    final middle = same ? a.right + 24 : (start.dx + end.dx) / 2;
+    return (start, Offset(middle, start.dy), Offset(middle, end.dy), end);
+  }
+  final advances = (b.center.dy - a.center.dy).abs() > 1
+      ? b.center.dy > a.center.dy
+      : b.center.dx > a.center.dx;
+  final same = (a.center.dy - b.center.dy).abs() < 1;
+  final start = same || advances ? a.bottomCenter : a.topCenter;
+  final end = !same && advances ? b.topCenter : b.bottomCenter;
+  final middle = same ? a.bottom + 23 : (start.dy + end.dy) / 2;
+  return (start, Offset(start.dx, middle), Offset(end.dx, middle), end);
+}
+
+String? mermaidFlowchartSvg(String input) {
+  final graph = parseMermaidFlowchart(input);
+  if (graph == null) return null;
+  final layout = _layout(graph);
+  String xy(Offset p) => '${p.dx} ${p.dy}';
+  String safe(String value) => const HtmlEscape().convert(
+    String.fromCharCodes(
+      value.runes
+          .where(
+            (c) => c == 10 || c == 9 || c >= 32 && c != 0xfffe && c != 0xffff,
+          )
+          .take(512),
+    ),
+  );
+  final out = StringBuffer()
+    ..write(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="-12 -12 ${layout.size.width + 24} ${layout.size.height + 24}" role="img">',
+    )
+    ..write(
+      '<title>Flowchart</title><defs><marker id="arrow" markerWidth="8" markerHeight="7" refX="7" refY="3.5" orient="auto-start-reverse"><path d="M0 0 L7 3.5 L0 7 Z" fill="#52647a"/></marker></defs>',
+    )
+    ..write(
+      '<rect x="-12" y="-12" width="${layout.size.width + 24}" height="${layout.size.height + 24}" fill="#ffffff"/>',
+    );
+  for (final edge in graph.edges) {
+    final (start, first, second, end) = _curve(layout, edge);
+    out.write(
+      '<path d="M${xy(start)} C${xy(first)} ${xy(second)} ${xy(end)}" fill="none" stroke="#52647a" stroke-width="${edge.bold ? 2.5 : 1.45}"',
+    );
+    if (edge.dotted) out.write(' stroke-dasharray="3 4"');
+    if (edge.arrow) out.write(' marker-end="url(#arrow)"');
+    if (edge.reverseArrow) out.write(' marker-start="url(#arrow)"');
+    out.write('/>');
+    if (edge.label.isNotEmpty) {
+      final center = Offset.lerp(start, end, .5)!;
+      out.write(
+        '<text x="${center.dx}" y="${center.dy}" text-anchor="middle" font-family="sans-serif" font-size="9" fill="#192839" stroke="#ffffff" stroke-width="3" paint-order="stroke">${safe(edge.label)}</text>',
+      );
+    }
+  }
+  for (final node in graph.nodes) {
+    final box = layout.boxes[node.id]!;
+    final center = box.center;
+    const appearance = ' fill="#eef3fa" stroke="#52647a" stroke-width="1.1"';
+    if (node.shape == FlowNodeShape.decision) {
+      out.write(
+        '<polygon points="${center.dx},${box.top} ${box.right},${center.dy} ${center.dx},${box.bottom} ${box.left},${center.dy}"$appearance/>',
+      );
+    } else if (node.shape == FlowNodeShape.circle) {
+      out.write(
+        '<ellipse cx="${center.dx}" cy="${center.dy}" rx="${box.width / 2}" ry="${box.height / 2}"$appearance/>',
+      );
+    } else {
+      final radius = switch (node.shape) {
+        FlowNodeShape.stadium => 30,
+        FlowNodeShape.round => 17,
+        FlowNodeShape.database => 13,
+        _ => 8,
+      };
+      out.write(
+        '<rect x="${box.left}" y="${box.top}" width="${box.width}" height="${box.height}" rx="$radius"$appearance/>',
+      );
+      if (node.shape == FlowNodeShape.process) {
+        out.write(
+          '<path d="M${box.left + 8} ${box.top + 1} V${box.bottom - 1} M${box.right - 8} ${box.top + 1} V${box.bottom - 1}" stroke="#52647a" fill="none"/>',
+        );
+      } else if (node.shape == FlowNodeShape.database) {
+        out.write(
+          '<path d="M${box.left} ${box.top + 7.5} A${box.width / 2} 7.5 0 0 0 ${box.right} ${box.top + 7.5}" stroke="#52647a" fill="none"/>',
+        );
+      }
+    }
+    final lines = node.label.split('\n');
+    final dx = center.dx, dy = center.dy - (lines.take(2).length - 1) * 7 + 4;
+    out.write(
+      '<text x="$dx" y="$dy" text-anchor="middle" font-family="sans-serif" font-size="11" fill="#192839">',
+    );
+    for (final (index, line) in lines.take(2).indexed) {
+      final units = line.runes.toList();
+      final label = units.length <= 15
+          ? line
+          : '${String.fromCharCodes(units.take(14))}…';
+      out.write(
+        '<tspan x="$dx" dy="${index == 0 ? 0 : 14}">${safe(label)}</tspan>',
+      );
+    }
+    out.write('</text>');
+  }
+  out.write('</svg>');
+  return out.toString();
+}
+
 /// The canvas has no scripts, images or interactive links. Panning and zooming
 /// are native gestures and only affect this preview.
 class MermaidFlowchart extends StatefulWidget {
@@ -330,11 +453,13 @@ class MermaidFlowchart extends StatefulWidget {
     required this.source,
     required this.scheme,
     required this.fallback,
+    this.maxHeight = 350,
   });
 
   final String source;
   final prism.ColorScheme scheme;
   final Widget fallback;
+  final double maxHeight;
 
   @override
   State<MermaidFlowchart> createState() => _MermaidFlowchartState();
@@ -371,7 +496,7 @@ class _MermaidFlowchartState extends State<MermaidFlowchart> {
         .of(context, emphasized: true)
         .copyWith(color: scheme.onSurface);
     return SizedBox(
-      height: positions.size.height.clamp(110.0, 350.0),
+      height: positions.size.height.clamp(110.0, widget.maxHeight),
       child: InteractiveViewer(
         key: const ValueKey('mermaid-flowchart'),
         minScale: 0.75,
@@ -447,61 +572,15 @@ class _Painter extends CustomPainter {
   @override
   void paint(Canvas canvas, Size size) {
     for (final edge in graph.edges) {
-      final a = layout.boxes[edge.from]!, b = layout.boxes[edge.to]!;
       final paint = Paint()
         ..color = scheme.primary.withValues(alpha: .72)
         ..strokeWidth = edge.bold ? 2.5 : 1.45
         ..style = PaintingStyle.stroke
         ..strokeCap = StrokeCap.round;
-      final path = Path();
-      Offset start, end, tangent;
-      if (edge.from == edge.to) {
-        start = a.centerRight.translate(0, -10);
-        end = a.centerRight.translate(0, 10);
-        tangent = end.translate(28, 0);
-        path
-          ..moveTo(start.dx, start.dy)
-          ..cubicTo(
-            start.dx + 28,
-            start.dy - 20,
-            tangent.dx,
-            tangent.dy + 20,
-            end.dx,
-            end.dy,
-          );
-      } else if (layout.horizontal) {
-        final advances = ((b.center.dx - a.center.dx).abs() > 1)
-            ? b.center.dx > a.center.dx
-            : b.center.dy > a.center.dy;
-        start = advances ? a.centerRight : a.centerLeft;
-        end = advances ? b.centerLeft : b.centerRight;
-        var middle = (start.dx + end.dx) / 2;
-        if ((a.center.dx - b.center.dx).abs() < 1) {
-          start = a.centerRight;
-          end = b.centerRight;
-          middle = a.right + 24;
-        }
-        tangent = Offset(middle, end.dy);
-        path
-          ..moveTo(start.dx, start.dy)
-          ..cubicTo(middle, start.dy, middle, end.dy, end.dx, end.dy);
-      } else {
-        final advances = ((b.center.dy - a.center.dy).abs() > 1)
-            ? b.center.dy > a.center.dy
-            : b.center.dx > a.center.dx;
-        start = advances ? a.bottomCenter : a.topCenter;
-        end = advances ? b.topCenter : b.bottomCenter;
-        var middle = (start.dy + end.dy) / 2;
-        if ((a.center.dy - b.center.dy).abs() < 1) {
-          start = a.bottomCenter;
-          end = b.bottomCenter;
-          middle = a.bottom + 23;
-        }
-        tangent = Offset(end.dx, middle);
-        path
-          ..moveTo(start.dx, start.dy)
-          ..cubicTo(start.dx, middle, end.dx, middle, end.dx, end.dy);
-      }
+      final (start, first, tangent, end) = _curve(layout, edge);
+      final path = Path()
+        ..moveTo(start.dx, start.dy)
+        ..cubicTo(first.dx, first.dy, tangent.dx, tangent.dy, end.dx, end.dy);
       if (edge.dotted) {
         for (final metric in path.computeMetrics()) {
           for (double pos = 0; pos < metric.length; pos += 7) {

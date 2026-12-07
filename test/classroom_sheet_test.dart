@@ -51,6 +51,84 @@ void _mobile(WidgetTester tester) {
 
 void main() {
   testWidgets(
+    'local index finds and quotes the original passage without a remote task',
+    (tester) async {
+      _mobile(tester);
+      final moment = DateTime(2026, 12, 7, 15, 5);
+      final first = ClassroomSnippet(id: 'C1', at: moment, text: '「两段锁协议」介绍');
+      final later = ClassroomSnippet(
+        id: 'C2',
+        at: moment.add(const Duration(minutes: 6)),
+        text: 'MVCC 原文',
+      );
+      final documents = [
+        ClassroomFile(
+          id: 'D1',
+          title: '概念.pdf',
+          snippets: [
+            ClassroomSnippet(
+              id: 'D1.1',
+              at: moment,
+              text: '课程术语「数据隔离」',
+              displayLabel: '[D1.1] · 第 1 页',
+            ),
+          ],
+        ),
+      ];
+      final snapshot = ClassroomViewState(
+        phase: ClassroomPhase.paused,
+        snippets: [first, later],
+        files: documents,
+      );
+      expect(
+        classroomIndex(snapshot, terms: true).map((item) => item.label),
+        containsAll(['MVCC', '两段锁协议', '数据隔离']),
+      );
+      expect(classroomIndex(snapshot, query: '15:11').single.source.id, 'C2');
+      final state = ValueNotifier(snapshot);
+      addTearDown(state.dispose);
+      ClassroomQuote? quote;
+      Future<void> noAction() async =>
+          fail('Local navigation must not start external work');
+      await tester.pumpWidget(
+        _harness(
+          state,
+          start: noAction,
+          stop: noAction,
+          add: noAction,
+          remove: (_) => noAction(),
+          quote: (item) => quote = item,
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('打开课堂'));
+      await tester.pumpAndSettle();
+      final open = find.byKey(const ValueKey('open-classroom-index'));
+      await tester.ensureVisible(open);
+      await tester.tap(open);
+      await tester.pumpAndSettle();
+      final edit = find.descendant(
+        of: find.byType(prism.SearchField),
+        matching: find.byType(EditableText),
+      );
+      await tester.enterText(edit, '数据隔离');
+      await tester.pump(const Duration(milliseconds: 260));
+      await tester.pumpAndSettle();
+      final result = find.byKey(
+        const ValueKey(('classroom-nav', 'D1.1', '[D1.1] · 第 1 页')),
+      );
+      await tester.tap(result);
+      await tester.pumpAndSettle();
+      expect(find.text('原文 · D1.1'), findsOneWidget);
+      final reference = find.byKey(const ValueKey('classroom-quote-D1.1'));
+      await tester.tap(reference);
+      await tester.pumpAndSettle();
+      expect(quote?.snippetId, 'D1.1');
+      expect(quote?.text, '课程术语「数据隔离」');
+    },
+  );
+
+  testWidgets(
     'confirms before capture and keeps stop and file actions accessible',
     (tester) async {
       _mobile(tester);
@@ -173,6 +251,11 @@ void main() {
     expect(captured?.snippetId, 'example');
     expect(captured?.at, at);
     expect(captured?.text, 'beta');
+    expect(find.text('课堂'), findsOneWidget);
+    expect(captured?.start, 6);
+    expect(captured?.end, 10);
+    await tester.tap(find.byKey(const ValueKey('classroom-use-quotes')));
+    await tester.pumpAndSettle();
     expect(find.text('课堂'), findsNothing);
     expect(tester.takeException(), isNull);
   });
@@ -247,6 +330,9 @@ void main() {
       await tester.pumpAndSettle();
       expect(captured?.snippetId, 'paper-2');
       expect(captured?.text, '可核对的第二段');
+      expect(find.text('[D1.2]'), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('classroom-use-quotes')));
+      await tester.pumpAndSettle();
       expect(find.text('打开课堂'), findsOneWidget);
       expect(find.text('[D1.2]'), findsNothing);
       expect(tester.takeException(), isNull);

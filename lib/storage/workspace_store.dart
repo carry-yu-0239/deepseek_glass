@@ -9,6 +9,9 @@ import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/workspace.dart';
+import '../models/generation_overrides.dart';
+import '../services/workspace_naming.dart';
+import 'encrypted_file_blob.dart';
 
 class WorkspaceException implements Exception {
   const WorkspaceException(this.message);
@@ -53,7 +56,6 @@ class WorkspaceStore {
   static const _dirName = 'glassseek-workspace-v1';
   static const _stageName = 'glassseek-workspace-send-v1';
   static const _indexName = 'workspace.index';
-  static const _blockSize = 128 * 1024;
   static const _overhead = 28;
   static const _maxIndexSize = 8 * 1024 * 1024;
   static Future<void> _tail = Future.value();
@@ -62,6 +64,7 @@ class WorkspaceStore {
   static const maxProjectPromptLength = 10000;
   static const maxProjects = 60;
   static const maxFiles = 240;
+  static const _maxPendingDeletions = 240;
   static const maxTotalBytes = 512 * 1024 * 1024;
   static const maxFilesPerSend = 5;
 
@@ -178,9 +181,26 @@ class WorkspaceStore {
                 WorkspaceFile.fromJson(Map<String, dynamic>.from(entry as Map)),
           )
           .toList();
+      final pending = <String, Set<String>>{
+        for (final entry
+            in (value['pendingDeletions'] as Map? ?? const {}).entries)
+          entry.key as String: Set<String>.unmodifiable(
+            (entry.value as List).cast<String>(),
+          ),
+      };
       final projectIds = {for (final project in projects) project.id};
       final fileIds = {for (final file in files) file.id};
-      if (projectIds.length != projects.length ||
+      if (pending.length > _maxPendingDeletions ||
+          pending.entries.any(
+            (entry) =>
+                !_validId.hasMatch(entry.key) ||
+                projectIds.contains(entry.key) ||
+                entry.value.length > maxFiles ||
+                entry.value.any(
+                  (id) => !_validId.hasMatch(id) || fileIds.contains(id),
+                ),
+          ) ||
+          projectIds.length != projects.length ||
           fileIds.length != files.length ||
           projects.length > maxProjects ||
           files.length > maxFiles ||
@@ -206,6 +226,7 @@ class WorkspaceStore {
       return WorkspaceSnapshot(
         projects: List.unmodifiable(projects),
         files: List.unmodifiable(files),
+        pendingDeletions: Map.unmodifiable(pending),
       );
     } on WorkspaceException {
       rethrow;
@@ -218,12 +239,18 @@ class WorkspaceStore {
     Directory home,
     List<ChatProject> projects,
     List<WorkspaceFile> files,
+    Map<String, Set<String>> pendingDeletions,
   ) async {
     await home.create(recursive: true);
     final contents = jsonEncode({
       'version': 1,
       'projects': [for (final project in projects) project.toJson()],
       'files': [for (final file in files) file.toJson()],
+      if (pendingDeletions.isNotEmpty)
+        'pendingDeletions': {
+          for (final entry in pendingDeletions.entries)
+            entry.key: entry.value.toList(),
+        },
     });
     final content = await _cipher.encrypt(
       utf8.encode(contents),
@@ -243,6 +270,7 @@ class WorkspaceStore {
     String? id,
     required String name,
     String systemPrompt = '',
+    GenerationOverrides? overrides,
   }) => _withLock(() async {
     final title = name.replaceAll(RegExp(r'[\r\n\x00-\x1f]+'), ' ').trim();
     final prompt = systemPrompt.trim();
@@ -263,12 +291,21 @@ class WorkspaceStore {
       id: id ?? _uuid.v4(),
       name: title,
       systemPrompt: prompt,
+      overrides:
+          overrides ??
+          state.project(id)?.overrides ??
+          const GenerationOverrides(),
     );
-    await _writeIndex(home, [
-      if (id == null) project,
-      for (final prior in state.projects)
-        if (prior.id == project.id) project else prior,
-    ], state.files);
+    await _writeIndex(
+      home,
+      [
+        if (id == null) project,
+        for (final prior in state.projects)
+          if (prior.id == project.id) project else prior,
+      ],
+      state.files,
+      state.pendingDeletions,
+    );
     return project;
   });
 
@@ -276,15 +313,51 @@ class WorkspaceStore {
     final home = await _workspaceDirectory();
     final state = await _readIndex(home);
     if (state.project(id) == null) return;
+    if (state.pendingDeletions.length >= _maxPendingDeletions) {
+      throw const WorkspaceException('请先恢复待迁移的项目');
+    }
+    final revoked = {
+      for (final item in state.files)
+        if (item.projectId == id) item.id,
+    };
     await _writeIndex(
       home,
       state.projects.where((entry) => entry.id != id).toList(),
       state.files.where((entry) => entry.projectId != id).toList(),
+      {...state.pendingDeletions, id: revoked},
     );
-    for (final file in state.files.where((entry) => entry.projectId == id)) {
-      await _deleteFile(_blob(home, file.id));
+    for (final fileId in revoked) {
+      await _deleteFile(_blob(home, fileId));
     }
   });
+
+  /// Clear receipts only after history has committed the corresponding moves.
+  Future<WorkspaceSnapshot> acknowledgeProjectDeletions(Set<String> ids) =>
+      _withLock(() async {
+        final home = await _workspaceDirectory();
+        final state = await _readIndex(home);
+        final remaining = Map<String, Set<String>>.of(state.pendingDeletions);
+        for (final id in ids) {
+          final files = remaining[id];
+          if (files == null) continue;
+          for (final file in files) {
+            final blob = _blob(home, file);
+            try {
+              await blob.delete();
+            } on PathNotFoundException {
+              // Already collected by the initial or a previous recovery pass.
+            }
+          }
+          remaining.remove(id);
+        }
+        if (remaining.length == state.pendingDeletions.length) return state;
+        await _writeIndex(home, state.projects, state.files, remaining);
+        return WorkspaceSnapshot(
+          projects: state.projects,
+          files: state.files,
+          pendingDeletions: Map.unmodifiable(remaining),
+        );
+      });
 
   Future<WorkspaceFile> importFile(PlatformFile source, {String? projectId}) =>
       _withLock(() async {
@@ -318,7 +391,10 @@ class WorkspaceStore {
           await _writeBlob(source, entry, secret, temp);
           await temp.rename(target.path);
           try {
-            await _writeIndex(home, state.projects, [entry, ...state.files]);
+            await _writeIndex(home, state.projects, [
+              entry,
+              ...state.files,
+            ], state.pendingDeletions);
           } catch (_) {
             await _deleteFile(target);
             rethrow;
@@ -328,6 +404,65 @@ class WorkspaceStore {
         }
         return entry;
       });
+
+  Future<String> suggestFileName(String id, {required String? projectId}) =>
+      _withLock(() async {
+        final home = await _workspaceDirectory();
+        final state = await _readIndex(home);
+        final entry = state.files
+            .where((file) => file.id == id && file.projectId == projectId)
+            .firstOrNull;
+        if (entry == null) throw const WorkspaceException('资料已移除');
+        String? text;
+        if (const {'txt', 'md'}.contains(entry.extension)) {
+          final secret = await _key(create: false);
+          final bytes = BytesBuilder(copy: false);
+          await for (final chunk in EncryptedFileBlob(_cipher).read(
+            file: _blob(home, id),
+            size: entry.size,
+            key: secret,
+            aad: (index, size) => _aad(entry, index, size),
+          )) {
+            bytes.add(chunk.take(8192 - bytes.length).toList(growable: false));
+            if (bytes.length >= 8192) break;
+          }
+          text = utf8.decode(bytes.takeBytes(), allowMalformed: true);
+        }
+        return suggestWorkspaceStem(
+          fileName: entry.name,
+          addedAt: entry.addedAt,
+          plainText: text,
+        );
+      });
+
+  Future<void> renameFile(
+    String id,
+    String stem, {
+    required String? projectId,
+  }) => _withLock(() async {
+    final home = await _workspaceDirectory();
+    final state = await _readIndex(home);
+    final entry = state.files
+        .where((file) => file.id == id && file.projectId == projectId)
+        .firstOrNull;
+    if (entry == null) throw const WorkspaceException('资料已移除');
+    if (stem.trim().isEmpty) throw const WorkspaceException('请输入文件名称');
+    final name = _safeName('$stem.${entry.extension}');
+    if (name == entry.name) return;
+    await _writeIndex(home, state.projects, [
+      for (final file in state.files)
+        if (file.id == id)
+          WorkspaceFile(
+            id: file.id,
+            name: name,
+            size: file.size,
+            addedAt: file.addedAt,
+            projectId: file.projectId,
+          )
+        else
+          file,
+    ], state.pendingDeletions);
+  });
 
   Future<void> removeFile(String id, {required String? projectId}) =>
       _withLock(() async {
@@ -342,6 +477,7 @@ class WorkspaceStore {
           home,
           state.projects,
           state.files.where((entry) => entry.id != id).toList(),
+          state.pendingDeletions,
         );
         await _deleteFile(_blob(home, id));
       });
@@ -436,42 +572,16 @@ class WorkspaceStore {
     SecretKey key,
     File file,
   ) async {
-    final target = await file.open(mode: FileMode.write);
-    var position = 0, used = 0, index = 0;
-    final buffer = Uint8List(_blockSize);
-    Future<void> emit() async {
-      final box = await _cipher.encrypt(
-        Uint8List.sublistView(buffer, 0, used),
-        secretKey: key,
-        aad: _aad(item, index++, used),
-      );
-      await target.writeFrom(box.concatenation());
-      used = 0;
-    }
-
     try {
-      await for (final data in _source(source)) {
-        if (data.length > item.size - position) {
-          throw const WorkspaceException('文件大小已变化，请重新选择');
-        }
-        position += data.length;
-        for (var offset = 0; offset < data.length;) {
-          final available = _blockSize - used;
-          final count = data.length - offset < available
-              ? data.length - offset
-              : available;
-          buffer.setRange(used, used + count, data, offset);
-          used += count;
-          offset += count;
-          if (used == _blockSize) await emit();
-        }
-      }
-      if (position != item.size)
-        throw const WorkspaceException('文件大小已变化，请重新选择');
-      if (used != 0) await emit();
-      await target.flush();
-    } finally {
-      await target.close();
+      await EncryptedFileBlob(_cipher).write(
+        source: _source(source),
+        size: item.size,
+        key: key,
+        file: file,
+        aad: (chunk, size) => _aad(item, chunk, size),
+      );
+    } on FormatException {
+      throw const WorkspaceException('文件大小已变化，请重新选择');
     }
   }
 
@@ -482,40 +592,21 @@ class WorkspaceStore {
     File plain,
   ) async {
     RandomAccessFile? target;
-    RandomAccessFile? source;
     try {
-      final expected =
-          item.size + ((item.size + _blockSize - 1) ~/ _blockSize) * _overhead;
-      if (await file.length() != expected) throw const FormatException();
-      source = await file.open();
       target = await plain.open(mode: FileMode.write);
-      var count = 0;
-      for (var offset = 0; offset < item.size; offset += _blockSize) {
-        final remaining = item.size - offset;
-        final bytes = remaining < _blockSize ? remaining : _blockSize;
-        final encrypted = await source.read(bytes + _overhead);
-        if (encrypted.length != bytes + _overhead)
-          throw const FormatException();
-        final chunk = await _cipher.decrypt(
-          SecretBox.fromConcatenation(
-            encrypted,
-            nonceLength: 12,
-            macLength: 16,
-          ),
-          secretKey: key,
-          aad: _aad(item, count++, bytes),
-        );
-        await target.writeFrom(chunk);
+      await for (final bytes in EncryptedFileBlob(_cipher).read(
+        file: file,
+        size: item.size,
+        key: key,
+        aad: (chunk, size) => _aad(item, chunk, size),
+      )) {
+        await target.writeFrom(bytes);
       }
       await target.flush();
     } on Object {
       throw const WorkspaceException('资料缺失或已损坏');
     } finally {
-      try {
-        await target?.close();
-      } finally {
-        await source?.close();
-      }
+      await target?.close();
     }
   }
 

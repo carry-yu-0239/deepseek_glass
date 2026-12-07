@@ -85,6 +85,12 @@ abstract final class ChatGlyphs {
       role: GlyphRole.line,
     ),
   ]);
+  static const context = Glyph([
+    GlyphPath(
+      'M3 6 H21 M3 12 H21 M3 18 H21 M8 4 V8 M16 10 V14 M10 16 V20',
+      role: GlyphRole.line,
+    ),
+  ]);
   static const reference = Glyph([
     GlyphPath(
       'M5 5 H11 V19 H5 Z M11 5 H17 V19 H11 M19 6 L22 18',

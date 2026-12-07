@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:file_picker/file_picker.dart' show PlatformFile;
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart';
@@ -7,9 +8,16 @@ import 'package:prism_ui/icons/icons.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/chat_message.dart';
+import '../models/message_quote.dart';
+import '../models/reading_metrics.dart';
+import '../models/content_anchor.dart';
+import '../models/draft_snapshot.dart';
+import '../models/request_evidence.dart';
+import '../models/project_citation.dart';
 import 'appearance_scope.dart';
 import 'attachment_preview.dart';
 import 'glass_chip.dart';
+import 'glass_controls.dart';
 import 'prism_motion.dart';
 import 'rich_reply.dart';
 
@@ -17,26 +25,56 @@ class MessageBubble extends StatefulWidget {
   const MessageBubble({
     required this.message,
     required this.scheme,
+    this.historyHit,
+    this.readingStart,
+    this.onReadingAnchor,
+    this.onQuote,
+    this.onSaveKnowledge,
+    this.onOpenQuote,
+    this.onCopyLocation,
+    this.quoteAvailable,
     this.onRetry,
+    this.onRetryOriginal,
     this.onContinue,
+    this.onSelectVersion,
+    this.onProjectCitation,
+    this.onClassroomCitation,
     this.onEdit,
     this.onSpeak,
     this.speaking = false,
+    this.sourceRestricted = false,
     this.liveStatus,
+    this.resolveSentAttachment,
+    this.onReuseAttachment,
   });
   final ChatMessage message;
+  final HistoryHit? historyHit;
+  final int? readingStart;
+  final ValueChanged<int>? onReadingAnchor;
+  final VoidCallback? onQuote, onSaveKnowledge;
+  final Future<void> Function()? onCopyLocation;
+  final ValueChanged<MessageQuote>? onOpenQuote;
+  final bool Function(MessageQuote)? quoteAvailable;
   final prism.ColorScheme scheme;
-  final VoidCallback? onRetry, onContinue, onEdit, onSpeak;
-  final bool speaking;
+  final VoidCallback? onRetry, onRetryOriginal, onContinue, onEdit, onSpeak;
+  final ValueChanged<String>? onSelectVersion;
+  final ValueChanged<ProjectCitation>? onProjectCitation;
+  final void Function(String, ClassroomEvidenceBinding, DraftClassroomQuote?)?
+  onClassroomCitation;
+  final bool speaking, sourceRestricted;
   // Optional independently updated phase and timing, shown by the badge.
   final Widget? liveStatus;
+  final PlatformFile? Function(String label)? resolveSentAttachment;
+  final Future<void> Function(String label)? onReuseAttachment;
   @override
   State<MessageBubble> createState() => MessageBubbleState();
 }
 
 class MessageBubbleState extends State<MessageBubble> {
+  ChatMessage? _inspectedReply;
   bool _showThinking = false;
   bool _showSources = false;
+  String? _linkError;
   bool _copied = false;
   Timer? _copyTimer;
   List<Map<String, dynamic>>? _cachedBlocks;
@@ -50,11 +88,20 @@ class MessageBubbleState extends State<MessageBubble> {
   ]);
   static const _urlSchemes = {'http', 'https'};
 
-  void _open(String? url) {
+  Future<void> _open(String? url) async {
     final uri = Uri.tryParse(url ?? '');
-    if (uri != null && uri.hasAuthority && _urlSchemes.contains(uri.scheme)) {
-      unawaited(launchUrl(uri, mode: LaunchMode.externalApplication));
+    if (uri == null ||
+        !uri.hasAuthority ||
+        uri.userInfo.isNotEmpty ||
+        !_urlSchemes.contains(uri.scheme))
+      return;
+    var opened = false;
+    try {
+      opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      // Do not surface provider URL strings or platform error dumps.
     }
+    if (mounted) setState(() => _linkError = opened ? null : '无法打开链接');
   }
 
   Future<void> _copy(String content) async {
@@ -79,8 +126,9 @@ class MessageBubbleState extends State<MessageBubble> {
       }
     }
     if (nextThoughts.length != _thoughts.length ||
-        Iterable<int>.generate(nextThoughts.length)
-            .any((i) => _thoughts[i] != nextThoughts[i])) {
+        Iterable<int>.generate(
+          nextThoughts.length,
+        ).any((i) => _thoughts[i] != nextThoughts[i])) {
       _joinedThought = null;
       _thoughts = nextThoughts;
     }
@@ -91,7 +139,10 @@ class MessageBubbleState extends State<MessageBubble> {
       final url = value['url'];
       if (url is! String) return;
       final uri = Uri.tryParse(url);
-      if (uri == null || !uri.hasAuthority || !_urlSchemes.contains(uri.scheme))
+      if (uri == null ||
+          !uri.hasAuthority ||
+          uri.userInfo.isNotEmpty ||
+          !_urlSchemes.contains(uri.scheme))
         return;
       final document = value['content'];
       final title =
@@ -118,6 +169,12 @@ class MessageBubbleState extends State<MessageBubble> {
     }
   }
 
+  static String _dateLabel(DateTime date) {
+    final time = date.toLocal();
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${time.month}月${time.day}日 ${two(time.hour)}:${two(time.minute)}:${two(time.second)}';
+  }
+
   Future<void> _userActions(ChatMessage message) async {
     final selection = await prism.showFloatingDialog<String>(
       context: context,
@@ -134,6 +191,20 @@ class MessageBubbleState extends State<MessageBubble> {
               onPressed: () => Navigator.pop(context, 'edit'),
               child: const Text('编辑提问'),
             ),
+          if (widget.onQuote != null)
+            prism.TextButton(
+              onPressed: () => Navigator.pop(context, 'quote'),
+              child: const Text('引用提问'),
+            ),
+          if (widget.onCopyLocation != null)
+            prism.TextButton(
+              onPressed: () => Navigator.pop(context, 'link'),
+              child: const Text('复制定位链接'),
+            ),
+          Padding(
+            padding: const EdgeInsets.all(8),
+            child: Text('发送于 ${_dateLabel(message.createdAt)}'),
+          ),
         ],
       ),
     );
@@ -142,7 +213,177 @@ class MessageBubbleState extends State<MessageBubble> {
       await _copy(message.content);
     } else if (selection == 'edit') {
       widget.onEdit?.call();
+    } else if (selection == 'quote') {
+      widget.onQuote?.call();
+    } else if (selection == 'link') {
+      await widget.onCopyLocation?.call();
     }
+  }
+
+  @override
+  void didUpdateWidget(MessageBubble oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.message.id != widget.message.id ||
+        oldWidget.message.versionId != widget.message.versionId) {
+      _inspectedReply = null;
+      _showThinking = false;
+      _showSources = false;
+      _linkError = null;
+    }
+  }
+
+  void _inspectVersion() {
+    final replies = widget.message.previousReplies;
+    final at = replies.indexWhere(
+      (item) => item.versionId == _inspectedReply?.versionId,
+    );
+    setState(() {
+      _showThinking = false;
+      _showSources = false;
+      _inspectedReply = at + 1 < replies.length
+          ? replies[at + 1].restore()
+          : null;
+    });
+  }
+
+  Future<void> _showRequestDetails(ChatMessage message) async {
+    final config = message.effectiveGeneration ?? message.generation;
+    if (config == null) return;
+    final used = message.usage;
+    final when = message.createdAt.toLocal();
+    String two(int value) => value.toString().padLeft(2, '0');
+    await prism.showFormSheet<void>(
+      context: context,
+      builder: (context) => SingleChildScrollView(
+        child: Padding(
+          padding: const EdgeInsets.all(20),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('回复详情', style: prism.AppTextStyle.headline.of(context)),
+              const SizedBox(height: 8),
+              Text(config.isPro ? 'DeepSeek V4 Pro' : 'DeepSeek Flash'),
+              Text(
+                config.thinking
+                    ? '推理：${switch (config.effort) {
+                        'low' => '低',
+                        'max' => '最高',
+                        _ => '高',
+                      }}'
+                    : '推理：关',
+              ),
+              Text('联网：${config.search ? '开' : '关'}'),
+              if (config.maxTokens case final limit?) Text('输出上限：$limit Token'),
+              Text(
+                '${when.month}月${when.day}日 ${two(when.hour)}:${two(when.minute)}',
+              ),
+              if (message.firstResponseMs case final delay?)
+                Text('本次首字：${(delay / 1000).toStringAsFixed(2)} 秒'),
+              if (message.content.length >= 800)
+                Text('预计阅读 ${estimatedReadingMinutes(message.content)} 分钟'),
+              if (message.projectCitations.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                const Text('项目资料'),
+                for (final citation in message.projectCitations)
+                  ElasticControl(
+                    child: prism.TextButton(
+                      onPressed: widget.onProjectCitation == null
+                          ? null
+                          : () => widget.onProjectCitation!(citation),
+                      child: Text(
+                        '[${citation.label}] ${citation.name} · 摘录 ${citation.passage}',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+              ],
+              if (message.requestEvidence?.classroom case final proof?
+                  when proof.citations.isNotEmpty) ...[
+                const SizedBox(height: 8),
+                const Text('本轮课堂资料'),
+                if (message.classroomManifest case final manifest?
+                    when manifest.roomId == proof.classroomId) ...[
+                  for (final excerpt in manifest.excerpts)
+                    if (proof.citations.contains(excerpt.range.snippetId))
+                      ElasticControl(
+                        child: prism.TextButton(
+                          onPressed: widget.onClassroomCitation == null
+                              ? null
+                              : () => widget.onClassroomCitation!(
+                                  excerpt.range.snippetId,
+                                  proof,
+                                  excerpt.range,
+                                ),
+                          child: Text(
+                            '[${excerpt.range.snippetId}] ${excerpt.label}',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ),
+                ] else
+                  Text(proof.citations.map((id) => '[$id]').join('  ')),
+              ],
+              if (message.classroomManifest?.review case final review?) ...[
+                const SizedBox(height: 8),
+                const Text('复习覆盖'),
+                if (review.buckets.isNotEmpty)
+                  Text(
+                    '请求 ${two(review.buckets.first.start.toLocal().hour)}:${two(review.buckets.first.start.toLocal().minute)}'
+                    '–${two(review.buckets.last.end.toLocal().hour)}:${two(review.buckets.last.end.toLocal().minute)}',
+                  ),
+                Text('转录摘录 ${review.included}/${review.available} 段'),
+                if (review.available == 0)
+                  const Text('范围内没有可核验的转录')
+                else if (review.emptyBuckets > 0)
+                  Text('${review.emptyBuckets} 个时段没有可用转录'),
+                if (review.knownGaps > 0)
+                  Text('该范围内有 ${review.knownGaps} 段已知缺口'),
+                if (review.boundaryOmitted > 0)
+                  Text('${review.boundaryOmitted} 段跨越请求边界，未带入'),
+              ],
+              if (message.classroomCoverage case final coverage?) ...[
+                const SizedBox(height: 8),
+                const Text('转录范围'),
+                if (coverage.latestSuccessfulAt case final time?)
+                  Text(
+                    '最新转写 ${two(time.toLocal().hour)}:${two(time.toLocal().minute)}:${two(time.toLocal().second)}',
+                  )
+                else
+                  const Text('本轮无可用转写'),
+                if (coverage.latestMayBeIncomplete) const Text('提问时还有录音未就绪'),
+                if (coverage.terminalGaps > 0)
+                  Text('已知缺口 ${coverage.terminalGaps} 段'),
+              ],
+              if (message.contextManifest case final budget?) ...[
+                const SizedBox(height: 8),
+                Text(
+                  '本轮请求：约 ${budget.estimatedInput} / ${budget.inputLimit} Token',
+                ),
+                for (final part in budget.parts.entries)
+                  Text('${part.key.label} · 约 ${part.value} Token'),
+                if (budget.historyOmitted > 0)
+                  Text('未带入 ${budget.historyOmitted} 轮旧对话'),
+                if (budget.imagesArchived + budget.documentsArchived > 0)
+                  Text(
+                    '历史附件 ${budget.imagesArchived + budget.documentsArchived} 份未发送原件',
+                  ),
+              ],
+              if (used != null && used.measuredOnly.requests > 0) ...[
+                const SizedBox(height: 8),
+                Text('服务端用量：输入 ${used.input} · 输出 ${used.output} Token'),
+                if (used.records.every(
+                  (record) => record.measured && record.priceBreakdownKnown,
+                ))
+                  Text('输入缓存命中：${used.cachedInput} Token'),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -151,15 +392,50 @@ class MessageBubbleState extends State<MessageBubble> {
     super.dispose();
   }
 
+  Widget _questionText(BuildContext context, ChatMessage message) {
+    final scheme = widget.scheme;
+    final style = GlassAppearanceScope.of(context).applyReadingTypography(
+      prism.AppTextStyle.body.of(context).copyWith(color: scheme.onSurface),
+    );
+    final text = message.content;
+    final hit = widget.historyHit?.anchor;
+    if (hit == null || hit.attachment != null || !hit.matches(message)) {
+      return Text(text, style: style);
+    }
+    return Text.rich(
+      key: const ValueKey('active-history-question-hit'),
+      TextSpan(
+        children: [
+          TextSpan(text: text.substring(0, hit.start)),
+          TextSpan(
+            text: text.substring(hit.start, hit.end),
+            style: TextStyle(
+              backgroundColor: scheme.primary.withValues(alpha: .23),
+            ),
+          ),
+          TextSpan(text: text.substring(hit.end)),
+        ],
+      ),
+      style: style,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    final message = widget.message, scheme = widget.scheme;
+    final current = widget.message;
+    final message = _inspectedReply ?? current;
+    final isLatest = identical(message, current);
+    final scheme = widget.scheme;
     final glass = prism.LiquidGlassStyle.pill(scheme);
     final caption = prism.AppTextStyle.caption1
         .of(context)
         .copyWith(color: scheme.onSurfaceVariant);
     if (message.isUser) {
-      final names = {...message.attachments, ...message.attachmentImages.keys};
+      final names = {
+        ...message.attachments,
+        ...message.attachmentImages.keys,
+        ...message.sentAttachments.keys,
+      };
       if (message.content.isEmpty && names.isEmpty) {
         return const SizedBox.shrink();
       }
@@ -188,15 +464,7 @@ class MessageBubbleState extends State<MessageBubble> {
                           horizontal: 15,
                           vertical: 11,
                         ),
-                        child: Text(
-                          message.content,
-                          style: GlassAppearanceScope.of(context)
-                              .applyReadingTypography(
-                                prism.AppTextStyle.body
-                                    .of(context)
-                                    .copyWith(color: scheme.onSurface),
-                              ),
-                        ),
+                        child: _questionText(context, message),
                       ),
                     ),
                   ),
@@ -204,13 +472,56 @@ class MessageBubbleState extends State<MessageBubble> {
               if (names.isNotEmpty)
                 AttachmentStrip(
                   alignEnd: true,
+                  isHistory: true,
+                  onReuse: widget.onReuseAttachment == null
+                      ? null
+                      : (i) => widget.onReuseAttachment!(names.elementAt(i)),
                   items: [
                     for (final name in names)
                       (
                         name: name,
-                        draft: null,
+                        draft: widget.resolveSentAttachment?.call(name),
                         saved: message.attachmentImages[name],
                       ),
+                  ],
+                ),
+              if (widget.sourceRestricted) Text('部分来源已移除', style: caption),
+              if (message.messageQuotes.isNotEmpty)
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final (index, quote) in message.messageQuotes.indexed)
+                      GlassChip(
+                        label: widget.quoteAvailable?.call(quote) == true
+                            ? '[Q${index + 1}] ${String.fromCharCodes(quote.text.runes.take(28))}'
+                            : '[Q${index + 1}] 来源已移除',
+                        glass: glass,
+                        onTap: widget.onOpenQuote == null
+                            ? null
+                            : () => widget.onOpenQuote!(quote),
+                      ),
+                  ],
+                ),
+              if (message.classroomInput case final proof?
+                  when message.classroomQuotes.isNotEmpty)
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 6,
+                  children: [
+                    for (final quote in message.classroomQuotes)
+                      if (proof.citations.contains(quote.snippetId))
+                        GlassChip(
+                          label: '引用 ${quote.snippetId}',
+                          glass: glass,
+                          onTap: widget.onClassroomCitation == null
+                              ? null
+                              : () => widget.onClassroomCitation!(
+                                  quote.snippetId,
+                                  proof,
+                                  quote,
+                                ),
+                        ),
                   ],
                 ),
               if (_copied) Text('已复制', style: caption),
@@ -237,6 +548,24 @@ class MessageBubbleState extends State<MessageBubble> {
     final thought = _showThinking && hasThought
         ? (_joinedThought ??= _thoughts.join('\n\n'))
         : '';
+    final classroom = message.requestEvidence?.classroom;
+    final manifest = message.classroomManifest;
+    final classroomMarkers = classroom == null
+        ? null
+        : (manifest != null &&
+                  manifest.roomId == classroom.classroomId &&
+                  classroom.citations.length == manifest.citations.length &&
+                  manifest.citations.containsAll(classroom.citations)
+              ? classroom.citations
+              : const <String>{});
+    final verifiedMarkers =
+        classroomMarkers == null && message.messageQuotes.isEmpty
+        ? null
+        : {
+            ...?classroomMarkers,
+            for (final (index, quote) in message.messageQuotes.indexed)
+              if (widget.quoteAvailable?.call(quote) == true) 'Q${index + 1}',
+          };
     final sources = _sources;
     return Padding(
       padding: const EdgeInsets.only(bottom: 23),
@@ -316,11 +645,49 @@ class MessageBubbleState extends State<MessageBubble> {
           ],
           if (message.content.isNotEmpty)
             RichReply(
+              key: ValueKey((message.id, message.versionId)),
               text: message.content,
               scheme: scheme,
               streaming: generating,
               onOpen: _open,
+              webCitations: message.webCitations,
+              readingStart: isLatest ? widget.readingStart : null,
+              onReadingAnchor: isLatest ? widget.onReadingAnchor : null,
+              searchStart:
+                  widget.historyHit?.anchor.attachment == null &&
+                      widget.historyHit?.anchor.matches(message) == true
+                  ? widget.historyHit?.anchor.start
+                  : null,
+              classroomMarkers: verifiedMarkers,
+              onClassroomMarker: (id) {
+                if (id.startsWith('Q')) {
+                  final index = int.tryParse(id.substring(1));
+                  if (index != null &&
+                      index >= 1 &&
+                      index <= message.messageQuotes.length &&
+                      verifiedMarkers?.contains(id) == true) {
+                    widget.onOpenQuote?.call(message.messageQuotes[index - 1]);
+                  }
+                  return;
+                }
+                if (classroom == null ||
+                    manifest == null ||
+                    !classroom.citations.contains(id) ||
+                    manifest.roomId != classroom.classroomId)
+                  return;
+                final excerpt = manifest.excerpts
+                    .where((item) => item.range.snippetId == id)
+                    .firstOrNull;
+                if (excerpt != null)
+                  widget.onClassroomCitation?.call(
+                    id,
+                    classroom,
+                    excerpt.range,
+                  );
+              },
             ),
+          if (_linkError case final error?)
+            Semantics(liveRegion: true, child: Text(error, style: caption)),
           if (sources.isNotEmpty) ...[
             const SizedBox(height: 8),
             GlassChip(
@@ -340,29 +707,76 @@ class MessageBubbleState extends State<MessageBubble> {
                 ),
           ],
           if (!generating) ...[
+            if (widget.sourceRestricted)
+              Padding(
+                padding: const EdgeInsets.only(top: 8),
+                child: Text('来源已移除 · 仅本地查看', style: caption),
+              ),
             if (message.status == MessageStatus.interrupted ||
                 message.status == MessageStatus.failed)
               Padding(
                 padding: const EdgeInsets.only(top: 8),
-                child: Text(switch (message.stopReason) {
-                  'max_tokens' => '已达输出上限',
-                  'stopped' => '已停止',
-                  _ =>
-                    message.status == MessageStatus.interrupted
-                        ? '回复已中断'
-                        : '生成失败',
-                }, style: caption),
+                child: Text(
+                  message.failure?.message ??
+                      switch (message.stopReason) {
+                        'max_tokens' => '已达输出上限',
+                        'stopped' => '已停止',
+                        'process_restarted' => '应用重启，回复已中断',
+                        _ =>
+                          message.status == MessageStatus.interrupted
+                              ? '回复已中断'
+                              : '生成失败',
+                      },
+                  style: caption,
+                ),
               ),
             Wrap(
               spacing: 4,
               runSpacing: 4,
               crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                if (widget.onContinue != null)
+                if (current.previousReplies.isNotEmpty)
+                  GlassChip(
+                    label:
+                        '版本 ${isLatest ? current.previousReplies.length + 1 : current.previousReplies.indexWhere((item) => item.versionId == message.versionId) + 1}/${current.previousReplies.length + 1}',
+                    onTap: _inspectVersion,
+                    glass: glass,
+                  ),
+                if (!isLatest && widget.onSelectVersion != null)
+                  GlassChip(
+                    label: '使用此版本',
+                    onTap: () => widget.onSelectVersion!(message.versionId),
+                    glass: glass,
+                  ),
+                if (isLatest && widget.onContinue != null)
                   GlassChip(
                     label: '继续生成',
                     onTap: widget.onContinue!,
                     glass: glass,
+                  ),
+                if (isLatest &&
+                    widget.onCopyLocation != null &&
+                    message.content.isNotEmpty)
+                  GlassIconAction(
+                    buttonKey: ValueKey(('copy-message-link', message.id)),
+                    tooltip: '复制定位链接',
+                    icon: const GlyphIcon(ChatGlyphs.context),
+                    onPressed: () => unawaited(widget.onCopyLocation!()),
+                  ),
+                if (isLatest && widget.onSaveKnowledge != null)
+                  ElasticControl(
+                    child: prism.TextButton(
+                      key: ValueKey(('save-knowledge', message.id)),
+                      onPressed: widget.onSaveKnowledge,
+                      child: const Text('收藏'),
+                    ),
+                  ),
+                if (isLatest && widget.onQuote != null)
+                  GlassIconAction(
+                    buttonKey: ValueKey(('quote-reply', message.id)),
+                    tooltip: '引用追问',
+                    icon: const GlyphIcon(ChatGlyphs.reference),
+                    onPressed: widget.onQuote,
                   ),
                 if (message.content.isNotEmpty)
                   prism.IconButton(
@@ -370,7 +784,9 @@ class MessageBubbleState extends State<MessageBubble> {
                     icon: GlyphIcon(_copied ? Glyphs.check : Glyphs.copy),
                     onPressed: () => _copy(message.content),
                   ),
-                if (widget.onSpeak != null && message.content.isNotEmpty)
+                if (isLatest &&
+                    widget.onSpeak != null &&
+                    message.content.isNotEmpty)
                   prism.IconButton(
                     tooltip: widget.speaking ? '停止朗读' : '朗读',
                     icon: GlyphIcon(
@@ -378,10 +794,33 @@ class MessageBubbleState extends State<MessageBubble> {
                     ),
                     onPressed: widget.onSpeak,
                   ),
-                if (widget.onRetry != null)
-                  prism.TextButton(
-                    onPressed: widget.onRetry,
-                    child: const Text('重新生成'),
+                if (isLatest && widget.onRetry != null)
+                  ElasticControl(
+                    child: prism.TextButton(
+                      onPressed: widget.onRetry,
+                      child: const Text('重新生成'),
+                    ),
+                  ),
+                if (isLatest && widget.onRetryOriginal != null)
+                  GlassActionMenu(
+                    tooltip: '重试选项',
+                    items: [
+                      prism.PopupMenuItem(
+                        label: '使用当前参数',
+                        onPressed: widget.onRetry,
+                      ),
+                      prism.PopupMenuItem(
+                        label: '按原参数重试',
+                        onPressed: widget.onRetryOriginal,
+                      ),
+                    ],
+                  ),
+                if ((message.effectiveGeneration ?? message.generation)
+                    case final config?)
+                  GlassChip(
+                    label: config.isPro ? 'V4 Pro' : 'Flash',
+                    onTap: () => unawaited(_showRequestDetails(message)),
+                    glass: glass,
                   ),
               ],
             ),

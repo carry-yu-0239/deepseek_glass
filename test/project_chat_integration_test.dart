@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 
 import 'package:deepseek_glass/api/deepseek_client.dart';
 import 'package:deepseek_glass/main.dart';
@@ -95,6 +96,53 @@ void main() {
       expect(store.active?.projectId, project);
     },
   );
+  testWidgets(
+    'project send waits for authoritative configuration and preserves draft',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final workspace = _DelayedWorkspace();
+      final storage = _SeededProjectStore();
+      final requests = <Map<String, Object?>>[];
+      await tester.pumpWidget(
+        buildGlassSeekApp(
+          liquidGlass: null,
+          store: storage,
+          workspaceStore: workspace,
+          clientFactory: () => _FixtureClient(requests, []),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final field = find.byKey(const ValueKey('composer-input'));
+      final send = find.byKey(const ValueKey('send-stop'));
+      await tester.enterText(field, '只有项目可以回答');
+      await tester.tap(send);
+      await tester.pumpAndSettle();
+      expect(requests, isEmpty);
+      expect(find.text('项目配置尚未加载，请稍后重试'), findsOneWidget);
+      expect(
+        tester.widget<prism.TextField>(field).controller!.text,
+        '只有项目可以回答',
+      );
+      workspace.ready.complete(
+        WorkspaceSnapshot(
+          projects: [
+            ChatProject(
+              id: 'waiting-project',
+              name: '等待项目',
+              systemPrompt: '已验证项目指令',
+            ),
+          ],
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(send);
+      await tester.pumpAndSettle();
+      expect(requests.single['system'], '已验证项目指令');
+    },
+  );
 }
 
 class _MemoryStore extends LocalStore {
@@ -148,7 +196,7 @@ class _FixtureClient extends DeepSeekClient {
   }) async* {
     requests.add({
       'system': settings.system,
-      'file': history.last.blocks.first['type'],
+      'file': history.last.blocks.firstOrNull?['type'],
     });
     yield '项目答复';
     onStop?.call('end_turn');
@@ -207,4 +255,21 @@ class _StagedFixture implements StagedWorkspaceFiles {
   final List<PlatformFile> files;
   @override
   Future<void> dispose() async {}
+}
+
+class _DelayedWorkspace extends WorkspaceStore {
+  final ready = Completer<WorkspaceSnapshot>();
+  @override
+  Future<WorkspaceSnapshot> read() => ready.future;
+}
+
+class _SeededProjectStore extends _MemoryStore {
+  final projectSession = ChatSession(
+    id: 'ready-check',
+    projectId: 'waiting-project',
+  );
+  @override
+  Future<({List<ChatSession> sessions, String? activeId})>
+  readSessions() async =>
+      (sessions: [projectSession], activeId: projectSession.id);
 }

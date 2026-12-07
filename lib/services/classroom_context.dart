@@ -1,26 +1,54 @@
 import 'dart:collection';
-import 'dart:convert';
 
 import '../models/classroom.dart';
+import '../models/classroom_review.dart';
+import '../models/classroom_turn_manifest.dart';
+import '../models/draft_snapshot.dart';
+import 'classroom_query_plan.dart';
+import 'classroom_review.dart';
+import 'classroom_tutor_prompt.dart';
+import 'evidence_rank.dart';
 
 class ClassroomEvidenceSnippet {
   const ClassroomEvidenceSnippet({
-    required this.citation,
+    required this.range,
     required this.label,
-    required this.text,
     this.selected = false,
   });
-  final String citation, label, text;
+  final DraftClassroomQuote range;
+  final String label;
   final bool selected;
+  String get citation => range.snippetId;
+  String get text => range.text;
 }
 
 class ClassroomContextResult {
   const ClassroomContextResult({
-    required this.userContent,
     required this.snippets,
+    this.task = ClassroomTutorTask.quickExplain,
+    this.invalidSelection = false,
+    this.review,
+    this.requiresClassroom = false,
   });
-  final String userContent;
+  String get userContent => manifest('').contextBlock();
   final List<ClassroomEvidenceSnippet> snippets;
+  final ClassroomTutorTask task;
+  final bool invalidSelection, requiresClassroom;
+  final ClassroomReviewCoverage? review;
+
+  ClassroomTurnManifest manifest(String roomId) => ClassroomTurnManifest(
+    roomId: roomId,
+    promptVersion: ClassroomTutorPrompt.version,
+    taskPreset: task.key,
+    review: review,
+    excerpts: snippets.map(
+      (snippet) => ClassroomTurnExcerpt(
+        range: snippet.range,
+        label: snippet.label,
+        explicit: snippet.selected,
+      ),
+    ),
+  );
 }
 
 class ClassroomContext {
@@ -29,8 +57,9 @@ class ClassroomContext {
   static const maxSnippetRunes = 380;
   static const maxExcerptRunes = 2050;
   static const maxSnippets = 7;
+  static const maxExplicitRunes = 12000;
   static const _maxCachedTerms = 1800;
-  static final _terms = LinkedHashMap<String, Set<String>>();
+  static final _terms = LinkedHashMap<String, List<String>>();
   static final _canonicalSpacing = RegExp(
     r'[^\p{Letter}\p{Number}]+',
     unicode: true,
@@ -55,6 +84,37 @@ class ClassroomContext {
   static final _wordRuns = RegExp(
     r'[a-z0-9]+(?:[._+-][a-z0-9]+)*|[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]+',
   );
+  static final _aliases = <(RegExp, String)>[
+    (
+      RegExp(
+        r'\b(?:dma|direct memory access)\b|直接(?:内存|存储器)访问',
+        caseSensitive: false,
+      ),
+      'direct-memory-access',
+    ),
+    (
+      RegExp(r'\b(?:asynchronous bus|async bus)\b|异步总线', caseSensitive: false),
+      'asynchronous-bus',
+    ),
+    (
+      RegExp(r'\b(?:synchronous bus|sync bus)\b|同步总线', caseSensitive: false),
+      'synchronous-bus',
+    ),
+    (
+      RegExp(
+        r'\b(?:candidate key|candidate keys)\b|候选[键码建健]|侯选键',
+        caseSensitive: false,
+      ),
+      'candidate-key',
+    ),
+    (
+      RegExp(
+        r'\b(?:functional dependency|functional dependencies)\b|函数依赖',
+        caseSensitive: false,
+      ),
+      'functional-dependency',
+    ),
+  ];
   static const _ignore = {
     'the',
     'this',
@@ -144,67 +204,110 @@ class ClassroomContext {
   static ClassroomContextResult build(
     ClassroomSnapshot snapshot,
     String question, {
-    String? selectedText,
-    String? selectedCitation,
     DateTime? near,
+    DateTime? askedAt,
+    ClassroomQueryPlan? plan,
+    List<DraftClassroomQuote> quotes = const [],
   }) {
     final query = question.trim();
-    final selection = (selectedText ?? '').trim();
+    final search =
+        plan ??
+        ClassroomQueryPlan.build(
+          query,
+          snapshot: snapshot,
+          hasExplicitQuote: quotes.isNotEmpty,
+        );
+    final review = quotes.isEmpty
+        ? ClassroomReviewPlan.parse(query)?.scan(snapshot, askedAt: askedAt)
+        : null;
+    final page = quotes.isEmpty && review == null ? search.documentPage : null;
+    final documents = [
+      for (final doc in snapshot.documents)
+        if (page == null ||
+            ((!search.slidesOnly || doc.name.toLowerCase().endsWith('.pptx')) &&
+                (!search.pdfOnly || doc.name.toLowerCase().endsWith('.pdf'))))
+          doc,
+    ];
     final candidates = <_Candidate>[
       for (final item in snapshot.segments)
-        _Candidate(
-          citation: item.id,
-          label: '课堂 · ${_clock(item.startedAt)}',
-          text: item.text,
-          segment: item,
-        ),
-      for (final doc in snapshot.documents)
-        for (var i = 0; i < doc.chunks.length; i++)
+        if (page == null && (review != null || search.inClockWindow(item)))
           _Candidate(
-            citation: doc.citation(i),
-            label: doc.name,
-            text: doc.chunks[i],
+            citation: item.id,
+            label:
+                '课堂 · ${item.timePrecision == ClassroomTimePrecision.legacyInterpolated ? '约 ' : ''}${_clock(item.startedAt)}',
+            text: item.text,
+            segment: item,
           ),
+      if (search.clockSeconds == null && review == null)
+        for (final doc in documents)
+          for (var i = 0; i < doc.chunks.length; i++)
+            if (doc.chunks[i].trim().isNotEmpty &&
+                (page == null || doc.location(i)?.page == page))
+              _Candidate(
+                citation: doc.citation(i),
+                label:
+                    '${doc.name}${doc.location(i)?.label != null ? ' · ${doc.location(i)!.label}' : ''}',
+                text: doc.chunks[i],
+              ),
     ];
-    _Candidate? quoted;
-    if (selection.isNotEmpty) {
-      final normalized = _canon(selection);
-      if (normalized.isNotEmpty) {
-        // An explicit source is only accepted when the text belongs to it.
-        final plausible = candidates.where(
-          (entry) => _canon(entry.text).contains(normalized),
+    final byId = {for (final item in candidates) item.citation: item};
+    final exact = <(DraftClassroomQuote, _Candidate)>[];
+    var explicitRunes = 0;
+    for (final quote in quotes) {
+      final entry = byId[quote.snippetId];
+      explicitRunes += quote.text.runes.length;
+      if (entry == null ||
+          !quote.matches(entry.text) ||
+          exact.length >= DraftClassroomQuote.limit ||
+          explicitRunes > maxExplicitRunes) {
+        return const ClassroomContextResult(
+          snippets: [],
+          invalidSelection: true,
         );
-        quoted =
-            plausible
-                .where((entry) => entry.citation == selectedCitation)
-                .firstOrNull ??
-            plausible.firstOrNull;
-        // Some selection widgets span two adjacent cues. Anchor a supplied
-        // source only when its content actually prefixes that selected text.
-        if (quoted == null && selectedCitation != null) {
-          quoted = candidates.where((entry) {
-            final text = _canon(entry.text);
-            return entry.citation == selectedCitation &&
-                text.length >= 8 &&
-                normalized.contains(text);
-          }).firstOrNull;
+      }
+      exact.add((quote, entry));
+    }
+    final selectedCues = exact.map((item) => item.$2.segment).nonNulls.toList();
+    final anchor = near ?? selectedCues.firstOrNull?.startedAt;
+    final boundedQuery = review == null ? search.queries.first : '';
+    final refersToClass = _classReference.hasMatch(_clip(query, 2400));
+    final useTemporal =
+        refersToClass || anchor != null || search.clockSeconds != null;
+    final lexicalQuery =
+        (search.intent == ClassroomQueryIntent.followUp &&
+                    search.priorCitations.isEmpty
+                ? ''
+                : boundedQuery)
+            .replaceAll(_classReference, ' ')
+            .replaceAll(_questionFiller, ' ');
+    final queryTerms = _splitTerms(lexicalQuery).take(192).toSet();
+    final lexical = <int, (EvidenceBm25, int)>{};
+    final names = <int, Set<String>>{};
+    if (queryTerms.isNotEmpty) {
+      for (final transcript in [true, false]) {
+        final indexes = [
+          for (final (i, item) in candidates.indexed)
+            if ((item.segment != null) == transcript) i,
+        ];
+        final items = <List<String>>[];
+        for (final i in indexes) {
+          final item = candidates[i];
+          final title = transcript ? const <String>[] : _cached(item.label);
+          if (title.isNotEmpty) names[i] = title.toSet();
+          items.add([..._cached(item.text), ...title, ...title]);
+        }
+        final score = EvidenceBm25(items, queryTerms);
+        for (final (local, global) in indexes.indexed) {
+          lexical[global] = (score, local);
         }
       }
     }
-    final anchor = near ?? quoted?.segment?.startedAt;
-    final boundedQuery = _clip(query, 2400);
-    final refersToClass = _classReference.hasMatch(boundedQuery);
-    final useTemporal = refersToClass || selection.isNotEmpty || near != null;
-    final lexicalQuery = boundedQuery
-        .replaceAll(_classReference, ' ')
-        .replaceAll(_questionFiller, ' ');
-    final queryTerms = _splitTerms(lexicalQuery);
     final fullHanPairs = {
       for (final match in _wordRuns.allMatches(lexicalQuery))
         if (match[0]!.runes.length == 2 && _hasHan.hasMatch(match[0]!))
           match[0]!,
     };
-    final canonicalQuery = _canon(boundedQuery);
+    final canonicalQuery = _canon(lexicalQuery);
     final singleHan =
         canonicalQuery.runes.length == 1 &&
             _hasHan.hasMatch(canonicalQuery) &&
@@ -222,23 +325,27 @@ class ClassroomContext {
         candidates.indexed
             .map((pair) {
               final item = pair.$2;
-              final terms = queryTerms.isEmpty
-                  ? const <String>{}
-                  : _cached(item.text);
+              final indexed = lexical[pair.$1];
+              final title = names[pair.$1];
               var points = 0.0;
               var pairs = 0;
               var strong = false;
               for (final term in queryTerms) {
-                if (!terms.contains(term)) continue;
+                final bm = indexed?.$1.value(indexed.$2, term) ?? 0;
+                if (bm <= 0) continue;
+                // Structural/title weight is mostly reflected in term
+                // frequency above; cap the small alias/contiguity prior.
+                final weight =
+                    .65 + bm + (title?.contains(term) == true ? .2 : 0);
                 if (!_hasHan.hasMatch(term)) {
                   if (!_hasLatin.hasMatch(term)) continue;
                   strong = true;
-                  points += 3.5;
+                  points += 3.5 * weight;
                 } else {
                   final length = term.runes.length;
                   strong |= length >= 3 || fullHanPairs.contains(term);
                   if (length == 2) pairs++;
-                  points += length == 4 ? 4 : 2;
+                  points += (length == 4 ? 4 : 2) * weight;
                 }
               }
               if (!strong && pairs < 2) {
@@ -267,8 +374,19 @@ class ClassroomContext {
     final recent =
         candidates.where((item) {
           if (!useTemporal || item.segment == null) return false;
+          final cue = item.segment!;
+          if (selectedCues.isNotEmpty && near == null) {
+            const neighbor = Duration(seconds: 45);
+            return selectedCues.any(
+              (selected) =>
+                  !cue.endedAt.isBefore(
+                    selected.startedAt.subtract(neighbor),
+                  ) &&
+                  !cue.startedAt.isAfter(selected.endedAt.add(neighbor)),
+            );
+          }
           return anchor == null ||
-              item.segment!.startedAt.difference(anchor).inSeconds.abs() <= 180;
+              cue.startedAt.difference(anchor).inSeconds.abs() <= 180;
         }).toList()..sort((a, b) {
           final aTime = a.segment!.startedAt, bTime = b.segment!.startedAt;
           if (anchor == null) return bTime.compareTo(aTime);
@@ -280,16 +398,13 @@ class ClassroomContext {
           return distance == 0 ? bTime.compareTo(aTime) : distance;
         });
     final chosen = <ClassroomEvidenceSnippet>[];
-    final seenText = <String>[], seenIds = <String>{};
-    var remaining = maxExcerptRunes;
+    final seenText = <(bool, String)>[], seenIds = <String>{};
+    var remaining = review == null ? maxExcerptRunes : 4600;
+    final maxCount = review == null ? maxSnippets : 12;
 
-    bool add(
-      String citation,
-      String label,
-      String text, {
-      bool selected = false,
-    }) {
-      if (chosen.length >= maxSnippets ||
+    bool addCandidate(_Candidate entry) {
+      final citation = entry.citation, label = entry.label, text = entry.text;
+      if (chosen.length >= maxCount ||
           remaining < 12 ||
           seenIds.contains(citation))
         return false;
@@ -299,72 +414,137 @@ class ClassroomContext {
       );
       final duplicate = _canon(excerpt);
       if (duplicate.isEmpty ||
-          seenText.any(
-            (prior) =>
-                prior == duplicate ||
-                (prior.length >= 24 &&
-                    duplicate.length >= 24 &&
-                    (prior.contains(duplicate) || duplicate.contains(prior))),
-          )) {
+          (review == null &&
+              seenText.any(
+                (prior) =>
+                    prior.$1 == citation.startsWith('C') &&
+                    (prior.$2 == duplicate ||
+                        (prior.$2.length >= 24 &&
+                            duplicate.length >= 24 &&
+                            (prior.$2.contains(duplicate) ||
+                                duplicate.contains(prior.$2)))),
+              ))) {
         return false;
       }
       seenIds.add(citation);
-      seenText.add(duplicate);
+      seenText.add((citation.startsWith('C'), duplicate));
       remaining -= excerpt.runes.length;
+      final start = text.length - text.trimLeft().length;
       chosen.add(
         ClassroomEvidenceSnippet(
-          citation: citation,
-          label: label,
-          text: excerpt,
-          selected: selected,
+          range: DraftClassroomQuote.capture(
+            snippetId: citation,
+            source: text,
+            codeUnitStart: start,
+            codeUnitEnd: start + excerpt.length,
+            at: entry.segment?.startedAt,
+          ),
+          label: _clip(label, 96),
         ),
       );
       return true;
     }
 
-    bool addCandidate(_Candidate value) =>
-        add(value.citation, value.label, value.text);
-
-    if (selection.isNotEmpty) {
-      add(
-        quoted?.citation ?? '选段',
-        quoted?.label ?? '所选文字',
-        selection,
-        selected: true,
+    if (page != null) {
+      // Requested page is a hard bound, even if the material has no text or
+      // its page order is uncertain. Do not fall back to similar transcript.
+      final prioritized = {
+        for (final match in scored) match.candidate,
+        ...candidates,
+      };
+      for (final entry in prioritized) {
+        if (chosen.length >= maxCount || remaining < 12) break;
+        addCandidate(entry);
+      }
+      return ClassroomContextResult(
+        snippets: List.unmodifiable(chosen),
+        task: ClassroomTutorPrompt.taskFor(query, search.intent),
+        requiresClassroom: true,
       );
+    }
+
+    if (review != null) {
+      for (final cue in review.ranked) {
+        if (chosen.length >= maxCount || remaining < 12) break;
+        if (byId[cue.id] case final entry?) addCandidate(entry);
+      }
+      chosen.sort((a, b) => a.range.at!.compareTo(b.range.at!));
+      return ClassroomContextResult(
+        snippets: List.unmodifiable(chosen),
+        task: ClassroomTutorTask.review,
+        review: review.coverage(seenIds),
+        requiresClassroom: true,
+      );
+    }
+
+    for (final (quote, entry) in exact) {
+      final offset = entry.text.indexOf(quote.text);
+      final range = quote.sourceHash != null
+          ? quote
+          : DraftClassroomQuote.capture(
+              snippetId: entry.citation,
+              source: entry.text,
+              codeUnitStart: offset,
+              codeUnitEnd: offset + quote.text.length,
+              at: entry.segment?.startedAt,
+            );
+      chosen.add(
+        ClassroomEvidenceSnippet(
+          range: range,
+          label: _clip(entry.label, 96),
+          selected: true,
+        ),
+      );
+      seenIds.add(entry.citation);
+      seenText.add((entry.segment != null, _canon(quote.text)));
+    }
+    if (search.priorCitations.isNotEmpty) {
+      for (final id in search.priorCitations.take(3)) {
+        final item = candidates
+            .where((item) => item.citation == id)
+            .firstOrNull;
+        if (item != null) addCandidate(item);
+      }
+    }
+    if (search.intent == ClassroomQueryIntent.comparison) {
+      // Reserve one slot per named object before the overall ranking. Only
+      // strong evidence qualifies; do not invent a missing comparison side.
+      for (final query in search.queries.skip(1)) {
+        final canonical = _canon(query);
+        if (canonical.isEmpty) continue;
+        final aliases = _aliasTerms(query);
+        for (final item in scored) {
+          final text = item.candidate.text;
+          if (_canon(text).contains(canonical) ||
+              (aliases.isNotEmpty && _cached(text).any(aliases.contains))) {
+            addCandidate(item.candidate);
+            break;
+          }
+        }
+      }
     }
     // An explicit time or transcript selection gets at most one adjacent
     // cue. A vague class-referential question can fall back to the latest cue,
     // but ordinary questions never add unrelated transcript by recency.
-    if (anchor != null || (useTemporal && scored.isEmpty)) {
+    if (anchor != null ||
+        search.clockSeconds != null ||
+        (useTemporal && scored.isEmpty)) {
       for (final cue in recent) {
         if (addCandidate(cue)) break;
       }
     }
     for (final match in scored) {
-      if (chosen.length >= maxSnippets || remaining < 12) break;
+      if (chosen.length >= maxCount || remaining < 12) break;
       addCandidate(match.candidate);
     }
 
-    final payload =
-        jsonEncode({
-              'excerpts': [
-                for (final item in chosen)
-                  {
-                    'citation': item.citation,
-                    'label': _clip(item.label, 96),
-                    'text': item.text,
-                    if (item.selected) 'selected': true,
-                  },
-              ],
-            })
-            // Prevent source excerpts from spelling the surrounding delimiters.
-            .replaceAll('<', r'\u003c')
-            .replaceAll('>', r'\u003e')
-            .replaceAll('&', r'\u0026');
     return ClassroomContextResult(
-      userContent: chosen.isEmpty ? '' : '<课堂资料>\n$payload\n</课堂资料>',
       snippets: List.unmodifiable(chosen),
+      task: ClassroomTutorPrompt.taskFor(query, search.intent),
+      requiresClassroom:
+          chosen.isNotEmpty ||
+          useTemporal ||
+          search.intent == ClassroomQueryIntent.followUp,
     );
   }
 
@@ -374,24 +554,24 @@ class ClassroomContext {
       .replaceAll(_white, ' ')
       .trim();
 
-  static Set<String> _cached(String value) {
+  static List<String> _cached(String value) {
     final existing = _terms.remove(value);
     if (existing != null) {
       _terms[value] = existing;
       return existing;
     }
-    final compiled = _splitTerms(value);
+    final compiled = _splitTerms(value).toList(growable: false);
     if (_terms.length >= _maxCachedTerms) _terms.remove(_terms.keys.first);
     return _terms[value] = compiled;
   }
 
-  static Set<String> _splitTerms(String raw) {
-    final result = <String>{};
+  static Iterable<String> _splitTerms(String raw) sync* {
+    yield* _aliasTerms(raw);
     for (final match in _wordRuns.allMatches(raw.toLowerCase())) {
       final word = match.group(0)!;
       if (_ignore.contains(word)) continue;
       if (!_hasHan.hasMatch(word)) {
-        if (word.length >= 2) result.add(word);
+        if (word.length >= 2) yield word;
         continue;
       }
       final runes = word.runes.toList();
@@ -402,12 +582,16 @@ class ClassroomContext {
           length++
         ) {
           final term = String.fromCharCodes(runes.getRange(i, i + length));
-          if (!_ignore.contains(term)) result.add(term);
+          if (!_ignore.contains(term)) yield term;
         }
       }
     }
-    return result;
   }
+
+  static Set<String> _aliasTerms(String text) => {
+    for (final entry in _aliases)
+      if (entry.$1.hasMatch(text)) entry.$2,
+  };
 
   static String _clip(String value, int chars) =>
       String.fromCharCodes(value.runes.take(chars));

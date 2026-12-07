@@ -1,6 +1,8 @@
 import 'package:deepseek_glass/l10n.dart';
 import 'package:deepseek_glass/models/appearance_settings.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
+import 'package:deepseek_glass/models/reading_metrics.dart';
+import 'package:deepseek_glass/models/web_reply_citation.dart';
 import 'package:deepseek_glass/ui/appearance_scope.dart';
 import 'package:deepseek_glass/ui/message_bubble.dart';
 import 'package:deepseek_glass/ui/rich_flowchart.dart';
@@ -37,6 +39,11 @@ Widget _host(
         seedColor: const Color(0xff4469e8),
       ),
     ),
+    builder: (context, child) => prism.ViewScope(
+      size: MediaQuery.sizeOf(context),
+      isMobile: true,
+      child: child!,
+    ),
     localizationsDelegates: const [
       GlassLocalizationsDelegate(),
       ...GlobalMaterialLocalizations.delegates,
@@ -69,6 +76,196 @@ Widget _host(
 }
 
 void main() {
+  testWidgets('only complete proven classroom markers are interactive', (
+    tester,
+  ) async {
+    final markers = <String>[];
+    final links = <String?>[];
+    await tester.pumpWidget(
+      _host(
+        '',
+        content: (context) => RichReply(
+          text: '[C1] [D1.2] [C99] [C2](https://example.com) `[C3]` [C4',
+          scheme: prism.Theme.of(context).colorScheme,
+          streaming: false,
+          classroomMarkers: const {'C1', 'D1.2', 'C2', 'C3', 'C4'},
+          onClassroomMarker: markers.add,
+          onOpen: links.add,
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final semantics = tester.ensureSemantics();
+
+    expect(find.bySemanticsLabel('查看课堂来源 C1'), findsOneWidget);
+    expect(find.bySemanticsLabel('查看课堂来源 D1.2'), findsOneWidget);
+    expect(find.bySemanticsLabel('无法验证的课堂来源 C99'), findsOneWidget);
+    for (final id in ['C2', 'C3', 'C4']) {
+      expect(find.bySemanticsLabel('查看课堂来源 $id'), findsNothing);
+    }
+    await tester.tap(find.text('[C1]'));
+    await tester.tap(find.text('[C99]'));
+    expect(markers, ['C1']);
+    expect(links, isEmpty);
+    semantics.dispose();
+  });
+
+  testWidgets(
+    'places a verified web source between the matching and following paragraphs',
+    (tester) async {
+      final visited = <String?>[];
+      const first = '第一段结论。';
+      const second = '第二段独立说明。';
+      final cite = WebReplyCitation.fromProvider({
+        'url': 'https://example.com/source',
+        'title': '原文',
+      }, first.length)!;
+      await tester.pumpWidget(
+        _host(
+          '',
+          content: (context) => RichReply(
+            text: '$first\n\n$second',
+            scheme: prism.Theme.of(context).colorScheme,
+            streaming: false,
+            onOpen: visited.add,
+            webCitations: [cite],
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final docs = find.byType(MarkdownBody);
+      final inline = find.byKey(const ValueKey('inline-web-cite-1'));
+      expect(docs, findsNWidgets(2));
+      expect(
+        tester.getTopLeft(inline).dy,
+        greaterThan(tester.getBottomLeft(docs.first).dy),
+      );
+      expect(
+        tester.getBottomLeft(inline).dy,
+        lessThan(tester.getTopLeft(docs.last).dy),
+      );
+      await tester.tap(inline);
+      expect(visited, ['https://example.com/source']);
+    },
+  );
+
+  testWidgets('outline jumps to semantic headings and ignores fenced code', (
+    tester,
+  ) async {
+    final intro = List.generate(18, (i) => '第一节正文第$i段。').join('\n\n');
+    final finalBody = List.generate(24, (i) => '末节正文第$i段。').join('\n\n');
+    final source =
+        '# 第一节\n\n$intro\n\n```text\n# 这里不是章节\n```\n\n'
+        '## 第二节\n\n补充阅读。\n\n## 末节\n\n$finalBody';
+    final outline = splitRichReply(
+      source,
+    ).map(ReplyHeading.at).nonNulls.toList();
+    expect(outline.map((entry) => entry.title), ['第一节', '第二节', '末节']);
+    expect(source.substring(outline.last.offset).startsWith('## 末节'), isTrue);
+    await tester.pumpWidget(_host(source, reducedMotion: true));
+    await tester.pumpAndSettle();
+    final open = find.byKey(const ValueKey('reply-outline'));
+    expect(open, findsOneWidget);
+    final scroll = tester.state<ScrollableState>(find.byType(Scrollable).first);
+    await tester.tap(open);
+    await tester.pumpAndSettle();
+    expect(find.text('回答目录'), findsOneWidget);
+    await tester.tap(
+      find.byKey(ValueKey('reply-outline-target-${outline.last.offset}')),
+    );
+    await tester.pumpAndSettle();
+    await tester.pump(const Duration(milliseconds: 200));
+    expect(scroll.position.pixels, greaterThan(200));
+    expect(find.text('回答目录'), findsNothing);
+    // Return to the reply header, then use the same stable anchor by unfolding.
+    scroll.position.jumpTo(0);
+    await tester.pumpAndSettle();
+    await tester.tap(open);
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.byKey(ValueKey('reply-outline-target-${outline[1].offset}')),
+    );
+    await tester.pumpAndSettle();
+    expect(scroll.position.pixels, greaterThan(0));
+  });
+
+  test('reading time distinguishes words from CJK characters', () {
+    expect(estimatedReadingMinutes('海' * 421), 2);
+    expect(estimatedReadingMinutes('word ' * 221), 2);
+    expect(estimatedReadingMinutes('🙂 !'), 0);
+  });
+
+  test('Mermaid exports inert vector output and keeps the source label', () {
+    final svg = mermaidFlowchartSvg(
+      'flowchart LR\nA["输入 &lt;b&gt;"] --> B["输出"]\nclick A "https://invalid.example"',
+    )!;
+    expect(svg, startsWith('<svg'));
+    expect(svg, contains('marker-end="url(#arrow)"'));
+    expect(svg, contains('输入 &lt;b&gt;'));
+    expect(svg, isNot(contains('invalid.example')));
+    expect(svg, isNot(contains('<script')));
+  });
+
+  testWidgets(
+    'code wraps for narrow reading without changing the copy payload',
+    (tester) async {
+      String? copied;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+            if (call.method == 'Clipboard.setData')
+              copied = (call.arguments as Map)['text'] as String;
+            return null;
+          });
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      final code = 'final value = "${'content ' * 90}";';
+      await tester.pumpWidget(_host('```dart\n$code\n```'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('code-wrap-toggle')));
+      await tester.pumpAndSettle();
+      expect(find.text('取消换行'), findsOneWidget);
+      await tester.tap(find.text('复制代码'));
+      await tester.pumpAndSettle();
+      expect(copied, code);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  test('table copy produces CSV with quoting and inert spreadsheet formulas', () {
+    final csv = replyTableCsv(
+      '| 项 | 值 |\n|---|---|\n| 负数 | -42 |\n| 公式 | =HYPERLINK("x") |\n| 双引号 | a"b |',
+    );
+    expect(csv, contains('"项","值"'));
+    expect(csv, contains('"负数","-42"'));
+    expect(csv, contains('"公式","\'=HYPERLINK(""x"")"'));
+    expect(csv, contains('"双引号","a""b"'));
+  });
+
+  testWidgets(
+    'display equations copy exact LaTeX without Markdown delimiters',
+    (tester) async {
+      String? copied;
+      final channel =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      channel.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData')
+          copied = (call.arguments as Map)['text'] as String?;
+        return null;
+      });
+      addTearDown(
+        () => channel.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      await tester.pumpWidget(_host(r'$$ x^2+y^2 $$'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('复制 LaTeX'));
+      await tester.pumpAndSettle();
+      expect(copied, 'x^2+y^2');
+      await tester.pump(const Duration(seconds: 1));
+    },
+  );
+
   test(
     'Separates code and LaTeX and does not interpret delimiters in code',
     () {

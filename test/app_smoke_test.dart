@@ -29,11 +29,29 @@ void main() {
 
       final input = find.byKey(const ValueKey('composer-input'));
       expect(input, findsOneWidget);
+      final focus = tester.widget<prism.TextField>(input).focusNode!;
+      expect(focus.hasFocus, isFalse);
+
       await tester.tap(find.text('帮我分析代码'));
       await tester.pumpAndSettle();
       expect(
         tester.widget<prism.TextField>(input).controller!.text,
         '帮我分析下面的代码：',
+      );
+      expect(
+        focus.hasFocus,
+        isFalse,
+        reason: 'A suggestion must not open the keyboard.',
+      );
+      await tester.tap(input);
+      await tester.pumpAndSettle();
+      expect(focus.hasFocus, isTrue);
+      await tester.tapAt(const Offset(15, 480));
+      await tester.pumpAndSettle();
+      expect(
+        focus.hasFocus,
+        isFalse,
+        reason: 'Tapping the conversation dismisses editing.',
       );
       await tester.enterText(input, 'Hello');
       await tester.pump();

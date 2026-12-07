@@ -1,5 +1,6 @@
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
+import 'package:flutter_math_fork/flutter_math.dart';
 import 'package:prism_ui/icons/icons.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
@@ -29,6 +30,7 @@ class _GlassAppearanceSheetState extends State<GlassAppearanceSheet> {
   bool _saveError = false;
   double? _lineHeightDraft;
   double? _letterSpacingDraft;
+  bool _richPreview = false;
 
   Future<void> _set(
     AppearanceSettings Function(AppearanceSettings) update, {
@@ -223,6 +225,9 @@ class _GlassAppearanceSheetState extends State<GlassAppearanceSheet> {
                     ),
                   ),
                   _TypographyGroup(
+                    richPreview: _richPreview,
+                    onTogglePreview: () =>
+                        setState(() => _richPreview = !_richPreview),
                     settings: settings.copyWith(
                       lineHeight: _lineHeightDraft,
                       letterSpacing: _letterSpacingDraft,
@@ -607,6 +612,8 @@ class _ThemeColorPickerState extends State<_ThemeColorPicker> {
 class _TypographyGroup extends StatelessWidget {
   const _TypographyGroup({
     required this.settings,
+    required this.richPreview,
+    required this.onTogglePreview,
     required this.onFont,
     required this.onLineHeight,
     required this.commitLineHeight,
@@ -615,6 +622,8 @@ class _TypographyGroup extends StatelessWidget {
   });
 
   final AppearanceSettings settings;
+  final bool richPreview;
+  final VoidCallback onTogglePreview;
   final ValueChanged<AppearanceReadingFont> onFont;
   final ValueChanged<double> onLineHeight;
   final ValueChanged<double> commitLineHeight;
@@ -672,17 +681,72 @@ class _TypographyGroup extends StatelessWidget {
             borderRadius: prism.AppRadius.md,
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-              child: Text(
-                '一段对话，一个新想法。\nGlassSeek · 0123456789',
-                key: const ValueKey('appearance-reading-preview'),
-                style: settings.applyReadingTypography(
-                  prism.AppTextStyle.body.of(context),
-                ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Text(
+                    '一段对话，一个新想法。\nGlassSeek · 0123456789',
+                    key: const ValueKey('appearance-reading-preview'),
+                    style: settings.applyReadingTypography(
+                      prism.AppTextStyle.body.of(context),
+                    ),
+                  ),
+                  Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: GlassChip(
+                      key: const ValueKey('appearance-toggle-rich-preview'),
+                      label: richPreview ? '收起示例' : '公式、表格与代码',
+                      glass: prism.LiquidGlassStyle.pill(scheme),
+                      onTap: onTogglePreview,
+                    ),
+                  ),
+                  if (richPreview) _RichTypographyPreview(settings: settings),
+                ],
               ),
             ),
           ),
         ],
       ),
+    );
+  }
+}
+
+class _RichTypographyPreview extends StatelessWidget {
+  const _RichTypographyPreview({required this.settings});
+  final AppearanceSettings settings;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = prism.Theme.of(context).colorScheme;
+    final base = settings.applyReadingTypography(
+      prism.AppTextStyle.body.of(context),
+    );
+    Widget cell(String value) => Padding(
+      padding: const EdgeInsets.all(7),
+      child: Text(value, style: base),
+    );
+    return Column(
+      key: const ValueKey('appearance-rich-preview'),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Math.tex(r'a^2 + b^2 = c^2', textStyle: base),
+        ),
+        const SizedBox(height: 8),
+        Table(
+          border: TableBorder.all(color: scheme.outline.withValues(alpha: .34)),
+          children: [
+            TableRow(children: [cell('变量'), cell('取值')]),
+            TableRow(children: [cell('a'), cell('3')]),
+          ],
+        ),
+        const SizedBox(height: 8),
+        Text(
+          'final sum = a + b;',
+          style: base.copyWith(color: scheme.primary, fontFamily: 'monospace'),
+        ),
+      ],
     );
   }
 }

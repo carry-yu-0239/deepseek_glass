@@ -77,6 +77,7 @@ List<Map<String, dynamic>> requestHistory(
   for (var i = 0; i + 1 < history.length - 1; i++) {
     final question = history[i], reply = history[i + 1];
     if (question.isUser &&
+        question.hasRequestInput &&
         !reply.isUser &&
         reply.content.trim().isNotEmpty &&
         (reply.status == MessageStatus.completed || reply.canContinue)) {

@@ -12,7 +12,11 @@ import 'app.dart';
 import 'l10n.dart';
 import 'models/appearance_settings.dart';
 import 'services/prompt_prediction.dart';
+import 'services/classroom_audio.dart';
+import 'services/android_speech.dart';
+import 'storage/classroom_audio_job_store.dart';
 import 'storage/local_store.dart';
+import 'storage/draft_asset_store.dart';
 import 'storage/classroom_store.dart';
 import 'storage/workspace_store.dart';
 import 'ui/appearance_scope.dart';
@@ -34,8 +38,12 @@ Widget buildGlassSeekApp({
   DeepSeekClient Function()? clientFactory,
   PromptPredictionController Function()? predictionFactory,
   LocalStore? store,
+  DraftAssetStore? draftAssetStore,
   WorkspaceStore? workspaceStore,
   ClassroomStore? classroomStore,
+  ClassroomAudio? classroomAudio,
+  ClassroomAudioJobStore? classroomAudioJobs,
+  DeepSeekSpeech? speech,
   AppearanceStore? appearanceStore,
 }) => _GlassSeekRoot(
   liquidGlass: liquidGlass,
@@ -44,8 +52,12 @@ Widget buildGlassSeekApp({
     clientFactory: clientFactory,
     predictionFactory: predictionFactory,
     store: store,
+    draftAssetStore: draftAssetStore,
     workspaceStore: workspaceStore,
     classroomStore: classroomStore,
+    classroomAudio: classroomAudio,
+    classroomAudioJobs: classroomAudioJobs,
+    speech: speech,
   ),
 );
 

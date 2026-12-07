@@ -61,6 +61,17 @@ def main():
     add_filter(activity, "android.intent.action.SEND", "text/plain", "image/*", "application/*")
     add_filter(activity, "android.intent.action.SEND_MULTIPLE", "text/plain", "image/*", "application/*")
     add_filter(activity, "android.intent.action.PROCESS_TEXT", "text/plain")
+    # The activity handles only our device-local, read-only message links.
+    if not any(node.get(a("name")) == "flutter_deeplinking_enabled" for node in activity.findall("meta-data")):
+        ET.SubElement(activity, "meta-data", {
+            a("name"): "flutter_deeplinking_enabled", a("value"): "false",
+        })
+    if not any(node.get(a("scheme")) == "glassseek" for node in activity.findall("intent-filter/data")):
+        link = ET.SubElement(activity, "intent-filter")
+        ET.SubElement(link, "action", {a("name"): "android.intent.action.VIEW"})
+        for category in ("DEFAULT", "BROWSABLE"):
+            ET.SubElement(link, "category", {a("name"): f"android.intent.category.{category}"})
+        ET.SubElement(link, "data", {a("scheme"): "glassseek", a("host"): "message"})
     if not any((node.get(a("name")) or "").endswith("GenerationService") for node in app.findall("service")):
         ET.SubElement(app, "service", {
             a("name"): ".GenerationService",
@@ -93,6 +104,7 @@ def main():
     dependencies = (
         'implementation("androidx.core:core:1.13.1")',
         'implementation("com.tom-roush:pdfbox-android:2.0.27.0")',
+        'implementation("com.google.mlkit:text-recognition-chinese:16.0.1")',
     )
     gradle_source = gradle.read_text(encoding="utf-8")
     missing = [line for line in dependencies if line not in gradle_source]

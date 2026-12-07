@@ -5,9 +5,14 @@ import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
 import 'package:uuid/uuid.dart';
 import '../models/chat_message.dart';
+import '../models/context_manifest.dart';
 import '../models/generation_settings.dart';
+import '../models/reply_failure.dart';
 import '../models/usage.dart';
+import '../models/web_reply_citation.dart';
 import 'request_history.dart';
+import 'context_compiler.dart';
+import 'prepared_wire_request.dart';
 
 class DeepSeekClient {
   DeepSeekClient({http.Client? client}) : _client = client ?? http.Client();
@@ -21,6 +26,10 @@ class DeepSeekClient {
   bool generateTitle = false;
   void Function(String title)? onTitle;
   void Function(DeepSeekUsage latest)? onUsage;
+  void Function(GenerationSettings settings)? onEffectiveSettings;
+  void Function(ContextManifest manifest)? onContextCompiled;
+  void Function(PreparedWireRequest request)? onPreparedRequest;
+  void Function(WebReplyCitation citation)? onWebCitation;
 
   /// Fast path for UI state. Text fragments come from [streamReply] itself.
   void Function(DeepSeekBlockUpdate update)? onBlockUpdate;
@@ -85,8 +94,28 @@ class DeepSeekClient {
     void Function(List<Map<String, dynamic>> blocks)? onProgress,
     void Function(String? reason)? onStop,
   }) async* {
+    final CompiledContext context;
+    try {
+      context = const ContextCompiler().compile(
+        history,
+        settings,
+        prefix: prefix,
+      );
+    } on ContextLimit catch (error) {
+      throw switch (error.reason) {
+        ContextLimitReason.currentImage => const DeepSeekFailure(
+          '图片需要使用 DeepSeek Flash',
+          kind: ReplyFailureKind.attachment,
+        ),
+        ContextLimitReason.mandatoryOverBudget => const DeepSeekFailure(
+          '本轮内容超出上限',
+          kind: ReplyFailureKind.contextLimit,
+        ),
+      };
+    }
+    onContextCompiled?.call(context.manifest);
     final messages = requestHistory(
-      history,
+      context.history,
       prefix: prefix,
       thinking: thinking,
     );
@@ -98,7 +127,10 @@ class DeepSeekClient {
     final hasDocument = hasBlock('document');
     final hasImage = hasBlock('image');
     if (hasImage && settings.isPro) {
-      throw const DeepSeekFailure('图片需要使用 DeepSeek Flash');
+      throw const DeepSeekFailure(
+        '图片需要使用 DeepSeek Flash',
+        kind: ReplyFailureKind.attachment,
+      );
     }
     final link =
         settings.readLinks &&
@@ -122,12 +154,18 @@ class DeepSeekClient {
     final titleObserver = onTitle;
     final usageObserver = onUsage;
     final blockObserver = onBlockUpdate;
+    final citationObserver = onWebCitation;
+    var outputUnits = 0;
     final startedAt = DateTime.now().toUtc();
     var usage = DeepSeekUsageRecord(
       id: const Uuid().v4(),
       model: settings.model,
       startedAt: startedAt,
       reportedAt: startedAt,
+      measured: false,
+      purpose: prefix == null
+          ? DeepSeekUsagePurpose.chat
+          : DeepSeekUsagePurpose.continuation,
     );
     void updateUsage(Object? raw, {required bool complete}) {
       if (raw is! Map ||
@@ -171,6 +209,18 @@ class DeepSeekClient {
       if (!hasDocument) 'safety_check': {'level': 'high'},
       if (wantsTitle || !hasDocument) 'title': {'enabled': wantsTitle},
     };
+    onEffectiveSettings?.call(
+      GenerationSettings.fromJson({
+        ...settings.toJson(),
+        'thinking': thinking,
+        'search': !hasDocument && webSearch,
+        'readLinks': link,
+        'sampling': sampling.name,
+        if (sampling == SamplingMode.topP) 'topP': payload['top_p'],
+      }),
+    );
+    final prepared = PreparedWireRequest.capture(payload);
+    onPreparedRequest?.call(prepared);
     final deadline = Completer<void>();
     final timer = Timer(totalTimeout, () => deadline.complete());
     final request =
@@ -188,7 +238,7 @@ class DeepSeekClient {
             'Content-Type': 'application/json',
             'Accept': 'text/event-stream',
           })
-          ..body = jsonEncode(payload);
+          ..body = prepared.body;
 
     final blocks = SplayTreeMap<int, _StreamBlock>();
     List<Map<String, dynamic>> snapshot({bool includeText = true}) => [
@@ -212,13 +262,18 @@ class DeepSeekClient {
     String? eventName;
     String? stopReason;
     String? suggestedTitle;
+    var attempted = false;
     try {
+      attempted = true;
       final response = await _client.send(request).timeout(connectionTimeout);
       if (response.statusCode < 200 || response.statusCode >= 300) {
         final body = await response.stream.bytesToString().timeout(
           connectionTimeout,
         );
-        throw Exception(_decodeError(body, response.statusCode));
+        throw DeepSeekFailure(
+          _decodeError(body, response.statusCode),
+          statusCode: response.statusCode,
+        );
       }
       if (!(response.headers['content-type'] ?? '').toLowerCase().contains(
         'text/event-stream',
@@ -254,7 +309,17 @@ class DeepSeekClient {
             event['type'] == 'error' ||
             event.containsKey('error')) {
           final error = event['error'];
-          throw Exception(error is Map ? error['message'] ?? '服务端异常' : '服务端异常');
+          final category = error is Map ? error['type'] : null;
+          throw DeepSeekFailure(
+            '服务端异常',
+            kind: switch (category) {
+              'authentication_error' ||
+              'permission_error' => ReplyFailureKind.authentication,
+              'rate_limit_error' => ReplyFailureKind.rateLimited,
+              'overloaded_error' || 'api_error' => ReplyFailureKind.service,
+              _ => ReplyFailureKind.response,
+            },
+          );
         }
         final index = event['index'];
         switch (event['type']) {
@@ -272,6 +337,7 @@ class DeepSeekClient {
             announce(block);
             final text = value['text'];
             if (block.type == 'text' && text is String && text.isNotEmpty) {
+              outputUnits += text.length;
               yield text;
             }
             break;
@@ -286,7 +352,10 @@ class DeepSeekClient {
                 final text = delta['text']?.toString() ?? '';
                 block.append('text', text);
                 announce(block, live: false);
-                if (text.isNotEmpty) yield text;
+                if (text.isNotEmpty) {
+                  outputUnits += text.length;
+                  yield text;
+                }
                 break;
               case 'thinking_delta':
                 block.append('thinking', delta['thinking']?.toString() ?? '');
@@ -299,6 +368,12 @@ class DeepSeekClient {
                 final citation = delta['citation'];
                 if (citation is Map) {
                   block.addCitation(Map<String, dynamic>.from(citation));
+                  if ((block.type == 'text'
+                          ? WebReplyCitation.fromProvider(citation, outputUnits)
+                          : null)
+                      case final bound?) {
+                    citationObserver?.call(bound);
+                  }
                   announce(block, legacy: false);
                 }
                 break;
@@ -348,10 +423,20 @@ class DeepSeekClient {
             return;
         }
       }
-      throw const FormatException('连接在回复完成前断开，请重试。');
+      throw const DeepSeekFailure(
+        '连接在回复完成前断开，请重试。',
+        kind: ReplyFailureKind.connection,
+      );
     } on TimeoutException {
-      throw Exception('网络连接或响应超时，请重试。');
+      throw const DeepSeekFailure(
+        '网络连接或响应超时，请重试。',
+        kind: ReplyFailureKind.timeout,
+      );
+    } on http.ClientException {
+      throw const DeepSeekFailure('网络连接已断开', kind: ReplyFailureKind.connection);
     } finally {
+      if (attempted && !usage.measured)
+        usageObserver?.call(DeepSeekUsage([usage]));
       timer.cancel();
       if (!deadline.isCompleted) deadline.complete();
     }
@@ -518,8 +603,10 @@ class _FragmentBuffer {
 }
 
 class DeepSeekFailure implements Exception {
-  const DeepSeekFailure(this.message);
+  const DeepSeekFailure(this.message, {this.statusCode, this.kind});
   final String message;
+  final int? statusCode;
+  final ReplyFailureKind? kind;
   @override
   String toString() => message;
 }
