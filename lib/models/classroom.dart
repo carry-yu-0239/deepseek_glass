@@ -1,6 +1,14 @@
 import 'classroom_audio_job.dart';
 import 'document_location.dart';
 
+enum ClassroomTimePrecision {
+  legacyInterpolated('legacy_interpolated'),
+  capturedChunk('captured_chunk');
+
+  const ClassroomTimePrecision(this.key);
+  final String key;
+}
+
 /// A visible, timestamped fragment of a classroom recording.
 class ClassroomSegment {
   const ClassroomSegment({
@@ -8,9 +16,11 @@ class ClassroomSegment {
     required this.text,
     required this.startedAt,
     required this.endedAt,
+    this.timePrecision = ClassroomTimePrecision.legacyInterpolated,
   });
   final String id, text;
   final DateTime startedAt, endedAt;
+  final ClassroomTimePrecision timePrecision;
 
   factory ClassroomSegment.fromJson(Map<String, dynamic> value) =>
       ClassroomSegment(
@@ -18,6 +28,10 @@ class ClassroomSegment {
         text: value['text'] as String,
         startedAt: DateTime.parse(value['startedAt'] as String),
         endedAt: DateTime.parse(value['endedAt'] as String),
+        timePrecision:
+            value['timePrecision'] == ClassroomTimePrecision.capturedChunk.key
+            ? ClassroomTimePrecision.capturedChunk
+            : ClassroomTimePrecision.legacyInterpolated,
       );
 
   Map<String, dynamic> toJson() => {
@@ -25,6 +39,7 @@ class ClassroomSegment {
     'text': text,
     'startedAt': startedAt.toUtc().toIso8601String(),
     'endedAt': endedAt.toUtc().toIso8601String(),
+    'timePrecision': timePrecision.key,
   };
 }
 
@@ -154,10 +169,23 @@ class ClassroomSnapshot {
     this.audioReceipts = const [],
     this.nextSegment = 1,
     this.nextDocument = 1,
+    this.storageBytes,
+    this.storageCapBytes,
   });
   final List<ClassroomSegment> segments;
   final List<ClassroomDocument> documents;
   final List<ClassroomAudioReceipt> audioReceipts;
+  final int? storageBytes, storageCapBytes;
+
+  ClassroomSnapshot withStorage(int bytes, int cap) => ClassroomSnapshot(
+    segments: segments,
+    documents: documents,
+    audioReceipts: audioReceipts,
+    nextSegment: nextSegment,
+    nextDocument: nextDocument,
+    storageBytes: bytes,
+    storageCapBytes: cap,
+  );
 
   // Persist monotonic counters even after deleting a document so an archived
   // answer never cites a newly imported document by the same ID.

@@ -1354,6 +1354,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     }
     final hasCapture = _classroomRecordingSession?.id == id;
     _classroomView.value = ClassroomViewState(
+      storageBytes: data.storageBytes,
+      storageCapBytes: data.storageCapBytes,
       phase: hasCapture
           ? _classroomPhase
           : (data.segments.isEmpty
@@ -1361,7 +1363,13 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                 : ClassroomPhase.paused),
       snippets: [
         for (final item in data.segments)
-          ClassroomSnippet(id: item.id, at: item.startedAt, text: item.text),
+          ClassroomSnippet(
+            id: item.id,
+            at: item.startedAt,
+            text: item.text,
+            approximateTime:
+                item.timePrecision == ClassroomTimePrecision.legacyInterpolated,
+          ),
       ],
       files: [
         for (final file in data.documents)

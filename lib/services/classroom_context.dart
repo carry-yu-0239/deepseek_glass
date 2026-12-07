@@ -231,7 +231,8 @@ class ClassroomContext {
         if (page == null && (review != null || search.inClockWindow(item)))
           _Candidate(
             citation: item.id,
-            label: '课堂 · ${_clock(item.startedAt)}',
+            label:
+                '课堂 · ${item.timePrecision == ClassroomTimePrecision.legacyInterpolated ? '约 ' : ''}${_clock(item.startedAt)}',
             text: item.text,
             segment: item,
           ),

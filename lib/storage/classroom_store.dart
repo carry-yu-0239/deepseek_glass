@@ -1,3 +1,4 @@
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -15,6 +16,8 @@ import '../models/classroom.dart';
 import '../models/document_location.dart';
 import '../models/classroom_audio_job.dart';
 
+part 'classroom_record_codec.dart';
+
 class ClassroomException implements Exception {
   const ClassroomException(this.message);
   final String message;
@@ -28,15 +31,19 @@ class ClassroomStore {
     FlutterSecureStorage secureStorage = const FlutterSecureStorage(),
     Future<String> Function(PlatformFile)? pdfText,
     Future<List<String>> Function(PlatformFile)? pdfPages,
+    Future<void> Function(String room)? beforePublishIndex,
   }) : _supportDirectory = supportDirectory ?? getApplicationSupportDirectory,
        _secure = secureStorage,
        _pdfText = pdfText,
-       _pdfPages = pdfPages;
+       _pdfPages = pdfPages,
+       _beforePublishIndex = beforePublishIndex;
 
   final Future<Directory> Function() _supportDirectory;
   final FlutterSecureStorage _secure;
   final Future<String> Function(PlatformFile)? _pdfText;
   final Future<List<String>> Function(PlatformFile)? _pdfPages;
+  final Future<void> Function(String room)? _beforePublishIndex;
+  final _readCache = LinkedHashMap<String, _ClassroomRead>();
   final _cipher = AesGcm.with256bits();
   final _sha = Sha256();
   static const _uuid = Uuid();
@@ -52,7 +59,8 @@ class ClassroomStore {
   static const _maxChunksPerDocument = 240;
   static const _maxCaptureRunes = 12000;
   static const _chunkRunes = 320;
-  static Future<void> _tail = Future.value();
+  static final _roomWriters = <String, Future<void>>{};
+  static Future<void> _keyWriter = Future.value();
 
   static const supportedExtensions = {
     'pdf',
@@ -82,10 +90,18 @@ class ClassroomStore {
   static final _safeCue = RegExp(r'^C[1-9][0-9]{0,8}$');
   static final _safeDocument = RegExp(r'^D[1-9][0-9]{0,8}$');
 
-  Future<T> _enqueue<T>(Future<T> Function() action) {
-    final result = _tail.then((_) => action());
-    _tail = result.then<void>((_) {}, onError: (Object _, StackTrace _) {});
-    return result;
+  Future<T> _enqueue<T>(String room, Future<T> Function(File) action) async {
+    final path = await _path(room);
+    final key = path.absolute.path;
+    final before = _roomWriters[key] ?? Future<void>.value();
+    final run = before.then((_) => action(path));
+    final fence = run.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    _roomWriters[key] = fence;
+    try {
+      return await run;
+    } finally {
+      if (identical(_roomWriters[key], fence)) _roomWriters.remove(key);
+    }
   }
 
   Future<File> _path(String chatId) async {
@@ -101,128 +117,64 @@ class ClassroomStore {
     return File('$base$sep$_directoryName$sep$name.bin');
   }
 
-  Future<SecretKey> _key({required bool create}) async {
-    final saved = await _secure.read(key: _keyName);
-    if (saved != null) {
+  Future<SecretKey> _key({required bool create, Directory? parent}) async {
+    SecretKey? parse(String? saved) {
+      if (saved == null) return null;
       try {
         final bytes = base64Decode(saved);
         if (bytes.length == 32) return SecretKey(bytes);
       } on FormatException {
-        // Do not overwrite an existing unreadable key.
+        // Leave an unreadable key untouched.
       }
       throw const ClassroomException('无法读取课堂密钥');
     }
+
+    final first = parse(await _secure.read(key: _keyName));
+    if (first != null) return first;
     if (!create) throw const ClassroomException('课堂密钥已丢失');
-    final key = await _cipher.newSecretKey();
-    await _secure.write(
-      key: _keyName,
-      value: base64Encode(await key.extractBytes()),
-    );
-    return key;
+    final run = _keyWriter.then((_) async {
+      final concurrent = parse(await _secure.read(key: _keyName));
+      if (concurrent != null) return concurrent;
+      if (parent != null && await parent.exists()) {
+        await for (final item in parent.list(followLinks: false)) {
+          if (item is File && item.path.endsWith('.bin'))
+            throw const ClassroomException('课堂密钥已丢失');
+        }
+      }
+      final key = await _cipher.newSecretKey();
+      await _secure.write(
+        key: _keyName,
+        value: base64Encode(await key.extractBytes()),
+      );
+      return key;
+    });
+    _keyWriter = run.then<void>((_) {}, onError: (Object _, StackTrace _) {});
+    return run;
   }
 
   static List<int> _aad(String chatId) => utf8.encode('classroom-v1:$chatId');
 
   Future<ClassroomSnapshot> read(String chatId) =>
-      _enqueue(() async => _read(await _path(chatId), chatId));
+      _enqueue(chatId, (file) async => (await _read(file, chatId)).snapshot);
 
-  Future<ClassroomSnapshot> _read(File source, String chatId) async {
-    if (!await source.exists()) return const ClassroomSnapshot();
+  Future<_ClassroomRead> _read(File source, String chatId) async {
+    if (!await source.exists()) {
+      // A crash before the first manifest swap (or just after deleting a
+      // room) can leave encrypted objects that nobody can read. The scoped
+      // writer lock makes it safe to remove them when this room reopens.
+      await _discardOrphans(source, const {});
+      return const _ClassroomRead(ClassroomSnapshot());
+    }
     try {
-      final size = await source.length();
-      if (size < 28 || size > _maxRecordBytes) throw const FormatException();
-      final raw = await _cipher.decrypt(
-        SecretBox.fromConcatenation(
-          await source.readAsBytes(),
-          nonceLength: 12,
-          macLength: 16,
-        ),
-        secretKey: await _key(create: false),
-        aad: _aad(chatId),
-      );
-      final json = jsonDecode(utf8.decode(raw)) as Map<String, dynamic>;
+      final key = await _key(create: false);
+      final json = await _openRecord(source, key, _aad(chatId));
+      if (json['version'] == 2)
+        return await _openIndex(source, chatId, key, json);
       if (json['version'] != 1) throw const FormatException();
-      final segments = (json['segments'] as List)
-          .map(
-            (value) => ClassroomSegment.fromJson(
-              Map<String, dynamic>.from(value as Map),
-            ),
-          )
-          .toList();
-      final documents = (json['documents'] as List)
-          .map(
-            (value) => ClassroomDocument.fromJson(
-              Map<String, dynamic>.from(value as Map),
-            ),
-          )
-          .toList();
-      final receipts = (json['audioReceipts'] as List? ?? const [])
-          .map(
-            (item) => ClassroomAudioReceipt.fromJson(
-              Map<String, dynamic>.from(item as Map),
-            ),
-          )
-          .toList();
-      final segmentIds = {for (final part in segments) part.id};
-      final projectedIds = [
-        for (final receipt in receipts) ...receipt.segmentIds,
-      ];
-      final nextC = json['nextSegment'] as int;
-      final nextD = json['nextDocument'] as int;
-      if (segments.length > maxSegments ||
-          documents.length > maxDocuments ||
-          receipts.length > _maxAudioReceipts ||
-          {for (final receipt in receipts) receipt.chunkId}.length !=
-              receipts.length ||
-          projectedIds.toSet().length != projectedIds.length ||
-          !segmentIds.containsAll(projectedIds) ||
-          receipts.any(
-            (receipt) =>
-                (receipt.rawText?.runes.length ?? 0) > _maxCaptureRunes ||
-                (receipt.gapReason != null && receipt.segmentIds.isNotEmpty),
-          ) ||
-          nextC < 1 ||
-          nextC > 999999999 ||
-          nextD < 1 ||
-          nextD > 999999999 ||
-          {for (final item in segments) item.id}.length != segments.length ||
-          {for (final item in documents) item.id}.length != documents.length ||
-          segments.any(
-            (part) =>
-                !_safeCue.hasMatch(part.id) ||
-                int.parse(part.id.substring(1)) >= nextC ||
-                part.text.trim().isEmpty ||
-                part.text.runes.length > _chunkRunes ||
-                part.endedAt.isBefore(part.startedAt),
-          ) ||
-          documents.any(
-            (doc) =>
-                !_safeDocument.hasMatch(doc.id) ||
-                int.parse(doc.id.substring(1)) >= nextD ||
-                doc.name.trim().isEmpty ||
-                doc.chunks.isEmpty ||
-                doc.chunks.length > _maxChunksPerDocument ||
-                (doc.locations.isNotEmpty &&
-                    doc.locations.length != doc.chunks.length) ||
-                doc.unavailablePages.any((page) => page < 1 || page > 300) ||
-                doc.chunks.any(
-                  (part) =>
-                      part.trim().isEmpty || part.runes.length > _chunkRunes,
-                ) ||
-                doc.chunks.fold<int>(
-                      0,
-                      (chars, part) => chars + part.runes.length,
-                    ) >
-                    maxDocumentRunes,
-          )) {
-        throw const FormatException();
-      }
-      return ClassroomSnapshot(
-        segments: List.unmodifiable(segments),
-        documents: List.unmodifiable(documents),
-        audioReceipts: List.unmodifiable(receipts),
-        nextSegment: nextC,
-        nextDocument: nextD,
+      return _ClassroomRead(
+        _decodeSnapshot(
+          json,
+        ).withStorage(await source.length(), _ClassroomRecordIo.maxRoomBytes),
       );
     } on ClassroomException {
       rethrow;
@@ -231,44 +183,89 @@ class ClassroomStore {
     }
   }
 
-  Future<ClassroomSnapshot> _write(
-    File target,
-    String chatId,
-    ClassroomSnapshot state,
-  ) async {
-    final text = jsonEncode({
-      'version': 1,
-      'nextSegment': state.nextSegment,
-      'nextDocument': state.nextDocument,
-      'segments': [for (final part in state.segments) part.toJson()],
-      'documents': [for (final doc in state.documents) doc.toJson()],
-      if (state.audioReceipts.isNotEmpty)
-        'audioReceipts': [
-          for (final receipt in state.audioReceipts) receipt.toJson(),
-        ],
-    });
-    final bytes = utf8.encode(text);
-    if (bytes.length + 28 > _maxRecordBytes) {
-      throw const ClassroomException('当前课堂资料已达上限');
+  ClassroomSnapshot _decodeSnapshot(Map<String, dynamic> json) {
+    final segments = (json['segments'] as List)
+        .map(
+          (value) => ClassroomSegment.fromJson(
+            Map<String, dynamic>.from(value as Map),
+          ),
+        )
+        .toList();
+    final documents = (json['documents'] as List)
+        .map(
+          (value) => ClassroomDocument.fromJson(
+            Map<String, dynamic>.from(value as Map),
+          ),
+        )
+        .toList();
+    final receipts = (json['audioReceipts'] as List? ?? const [])
+        .map(
+          (item) => ClassroomAudioReceipt.fromJson(
+            Map<String, dynamic>.from(item as Map),
+          ),
+        )
+        .toList();
+    final segmentIds = {for (final part in segments) part.id};
+    final projectedIds = [
+      for (final receipt in receipts) ...receipt.segmentIds,
+    ];
+    final nextC = json['nextSegment'] as int;
+    final nextD = json['nextDocument'] as int;
+    if (segments.length > maxSegments ||
+        documents.length > maxDocuments ||
+        receipts.length > _maxAudioReceipts ||
+        {for (final receipt in receipts) receipt.chunkId}.length !=
+            receipts.length ||
+        projectedIds.toSet().length != projectedIds.length ||
+        !segmentIds.containsAll(projectedIds) ||
+        receipts.any(
+          (receipt) =>
+              (receipt.rawText?.runes.length ?? 0) > _maxCaptureRunes ||
+              (receipt.gapReason != null && receipt.segmentIds.isNotEmpty),
+        ) ||
+        nextC < 1 ||
+        nextC > 999999999 ||
+        nextD < 1 ||
+        nextD > 999999999 ||
+        {for (final item in segments) item.id}.length != segments.length ||
+        {for (final item in documents) item.id}.length != documents.length ||
+        segments.any(
+          (part) =>
+              !_safeCue.hasMatch(part.id) ||
+              int.parse(part.id.substring(1)) >= nextC ||
+              part.text.trim().isEmpty ||
+              part.text.runes.length > _chunkRunes ||
+              part.endedAt.isBefore(part.startedAt),
+        ) ||
+        documents.any(
+          (doc) =>
+              !_safeDocument.hasMatch(doc.id) ||
+              int.parse(doc.id.substring(1)) >= nextD ||
+              doc.name.trim().isEmpty ||
+              doc.chunks.isEmpty ||
+              doc.chunks.length > _maxChunksPerDocument ||
+              (doc.locations.isNotEmpty &&
+                  doc.locations.length != doc.chunks.length) ||
+              doc.unavailablePages.any((page) => page < 1 || page > 300) ||
+              doc.chunks.any(
+                (part) =>
+                    part.trim().isEmpty || part.runes.length > _chunkRunes,
+              ) ||
+              doc.chunks.fold<int>(
+                    0,
+                    (chars, part) => chars + part.runes.length,
+                  ) >
+                  maxDocumentRunes,
+        )) {
+      throw const FormatException();
     }
-    final encrypted = await _cipher.encrypt(
-      bytes,
-      secretKey: await _key(create: !await target.exists()),
-      aad: _aad(chatId),
+    return ClassroomSnapshot(
+      segments: List.unmodifiable(segments),
+      documents: List.unmodifiable(documents),
+      audioReceipts: List.unmodifiable(receipts),
+      nextSegment: nextC,
+      nextDocument: nextD,
     );
-    await target.parent.create(recursive: true);
-    final staged = File('${target.path}.${_uuid.v4()}.part');
-    try {
-      await staged.writeAsBytes(encrypted.concatenation(), flush: true);
-      await staged.rename(target.path);
-    } finally {
-      try {
-        if (await staged.exists()) await staged.delete();
-      } on FileSystemException {
-        // An interrupted write leaves only an authenticated ciphertext temp.
-      }
-    }
-    return state;
   }
 
   /// Records a result or durable gap and its immutable capture identity in the
@@ -282,9 +279,9 @@ class ClassroomStore {
   Future<ClassroomSnapshot> commitAudioJobForResource(
     String resourceId,
     AudioJob job,
-  ) => _enqueue(() async {
-    final target = await _path(resourceId);
-    final state = await _read(target, resourceId);
+  ) => _enqueue(resourceId, (target) async {
+    final current = await _read(target, resourceId);
+    final state = current.snapshot;
     final previous = state.audioReceipts
         .where((r) => r.chunkId == job.chunkId)
         .firstOrNull;
@@ -327,6 +324,7 @@ class ClassroomStore {
           // for every projection rather than inventing per-sentence times.
           startedAt: job.startedAt.toUtc(),
           endedAt: job.endedAt.toUtc(),
+          timePrecision: ClassroomTimePrecision.capturedChunk,
         ),
     ];
     final receipt = ClassroomAudioReceipt(
@@ -350,9 +348,10 @@ class ClassroomStore {
                 a.id.substring(1),
               ).compareTo(int.parse(b.id.substring(1)));
       });
-    return _write(
+    return _commitIndex(
       target,
       resourceId,
+      current,
       ClassroomSnapshot(
         segments: List.unmodifiable(segments),
         documents: state.documents,
@@ -368,9 +367,9 @@ class ClassroomStore {
     String text, {
     required DateTime startedAt,
     DateTime? endedAt,
-  }) => _enqueue(() async {
-    final target = await _path(chatId);
-    final state = await _read(target, chatId);
+  }) => _enqueue(chatId, (target) async {
+    final current = await _read(target, chatId);
+    final state = current.snapshot;
     final clean = _normalize(text);
     if (clean.isEmpty) return state;
     if (clean.runes.length > _maxCaptureRunes) {
@@ -409,9 +408,10 @@ class ClassroomStore {
       );
     }
     if (fresh.isEmpty) return state;
-    return _write(
+    return _commitIndex(
       target,
       chatId,
+      current,
       ClassroomSnapshot(
         segments: List.unmodifiable([...state.segments, ...fresh]),
         documents: state.documents,
@@ -543,9 +543,9 @@ class ClassroomStore {
   ) async {
     final parsed = await parseDocument(source);
     final name = parsed.name, chunks = parsed.chunks;
-    return _enqueue(() async {
-      final target = await _path(chatId);
-      final state = await _read(target, chatId);
+    return _enqueue(chatId, (target) async {
+      final current = await _read(target, chatId);
+      final state = current.snapshot;
       if (state.documents.length >= maxDocuments ||
           state.nextDocument >= 999999999) {
         throw const ClassroomException('课堂资料数量已达上限');
@@ -567,9 +567,10 @@ class ClassroomStore {
         unavailablePages: parsed.unavailablePages,
         paginationPartial: parsed.paginationPartial,
       );
-      return _write(
+      return _commitIndex(
         target,
         chatId,
+        current,
         ClassroomSnapshot(
           segments: state.segments,
           documents: List.unmodifiable([...state.documents, doc]),
@@ -582,13 +583,14 @@ class ClassroomStore {
   }
 
   Future<ClassroomSnapshot> removeDocument(String chatId, String id) =>
-      _enqueue(() async {
-        final target = await _path(chatId);
-        final state = await _read(target, chatId);
+      _enqueue(chatId, (target) async {
+        final current = await _read(target, chatId);
+        final state = current.snapshot;
         if (!state.documents.any((doc) => doc.id == id)) return state;
-        return _write(
+        return _commitIndex(
           target,
           chatId,
+          current,
           ClassroomSnapshot(
             segments: state.segments,
             documents: List.unmodifiable(
@@ -601,9 +603,11 @@ class ClassroomStore {
         );
       });
 
-  Future<void> delete(String chatId) => _enqueue(() async {
-    final target = await _path(chatId);
+  Future<void> delete(String chatId) => _enqueue(chatId, (target) async {
+    _readCache.remove(target.path);
     if (await target.exists()) await target.delete();
+    final objects = _recordsFor(target);
+    if (await objects.exists()) await objects.delete(recursive: true);
     if (!await target.parent.exists()) return;
     await for (final file in target.parent.list(followLinks: false)) {
       if (file is File &&

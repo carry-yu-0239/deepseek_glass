@@ -17,11 +17,13 @@ class ClassroomSnippet {
     required this.at,
     required this.text,
     this.displayLabel,
+    this.approximateTime = false,
   });
 
   final String id, text;
   final DateTime at;
   final String? displayLabel;
+  final bool approximateTime;
 }
 
 class ClassroomFile {
@@ -53,6 +55,8 @@ class ClassroomViewState {
     this.pinnedEvidence = false,
     this.canJoinLive = false,
     this.latestReadyAt,
+    this.storageBytes,
+    this.storageCapBytes,
   });
 
   final ClassroomPhase phase;
@@ -61,6 +65,7 @@ class ClassroomViewState {
   final String? error;
   final int pendingCount, gapCount;
   final DateTime? latestReadyAt;
+  final int? storageBytes, storageCapBytes;
   final bool canStart, canEditFiles, modeEnabled, pinnedEvidence, canJoinLive;
 }
 
@@ -315,6 +320,17 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                                       ),
                                     ],
                                   ),
+                                  if (state.storageBytes case final used?
+                                      when state.storageCapBytes != null) ...[
+                                    const SizedBox(height: 6),
+                                    Text(
+                                      '存储 ${(used / 1048576).toStringAsFixed(2)} / '
+                                      '${(state.storageCapBytes! / 1048576).toStringAsFixed(0)} MiB',
+                                      style: prism.AppTextStyle.caption1.of(
+                                        context,
+                                      ),
+                                    ),
+                                  ],
                                   if (!state.modeEnabled &&
                                       widget.onEnter != null) ...[
                                     const SizedBox(height: 10),
@@ -685,7 +701,8 @@ class _TranscriptRow extends StatelessWidget {
             children: [
               Expanded(
                 child: Text(
-                  snippet.displayLabel ?? _stamp(snippet.at),
+                  snippet.displayLabel ??
+                      '${snippet.approximateTime ? '约 ' : ''}${_stamp(snippet.at)}',
                   style: prism.AppTextStyle.caption1
                       .of(context)
                       .copyWith(
