@@ -6,6 +6,7 @@ import 'classroom.dart';
 import 'classroom_coverage.dart';
 import 'classroom_turn_manifest.dart';
 import 'context_manifest.dart';
+import 'context_selection.dart';
 import 'draft_snapshot.dart';
 import 'generation_settings.dart';
 import 'generation_overrides.dart';
@@ -14,6 +15,7 @@ import 'reply_failure.dart';
 import 'request_evidence.dart';
 import 'sent_attachment.dart';
 import 'usage.dart';
+import 'web_reply_citation.dart';
 
 enum MessageStatus { pending, streaming, completed, interrupted, failed }
 
@@ -34,9 +36,11 @@ class ChatMessage {
     this.generationProjectId,
     this.generationScopeRecorded = false,
     this.usage,
+    Iterable<WebReplyCitation> webCitations = const [],
     this.classroomEvidence,
     this.requestEvidence,
     this.contextManifest,
+    Iterable<ContextSource> excludedContext = const [],
     Iterable<ProjectCitation> projectCitations = const [],
     this.classroomInput,
     Iterable<DraftClassroomQuote> classroomQuotes = const [],
@@ -52,7 +56,9 @@ class ChatMessage {
        versionId = versionId ?? const Uuid().v4(),
        previousReplies = List.unmodifiable(previousReplies),
        projectCitations = List.unmodifiable(projectCitations),
+       excludedContext = Set.unmodifiable(excludedContext),
        classroomQuotes = List.unmodifiable(classroomQuotes),
+       webCitations = List.unmodifiable(webCitations.take(32)),
        createdAt = createdAt ?? DateTime.now(),
        blocks = blocks ?? [],
        attachments = attachments ?? [],
@@ -78,9 +84,11 @@ class ChatMessage {
   final Map<String, String> attachmentImages;
   final Map<String, SentAttachmentReference> sentAttachments;
   DeepSeekUsage? usage;
+  List<WebReplyCitation> webCitations;
   final String? classroomEvidence;
   final RequestEvidence? requestEvidence;
   final ContextManifest? contextManifest;
+  final Set<ContextSource> excludedContext;
   final List<ProjectCitation> projectCitations;
   final ClassroomEvidenceBinding? classroomInput;
   final List<DraftClassroomQuote> classroomQuotes;
@@ -144,12 +152,16 @@ class ChatMessage {
           item.key: item.value.toJson(),
       },
     if (usage != null) 'usage': usage!.toJson(),
+    if (webCitations.isNotEmpty)
+      'webCitations': [for (final cite in webCitations) cite.toJson()],
     if (classroomEvidence != null) 'classroomEvidence': classroomEvidence,
     if (requestEvidence case final proof?) 'requestEvidence': proof.toJson(),
     if (projectCitations.isNotEmpty)
       'projectCitations': [for (final cite in projectCitations) cite.toJson()],
     if (contextManifest case final manifest?)
       'contextManifest': manifest.toJson(),
+    if (excludedContext.isNotEmpty)
+      'excludedContext': excludedContext.map((source) => source.name).toList(),
     if (classroomInput case final input?) 'classroomInput': input.toJson(),
     if (classroomQuotes.isNotEmpty)
       'classroomQuotes': [for (final quote in classroomQuotes) quote.toJson()],
@@ -185,11 +197,20 @@ class ChatMessage {
       role: role,
       content: content,
       classroomEvidence: json['classroomEvidence'] as String?,
+      webCitations: (json['webCitations'] as List? ?? const [])
+          .whereType<Map>()
+          .map(WebReplyCitation.fromJson)
+          .nonNulls
+          .take(32),
       classroomQuotes: (json['classroomQuotes'] as List? ?? const [])
           .cast<Map>()
           .map(DraftClassroomQuote.fromJson),
       projectCitations: (json['projectCitations'] as List? ?? const []).map(
         (entry) => ProjectCitation.fromJson(entry as Map),
+      ),
+      excludedContext: ContextSource.values.where(
+        (source) =>
+            (json['excludedContext'] as List?)?.contains(source.name) == true,
       ),
       contextManifest: json['contextManifest'] is Map
           ? ContextManifest.fromJson(json['contextManifest'] as Map)

@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
+import 'package:shared_preferences/shared_preferences.dart';
 
 class _ModeStore extends LocalStore {
   final session = ChatSession(id: 'mode-fixture');
@@ -58,6 +59,49 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
   }
+
+  testWidgets(
+    'visible mode chooser uses the same send paths and first-use hint is not repeated',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      phone(tester);
+      final calls = <(bool, bool, bool)>[];
+      final store = _ModeStore();
+      Future<void> open() async {
+        await tester.pumpWidget(const SizedBox());
+        await tester.pumpAndSettle();
+        await tester.pumpWidget(
+          buildGlassSeekApp(
+            liquidGlass: null,
+            store: store,
+            clientFactory: () => _ModeClient(calls),
+          ),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await open();
+      final composer = find.byKey(const ValueKey('composer-input'));
+      final shortcut = find.byKey(const ValueKey('compose-mode-shortcut'));
+      final hint = find.byKey(const ValueKey('send-mode-hint'));
+      await tester.enterText(composer, '只走联网');
+      await tester.pumpAndSettle();
+      expect(hint, findsOneWidget);
+      expect(shortcut, findsOneWidget);
+      await tester.tap(shortcut);
+      await tester.pumpAndSettle();
+      expect(hint, findsNothing);
+      await tester.tap(find.text('仅联网'));
+      await tester.pumpAndSettle();
+      expect(calls, [(false, true, true)]);
+      expect(await store.readSendModeHintSeen(), isTrue);
+      await open();
+      await tester.enterText(composer, '再次输入');
+      await tester.pumpAndSettle();
+      expect(shortcut, findsOneWidget);
+      expect(hint, findsNothing);
+    },
+  );
 
   testWidgets(
     'composer applies each per-message mode and makes plain tap reasoning plus online',

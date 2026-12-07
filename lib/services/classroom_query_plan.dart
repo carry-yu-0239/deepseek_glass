@@ -99,7 +99,8 @@ class ClassroomQueryPlan {
       final present = {
         ...snapshot.segments.map((entry) => entry.id),
         for (final document in snapshot.documents)
-          for (var i = 0; i < document.chunks.length; i++) document.citation(i),
+          for (var i = 0; i < document.chunks.length; i++)
+            if (document.chunks[i].trim().isNotEmpty) document.citation(i),
       };
       final turns = history.toList(growable: false);
       Set<String>? lastCitations;

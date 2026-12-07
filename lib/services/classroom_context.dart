@@ -241,7 +241,8 @@ class ClassroomContext {
       if (search.clockSeconds == null && review == null)
         for (final doc in documents)
           for (var i = 0; i < doc.chunks.length; i++)
-            if (page == null || doc.location(i)?.page == page)
+            if (doc.chunks[i].trim().isNotEmpty &&
+                (page == null || doc.location(i)?.page == page))
               _Candidate(
                 citation: doc.citation(i),
                 label:

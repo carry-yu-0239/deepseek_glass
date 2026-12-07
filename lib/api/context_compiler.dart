@@ -49,6 +49,7 @@ class ContextCompiler {
     List<ChatMessage> history,
     GenerationSettings settings, {
     ChatMessage? prefix,
+    Map<ContextPart, int> evidenceParts = const {},
   }) {
     if (history.isEmpty || !history.last.isUser) throw ArgumentError('缺少本轮提问');
     final question = history.last;
@@ -63,19 +64,17 @@ class ContextCompiler {
               math.max(256, (inputCap * .12).ceil()),
         )
         .toInt();
-    final mandatory =
-        _wireOverhead +
-        estimate(settings.system) +
-        estimate(question.toApiJson()) +
-        (prefix == null
-            ? 0
-            : estimate(
-                assistantParam(
-                  prefix,
-                  prefix: true,
-                  thinking: settings.thinking,
-                ),
-              ));
+    final systemCost = estimate(settings.system);
+    final prefixCost = prefix == null
+        ? 0
+        : estimate(
+            assistantParam(prefix, prefix: true, thinking: settings.thinking),
+          );
+    final questionCost = estimate(question.toApiJson());
+    final attachmentCost = question.blocks
+        .where((block) => const {'image', 'document'}.contains(block['type']))
+        .fold(0, (int sum, block) => sum + estimate(block));
+    final mandatory = _wireOverhead + systemCost + questionCost + prefixCost;
     if (mandatory > limit) {
       throw const ContextLimit(ContextLimitReason.mandatoryOverBudget);
     }
@@ -184,6 +183,17 @@ class ContextCompiler {
       include(i);
     }
 
+    var unattributed = _wireOverhead + questionCost - attachmentCost;
+    final shownEvidence = <ContextPart, int>{};
+    for (final part in const [
+      ContextPart.project,
+      ContextPart.transcript,
+      ContextPart.classroomFiles,
+    ]) {
+      final cost = (evidenceParts[part] ?? 0).clamp(0, unattributed);
+      if (cost > 0) shownEvidence[part] = cost;
+      unattributed -= cost;
+    }
     return CompiledContext(
       [
         for (final i in selected.toList()..sort()) ...[
@@ -199,6 +209,14 @@ class ContextCompiler {
         historyOmitted: compiled.length - selected.length,
         imagesArchived: archivesOfImages,
         documentsArchived: archivesOfDocuments,
+        parts: Map.unmodifiable({
+          if (used > mandatory) ContextPart.history: used - mandatory,
+          ...shownEvidence,
+          if (attachmentCost > 0) ContextPart.attachments: attachmentCost,
+          ContextPart.system: systemCost,
+          ContextPart.turn: unattributed,
+          if (prefixCost > 0) ContextPart.continuation: prefixCost,
+        }),
       ),
     );
   }

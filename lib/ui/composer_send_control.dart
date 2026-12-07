@@ -22,6 +22,8 @@ class ComposerSendControl extends StatefulWidget {
     this.recording = false,
     this.onStop,
     this.stopLabel = '停止生成',
+    this.showModeShortcut = false,
+    this.onModesOpened,
   });
 
   final bool hasContent;
@@ -31,6 +33,8 @@ class ComposerSendControl extends StatefulWidget {
   final VoidCallback onVoice;
   final VoidCallback? onStop;
   final String stopLabel;
+  final bool showModeShortcut;
+  final VoidCallback? onModesOpened;
 
   @override
   State<ComposerSendControl> createState() => _ComposerSendControlState();
@@ -158,6 +162,7 @@ class _ComposerSendControlState extends State<ComposerSendControl>
         !overlayBox.hasSize) {
       return;
     }
+    widget.onModesOpened?.call();
     final media = MediaQuery.of(context);
     final anchorOrigin = anchor.localToGlobal(
       Offset.zero,
@@ -510,7 +515,7 @@ class _ComposerSendControlState extends State<ComposerSendControl>
         : widget.hasContent
         ? 'send'
         : 'mic';
-    return Semantics(
+    final primary = Semantics(
       container: true,
       button: true,
       enabled: widget.enabled,
@@ -597,6 +602,21 @@ class _ComposerSendControlState extends State<ComposerSendControl>
           ),
         ),
       ),
+    );
+    if (!widget.showModeShortcut || !_offersModes) return primary;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ElasticControl(
+          child: prism.IconButton(
+            key: const ValueKey('compose-mode-shortcut'),
+            tooltip: '发送方式',
+            icon: const GlyphIcon(Glyphs.chevronDown, size: 15),
+            onPressed: () => _open(dragging: false),
+          ),
+        ),
+        primary,
+      ],
     );
   }
 }

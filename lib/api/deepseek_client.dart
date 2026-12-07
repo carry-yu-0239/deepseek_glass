@@ -9,6 +9,7 @@ import '../models/context_manifest.dart';
 import '../models/generation_settings.dart';
 import '../models/reply_failure.dart';
 import '../models/usage.dart';
+import '../models/web_reply_citation.dart';
 import 'request_history.dart';
 import 'context_compiler.dart';
 
@@ -26,6 +27,7 @@ class DeepSeekClient {
   void Function(DeepSeekUsage latest)? onUsage;
   void Function(GenerationSettings settings)? onEffectiveSettings;
   void Function(ContextManifest manifest)? onContextCompiled;
+  void Function(WebReplyCitation citation)? onWebCitation;
 
   /// Fast path for UI state. Text fragments come from [streamReply] itself.
   void Function(DeepSeekBlockUpdate update)? onBlockUpdate;
@@ -150,6 +152,8 @@ class DeepSeekClient {
     final titleObserver = onTitle;
     final usageObserver = onUsage;
     final blockObserver = onBlockUpdate;
+    final citationObserver = onWebCitation;
+    var outputUnits = 0;
     final startedAt = DateTime.now().toUtc();
     var usage = DeepSeekUsageRecord(
       id: const Uuid().v4(),
@@ -329,6 +333,7 @@ class DeepSeekClient {
             announce(block);
             final text = value['text'];
             if (block.type == 'text' && text is String && text.isNotEmpty) {
+              outputUnits += text.length;
               yield text;
             }
             break;
@@ -343,7 +348,10 @@ class DeepSeekClient {
                 final text = delta['text']?.toString() ?? '';
                 block.append('text', text);
                 announce(block, live: false);
-                if (text.isNotEmpty) yield text;
+                if (text.isNotEmpty) {
+                  outputUnits += text.length;
+                  yield text;
+                }
                 break;
               case 'thinking_delta':
                 block.append('thinking', delta['thinking']?.toString() ?? '');
@@ -356,6 +364,12 @@ class DeepSeekClient {
                 final citation = delta['citation'];
                 if (citation is Map) {
                   block.addCitation(Map<String, dynamic>.from(citation));
+                  if ((block.type == 'text'
+                          ? WebReplyCitation.fromProvider(citation, outputUnits)
+                          : null)
+                      case final bound?) {
+                    citationObserver?.call(bound);
+                  }
                   announce(block, legacy: false);
                 }
                 break;

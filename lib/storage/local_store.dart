@@ -76,6 +76,13 @@ class LocalStore {
 
   static const _settingsName = 'glassseek_generation_settings_v1';
 
+  static const _sendHintName = 'glassseek_send_mode_hint_seen';
+  Future<bool> readSendModeHintSeen() async =>
+      (await SharedPreferences.getInstance()).getBool(_sendHintName) ?? false;
+  Future<void> markSendModeHintSeen() async {
+    await (await SharedPreferences.getInstance()).setBool(_sendHintName, true);
+  }
+
   Future<GenerationSettings> readGenerationSettings() async {
     final prefs = await SharedPreferences.getInstance();
     final raw = prefs.getString(_settingsName);

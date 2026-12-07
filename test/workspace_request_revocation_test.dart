@@ -14,6 +14,10 @@ import 'package:deepseek_glass/storage/workspace_store.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:deepseek_glass/models/context_manifest.dart';
+import 'package:deepseek_glass/models/context_selection.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 ChatMessage question(String id, String content) => ChatMessage(
@@ -98,6 +102,118 @@ void main() {
     expect(payload, contains('来自已撤销资料的正文'));
     expect(payload, contains('依赖上一条的旧回复'));
   });
+  testWidgets(
+    'context inspector excludes history on the wire only for that send',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(430, 850);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final store = _History();
+      final sent = <String>[];
+      DeepSeekClient clientFactory() => DeepSeekClient(
+        client: MockClient.streaming((request, stream) async {
+          final body = jsonDecode(await stream.bytesToString()) as Map;
+          sent.add(jsonEncode(body['messages']));
+          return http.StreamedResponse(
+            Stream.fromIterable([
+              for (final frame in [
+                {
+                  'type': 'content_block_start',
+                  'index': 0,
+                  'content_block': {'type': 'text', 'text': '新回复'},
+                },
+                {'type': 'content_block_stop', 'index': 0},
+                {
+                  'type': 'message_delta',
+                  'delta': {'stop_reason': 'end_turn'},
+                },
+                {'type': 'message_stop'},
+              ])
+                utf8.encode('data: ${jsonEncode(frame)}\n\n'),
+            ]),
+            200,
+            headers: {'content-type': 'text/event-stream'},
+          );
+        }),
+      );
+      await tester.pumpWidget(
+        buildGlassSeekApp(
+          liquidGlass: null,
+          store: store,
+          workspaceStore: _Workspace(),
+          clientFactory: clientFactory,
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> type(String text) async {
+        await tester.enterText(
+          find.byKey(const ValueKey('composer-input')),
+          text,
+        );
+        await tester.pumpAndSettle();
+      }
+
+      Future<void> send(int expected) async {
+        await tester.tap(find.byKey(const ValueKey('send-stop')));
+        for (
+          var i = 0;
+          i < 30 &&
+              (sent.length < expected ||
+                  store.chat.messages.last.status != MessageStatus.completed);
+          i++
+        ) {
+          await tester.runAsync(
+            () => Future<void>.delayed(const Duration(milliseconds: 5)),
+          );
+          await tester.pump(const Duration(milliseconds: 40));
+        }
+        expect(sent, hasLength(expected));
+        expect(
+          store.chat.messages.last.status,
+          MessageStatus.completed,
+          reason: store.chat.messages.last.failure?.toJson().toString(),
+        );
+        await tester.pumpAndSettle();
+      }
+
+      await type('本轮不带旧记录');
+      await tester.tap(find.byKey(const ValueKey('context-inspector')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('历史对话 ·'), findsOneWidget);
+      await tester.tap(find.text('本轮排除'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('context-inspector-apply')));
+      await tester.pumpAndSettle();
+      expect(sent, isEmpty);
+      await send(1);
+      expect(sent.single, contains('本轮不带旧记录'));
+      expect(sent.single, isNot(contains('独立的早期回复')));
+      expect(sent.single, isNot(contains('wire-removed')));
+      expect(
+        store.chat.messages[store.chat.messages.length - 2].excludedContext,
+        {ContextSource.history},
+      );
+      final manifest = store.chat.messages.last.contextManifest!;
+      expect(manifest.parts.keys, isNot(contains(ContextPart.history)));
+      expect(
+        manifest.parts.values.fold(0, (sum, amount) => sum + amount),
+        manifest.estimatedInput,
+      );
+
+      await type('下轮仍可带历史');
+      await send(2);
+      expect(sent, hasLength(2));
+      expect(sent.last, contains('独立的早期回复'));
+      expect(sent.last, isNot(contains('wire-removed')));
+      expect(
+        store.chat.messages.last.contextManifest!.parts[ContextPart.history],
+        greaterThan(0),
+      );
+    },
+  );
 }
 
 class _Workspace extends WorkspaceStore {

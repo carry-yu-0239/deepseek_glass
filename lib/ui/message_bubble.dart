@@ -56,6 +56,7 @@ class MessageBubbleState extends State<MessageBubble> {
   ChatMessage? _inspectedReply;
   bool _showThinking = false;
   bool _showSources = false;
+  String? _linkError;
   bool _copied = false;
   Timer? _copyTimer;
   List<Map<String, dynamic>>? _cachedBlocks;
@@ -69,11 +70,20 @@ class MessageBubbleState extends State<MessageBubble> {
   ]);
   static const _urlSchemes = {'http', 'https'};
 
-  void _open(String? url) {
+  Future<void> _open(String? url) async {
     final uri = Uri.tryParse(url ?? '');
-    if (uri != null && uri.hasAuthority && _urlSchemes.contains(uri.scheme)) {
-      unawaited(launchUrl(uri, mode: LaunchMode.externalApplication));
+    if (uri == null ||
+        !uri.hasAuthority ||
+        uri.userInfo.isNotEmpty ||
+        !_urlSchemes.contains(uri.scheme))
+      return;
+    var opened = false;
+    try {
+      opened = await launchUrl(uri, mode: LaunchMode.externalApplication);
+    } catch (_) {
+      // Do not surface provider URL strings or platform error dumps.
     }
+    if (mounted) setState(() => _linkError = opened ? null : '无法打开链接');
   }
 
   Future<void> _copy(String content) async {
@@ -111,7 +121,10 @@ class MessageBubbleState extends State<MessageBubble> {
       final url = value['url'];
       if (url is! String) return;
       final uri = Uri.tryParse(url);
-      if (uri == null || !uri.hasAuthority || !_urlSchemes.contains(uri.scheme))
+      if (uri == null ||
+          !uri.hasAuthority ||
+          uri.userInfo.isNotEmpty ||
+          !_urlSchemes.contains(uri.scheme))
         return;
       final document = value['content'];
       final title =
@@ -173,6 +186,7 @@ class MessageBubbleState extends State<MessageBubble> {
       _inspectedReply = null;
       _showThinking = false;
       _showSources = false;
+      _linkError = null;
     }
   }
 
@@ -298,9 +312,12 @@ class MessageBubbleState extends State<MessageBubble> {
                   Text('已知缺口 ${coverage.terminalGaps} 段'),
               ],
               if (message.contextManifest case final budget?) ...[
+                const SizedBox(height: 8),
                 Text(
-                  '输入估算：${budget.estimatedInput} / ${budget.inputLimit} Token',
+                  '本轮请求：约 ${budget.estimatedInput} / ${budget.inputLimit} Token',
                 ),
+                for (final part in budget.parts.entries)
+                  Text('${part.key.label} · 约 ${part.value} Token'),
                 if (budget.historyOmitted > 0)
                   Text('未带入 ${budget.historyOmitted} 轮旧对话'),
                 if (budget.imagesArchived + budget.documentsArchived > 0)
@@ -308,8 +325,14 @@ class MessageBubbleState extends State<MessageBubble> {
                     '历史附件 ${budget.imagesArchived + budget.documentsArchived} 份未发送原件',
                   ),
               ],
-              if (used != null && used.requests > 0)
-                Text('输入 ${used.input} · 输出 ${used.output} Token'),
+              if (used != null && used.measuredOnly.requests > 0) ...[
+                const SizedBox(height: 8),
+                Text('服务端用量：输入 ${used.input} · 输出 ${used.output} Token'),
+                if (used.records.every(
+                  (record) => record.measured && record.priceBreakdownKnown,
+                ))
+                  Text('输入缓存命中：${used.cachedInput} Token'),
+              ],
             ],
           ),
         ),
@@ -531,10 +554,12 @@ class MessageBubbleState extends State<MessageBubble> {
           ],
           if (message.content.isNotEmpty)
             RichReply(
+              key: ValueKey((message.id, message.versionId)),
               text: message.content,
               scheme: scheme,
               streaming: generating,
               onOpen: _open,
+              webCitations: message.webCitations,
               classroomMarkers: classroomMarkers,
               onClassroomMarker: (id) {
                 if (classroom == null ||
@@ -553,6 +578,8 @@ class MessageBubbleState extends State<MessageBubble> {
                   );
               },
             ),
+          if (_linkError case final error?)
+            Semantics(liveRegion: true, child: Text(error, style: caption)),
           if (sources.isNotEmpty) ...[
             const SizedBox(height: 8),
             GlassChip(
