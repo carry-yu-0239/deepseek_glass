@@ -18,6 +18,7 @@ import 'ui/phone_workspace_pager.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 import 'api/deepseek_client.dart';
+import 'api/classroom_history_policy.dart';
 import 'api/request_history.dart';
 import 'models/chat_message.dart';
 import 'models/draft_snapshot.dart';
@@ -351,7 +352,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     if (!mounted) return;
     _predictions.update(
       apiKey: _apiKey,
-      history: _messages,
+      history: classroomSafeHistory(_messages),
       draft: _input.text,
       enabled:
           _settings.predictions &&
@@ -674,15 +675,6 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     final session = _activeSession;
     _showConversation();
     _classroomSheetSession = session.id;
-    if (!session.classroomMode) {
-      setState(() {
-        session.classroomMode = true;
-        session.hasClassroomRecord = true;
-      });
-      _dirtySessions.add(session.id);
-      _predictions.clear();
-      unawaited(_saveSafely());
-    }
     _endComposerEditing();
     _publishClassroom(session.id);
     unawaited(_readClassroom(session.id));
@@ -692,6 +684,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       await showClassroom(
         context,
         state: _classroomView,
+        onEnter: () => _enterClassroom(session),
         onStart: () => _startClassroom(session),
         onResumePending: () => _resumeClassroomAudio(session),
         onStop: _pauseClassroom,
@@ -709,7 +702,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           }
         },
         onQuote: (quote) {
-          if (!mounted || !isCurrentSession(session)) return;
+          if (!mounted || !isCurrentSession(session) || !session.classroomMode)
+            return;
           setState(() => _classroomQuotes[session.id] = quote);
           _persistDraftChange();
         },
@@ -718,6 +712,20 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       _classroomSheetSession = null;
       if (mounted) scheduleMicrotask(_drainPendingNavigation);
     }
+  }
+
+  Future<void> _enterClassroom(ChatSession session) async {
+    if (!mounted ||
+        !isCurrentSession(session) ||
+        session.classroomMode ||
+        _restoring ||
+        _storageUnavailable)
+      return;
+    setState(() => session.classroomMode = true);
+    _dirtySessions.add(session.id);
+    _predictions.clear();
+    _publishClassroom(session.id);
+    await _saveSafely();
   }
 
   void _leaveClassroom() {
@@ -800,11 +808,15 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           ),
       ],
       error: _classroomErrors[id],
+      modeEnabled: _activeSession.classroomMode,
       pendingCount: _classroomPendingCounts[id] ?? 0,
       gapCount: data.audioReceipts
           .where((item) => item.gapReason != null)
           .length,
-      canStart: AndroidBridge.available && _classroomRecordingSession == null,
+      canStart:
+          _activeSession.classroomMode &&
+          AndroidBridge.available &&
+          _classroomRecordingSession == null,
       canEditFiles: !_classroomPicking,
     );
   }
@@ -834,6 +846,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             file,
           );
           _setClassroomSnapshot(session.id, updated);
+          if (!session.hasClassroomRecord && _hasClassroomOwner(session.id)) {
+            session.hasClassroomRecord = true;
+            _dirtySessions.add(session.id);
+            unawaited(_saveSafely());
+          }
         } catch (error) {
           rejected++;
           if (error is ClassroomException) singleError = error.message;
@@ -862,6 +879,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   Future<void> _startClassroom(ChatSession session) async {
     if (!mounted ||
         !isCurrentSession(session) ||
+        !session.classroomMode ||
         _classroomRecordingSession != null ||
         _classroomStopping != null ||
         _recording ||
@@ -903,6 +921,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         return;
       }
       _classroomPhase = ClassroomPhase.recording;
+      session.hasClassroomRecord = true;
+      _dirtySessions.add(session.id);
+      unawaited(_saveSafely());
       _classroomTimer = Timer.periodic(
         const Duration(milliseconds: 1200),
         (_) => unawaited(_pollClassroom()),
@@ -932,6 +953,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       throw StateError('Classroom closed');
     final latest = await _classroomStore.commitAudioJob(job);
     if (_hasClassroomOwner(job.classroomId)) {
+      final owner = _sessions.firstWhere(
+        (session) => session.id == job.classroomId,
+      );
+      if (!owner.hasClassroomRecord) {
+        owner.hasClassroomRecord = true;
+        _dirtySessions.add(owner.id);
+        unawaited(_saveSafely());
+      }
       _setClassroomSnapshot(job.classroomId, latest);
     }
   }
@@ -1589,6 +1618,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       _classroomQuotes.remove(sendingSession.id);
     final message = ChatMessage(
       classroomEvidence: classroomEvidence,
+      isolatedFromClassroom: classroomEvidence == null,
       role: 'user',
       content: text,
       blocks: blocks,
@@ -1599,7 +1629,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       ..clear()
       ..add(message);
     _messages.add(message);
-    await _generate(options: selectedSettings);
+    await _generate(
+      options: selectedSettings,
+      freshClassroomTurn: classroomEvidence != null,
+    );
     if (draftFiles.any((file) => DraftAssetStore.metadata(file) != null) &&
         mounted &&
         await _saveSafely()) {
@@ -1607,8 +1640,19 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     }
   }
 
+  bool _canReplayQuestion(int index) {
+    if (canReplayClassroomSafeTurn(_messages, index)) return true;
+    setState(() => _error = '这条记录含课堂上下文，请用当前资料重新提问');
+    return false;
+  }
+
   Future<void> _retry() async {
-    if (!_ready || _messages.length < 2 || _messages.last.isUser) return;
+    if (!_ready ||
+        !_canNavigate ||
+        _messages.length < 2 ||
+        _messages.last.isUser ||
+        !_canReplayQuestion(_messages.length - 2))
+      return;
     if (!_hasKey) {
       await _configure();
       return;
@@ -1617,7 +1661,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         _messages.last.generation ?? _resolveMode(ComposerSendMode.standard);
     _entering.clear();
     if (_messages.last.status == MessageStatus.completed) {
-      _branchAt(_messages.length - 1);
+      if (!_branchAt(_messages.length - 1)) return;
     } else {
       _messages.removeLast();
     }
@@ -1625,7 +1669,12 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   }
 
   Future<void> _continue() async {
-    if (!_ready || _messages.length < 2 || !_messages.last.canContinue) return;
+    if (!_ready ||
+        !_canNavigate ||
+        _messages.length < 2 ||
+        !_messages.last.canContinue ||
+        !_canReplayQuestion(_messages.length - 2))
+      return;
     if (!_hasKey) {
       await _configure();
       return;
@@ -1637,9 +1686,19 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   Future<void> _generate({
     ChatMessage? prefix,
     GenerationSettings? options,
+    bool freshClassroomTurn = false,
   }) async {
     final session = _activeSession;
-    if (_runs.containsKey(session.id)) return;
+    if (_runs.containsKey(session.id) ||
+        session.messages.isEmpty ||
+        !session.messages.last.isUser)
+      return;
+    final lastQuestion = session.messages.last;
+    final classroom = lastQuestion.classroomEvidence != null;
+    if ((!classroom && !_canReplayQuestion(session.messages.length - 1)) ||
+        (classroom &&
+            (!freshClassroomTurn || prefix != null || !session.classroomMode)))
+      return;
     final key = _apiKey!;
     final settings = _settings;
     final previous =
@@ -1650,12 +1709,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       ...previous.toJson(),
       'maxTokens': settings.maxTokens,
     });
-    var history = List<ChatMessage>.of(session.messages);
-    final lastQuestion = history.last;
-    if (lastQuestion.classroomEvidence != null) {
-      // Four recent turns retain continuity without resending old classroom
-      // evidence or unopened attachments. Current turn gets one fresh pack.
-      final earlier = history.take(history.length - 1).toList();
+    var history = classroomSafeHistory(session.messages);
+    if (classroom) {
+      // Only safe ordinary history and freshly authorized evidence can leave
+      // the device while legacy classroom turns lack source-level provenance.
+      final earlier = history;
       final pairs = <List<ChatMessage>>[];
       for (var i = earlier.length - 1; i > 0 && pairs.length < 4; i--) {
         final reply = earlier[i];
@@ -1876,7 +1934,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     }
   }
 
-  void _branchAt(int index) {
+  bool _branchAt(int index) {
+    if (!_ready || !_canNavigate || index < 0 || index > _messages.length)
+      return false;
     final origin = _activeSession;
     final branch = ChatSession(
       parentId: origin.id,
@@ -1889,6 +1949,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     );
     _sessions.insert(0, branch);
     _activate(branch, save: false);
+    if (!isCurrentSession(branch)) {
+      _sessions.remove(branch);
+      return false;
+    }
+    return true;
   }
 
   Future<String?> _askText(
@@ -1904,7 +1969,17 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   }
 
   Future<void> _edit(int index) async {
-    if (!_ready || !_hasKey) return;
+    if (!_ready ||
+        !_canNavigate ||
+        !_hasKey ||
+        index < 0 ||
+        index >= _messages.length ||
+        !_canReplayQuestion(index))
+      return;
+    if (_activeSession.classroomMode) {
+      setState(() => _error = '请用当前课堂资料重新提问');
+      return;
+    }
     final original = _messages[index];
     final sourceSession = _activeSession;
     final priorReply = index + 1 < _messages.length
@@ -1919,19 +1994,16 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         edited == null ||
         edited == original.content)
       return;
-    String? evidence;
-    if (sourceSession.classroomMode) {
-      await _readClassroom(sourceSession.id);
-      if (!mounted || !isCurrentSession(sourceSession) || !_ready) return;
-      evidence = ClassroomContext.build(
-        _classrooms[sourceSession.id] ?? const ClassroomSnapshot(),
-        edited,
-      ).userContent;
-    }
+    if (!_canNavigate ||
+        index >= _messages.length ||
+        !identical(_messages[index], original) ||
+        _activeSession.classroomMode ||
+        !_canReplayQuestion(index))
+      return;
     final next = ChatMessage(
       role: 'user',
       content: edited,
-      classroomEvidence: evidence,
+      isolatedFromClassroom: true,
       attachments: original.attachments,
       attachmentImages: original.attachmentImages,
       blocks: original.blocks.isEmpty
@@ -1941,7 +2013,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
               {'type': 'text', 'text': edited},
             ],
     );
-    _branchAt(index);
+    if (!_branchAt(index)) return;
     _messages.add(next);
     await _generate(options: options);
   }

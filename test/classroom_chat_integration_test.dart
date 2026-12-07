@@ -11,6 +11,7 @@ import 'package:deepseek_glass/storage/classroom_audio_job_store.dart';
 import 'package:deepseek_glass/models/generation_settings.dart';
 import 'package:deepseek_glass/storage/classroom_store.dart';
 import 'package:deepseek_glass/storage/local_store.dart';
+import 'package:deepseek_glass/ui/message_bubble.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -77,8 +78,11 @@ void main() {
       await tester.tap(find.byKey(const ValueKey('send-stop')));
       await tester.pumpAndSettle();
       expect(captured, hasLength(2));
-      expect(captured.last.history.first.blocks, isEmpty);
-      expect(captured.last.history.last.blocks.last['text'], contains('请求应答'));
+      expect(captured.last.history, hasLength(1));
+      expect(
+        captured.last.history.single.blocks.last['text'],
+        contains('请求应答'),
+      );
     },
   );
 
@@ -196,20 +200,169 @@ void main() {
     final outstanding = await tester.runAsync(() => jobs.list('lecture'));
     expect(outstanding, isEmpty);
   });
+  testWidgets(
+    'viewing classroom neither enables the mode nor writes a record',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final store = _Memory(classroomMode: false);
+      await tester.pumpWidget(
+        buildGlassSeekApp(
+          liquidGlass: null,
+          store: store,
+          classroomStore: _Classroom(),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> open() async {
+        await tester.tap(find.byKey(const ValueKey('chat-more')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('课堂模式'));
+        await tester.pumpAndSettle();
+      }
+
+      final baseline = store.writes;
+      await open();
+      expect(store.session.classroomMode, isFalse);
+      expect(store.session.hasClassroomRecord, isFalse);
+      expect(store.writes, baseline);
+      await tester.tap(find.byKey(const ValueKey('close-classroom')));
+      await tester.pumpAndSettle();
+      expect(store.writes, baseline);
+      await open();
+      await tester.tap(find.byKey(const ValueKey('classroom-enable')));
+      await tester.pumpAndSettle();
+      expect(store.session.classroomMode, isTrue);
+      expect(store.session.hasClassroomRecord, isFalse);
+      expect(store.writes, greaterThan(baseline));
+    },
+  );
+  testWidgets(
+    'ordinary wire history excludes classroom derivatives but local content remains',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final store = _Memory(classroomMode: false);
+      store.session.messages.addAll([
+        ChatMessage(role: 'user', content: '安全历史'),
+        ChatMessage(role: 'assistant', content: '安全回答'),
+        ChatMessage(
+          role: 'user',
+          content: '旧课堂提问',
+          classroomEvidence: '不应发送的旧资料',
+        ),
+        ChatMessage(role: 'assistant', content: '不应发送的课堂派生'),
+        ChatMessage(role: 'user', content: '旧版追问'),
+        ChatMessage(role: 'assistant', content: '不应发送的间接派生'),
+      ]);
+      final captured =
+          <({List<ChatMessage> history, GenerationSettings settings})>[];
+      await tester.pumpWidget(
+        buildGlassSeekApp(
+          liquidGlass: null,
+          store: store,
+          clientFactory: () => _Client(captured),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('重新生成'));
+      await tester.pumpAndSettle();
+      expect(captured, isEmpty);
+      expect(store.session.messages.last.content, '不应发送的间接派生');
+      final input = find.byKey(const ValueKey('composer-input'));
+      await tester.enterText(input, '普通新问题');
+      await tester.tap(find.byKey(const ValueKey('send-stop')));
+      await tester.pumpAndSettle();
+      expect(captured.single.history.map((m) => m.content), [
+        '安全历史',
+        '安全回答',
+        '普通新问题',
+      ]);
+      expect(
+        store.session.messages.any((m) => m.content == '不应发送的课堂派生'),
+        isTrue,
+      );
+    },
+  );
+
+  testWidgets(
+    'stale retry and edit callbacks cannot fork an in-flight classroom preparation',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final store = _Memory();
+      store.session.messages.addAll([
+        ChatMessage(role: 'user', content: '以前的问题'),
+        ChatMessage(role: 'assistant', content: '以前的回答'),
+      ]);
+      final held = _HeldClassroom();
+      final captured =
+          <({List<ChatMessage> history, GenerationSettings settings})>[];
+      await tester.pumpWidget(
+        buildGlassSeekApp(
+          liquidGlass: null,
+          store: store,
+          classroomStore: held,
+          clientFactory: () => _Client(captured),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final retry = tester
+          .widgetList<MessageBubble>(find.byType(MessageBubble))
+          .last
+          .onRetry!;
+      final edit = tester
+          .widgetList<MessageBubble>(find.byType(MessageBubble))
+          .first
+          .onEdit!;
+      final input = find.byKey(const ValueKey('composer-input'));
+      await tester.enterText(input, '课堂新问题');
+      await tester.tap(find.byKey(const ValueKey('send-stop')));
+      await tester.pump();
+      expect(held.calls, 1);
+      retry();
+      edit();
+      await tester.pump();
+      expect(captured, isEmpty);
+      expect(find.text('编辑提问'), findsNothing);
+      expect(store.session.messages, hasLength(2));
+      held.ready.complete(const ClassroomSnapshot());
+      await tester.pumpAndSettle();
+      expect(captured, hasLength(1));
+      expect(store.lastSavedIds, ['lecture']);
+      expect(store.session.messages.last.content, '课堂答复');
+    },
+  );
 }
 
 class _Memory extends LocalStore {
-  final session = ChatSession(id: 'lecture', classroomMode: true);
+  _Memory({bool classroomMode = true})
+    : session = ChatSession(id: 'lecture', classroomMode: classroomMode);
+  final ChatSession session;
+  int writes = 0;
+  List<String> lastSavedIds = const [];
   @override
   Future<String?> readApiKey() async => 'class-fixture-key';
   @override
   Future<({List<ChatSession> sessions, String? activeId})>
   readSessions() async => (sessions: [session], activeId: session.id);
   @override
-  Future<void> saveSessions(
-    List<ChatSession> sessions,
-    String activeId,
-  ) async {}
+  Future<void> saveSessions(List<ChatSession> sessions, String activeId) async {
+    writes++;
+    lastSavedIds = sessions.map((session) => session.id).toList();
+  }
 }
 
 class _Classroom extends ClassroomStore {
@@ -304,5 +457,15 @@ class _ResumeBridge extends ClassroomAudio {
     expect(wav[44], 47);
     events.add('recognize');
     return const ClassroomAsrResult('待转录后的原文');
+  }
+}
+
+class _HeldClassroom extends ClassroomStore {
+  final ready = Completer<ClassroomSnapshot>();
+  int calls = 0;
+  @override
+  Future<ClassroomSnapshot> read(String chatId) {
+    calls++;
+    return ready.future;
   }
 }

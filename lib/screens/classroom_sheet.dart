@@ -54,6 +54,7 @@ class ClassroomViewState {
     this.files = const [],
     this.error,
     this.pendingCount = 0,
+    this.modeEnabled = true,
     this.gapCount = 0,
     this.canStart = true,
     this.canEditFiles = true,
@@ -64,7 +65,7 @@ class ClassroomViewState {
   final List<ClassroomFile> files;
   final String? error;
   final int pendingCount, gapCount;
-  final bool canStart, canEditFiles;
+  final bool canStart, canEditFiles, modeEnabled;
 }
 
 Future<void> showClassroom(
@@ -72,6 +73,7 @@ Future<void> showClassroom(
   required ValueListenable<ClassroomViewState> state,
   required Future<void> Function() onStart,
   Future<void> Function()? onResumePending,
+  Future<void> Function()? onEnter,
   required Future<void> Function() onStop,
   required Future<void> Function() onAddFiles,
   required Future<void> Function(String id) onRemoveFile,
@@ -82,6 +84,7 @@ Future<void> showClassroom(
     state: state,
     onStart: onStart,
     onResumePending: onResumePending,
+    onEnter: onEnter,
     onStop: onStop,
     onAddFiles: onAddFiles,
     onRemoveFile: onRemoveFile,
@@ -95,6 +98,7 @@ class ClassroomSheet extends StatefulWidget {
     required this.state,
     required this.onStart,
     this.onResumePending,
+    this.onEnter,
     required this.onStop,
     required this.onAddFiles,
     required this.onRemoveFile,
@@ -103,7 +107,7 @@ class ClassroomSheet extends StatefulWidget {
 
   final ValueListenable<ClassroomViewState> state;
   final Future<void> Function() onStart, onStop, onAddFiles;
-  final Future<void> Function()? onResumePending;
+  final Future<void> Function()? onResumePending, onEnter;
   final Future<void> Function(String id) onRemoveFile;
   final void Function(ClassroomQuote) onQuote;
 
@@ -181,7 +185,7 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
               state.phase == ClassroomPhase.stopping;
           final resumable = state.phase == ClassroomPhase.paused;
           final phaseLabel = switch (state.phase) {
-            ClassroomPhase.idle => '待开始',
+            ClassroomPhase.idle => state.modeEnabled ? '待开始' : '课堂预览',
             ClassroomPhase.starting => '正在启动',
             ClassroomPhase.recording => '正在转写',
             ClassroomPhase.paused => '已暂停',
@@ -249,7 +253,11 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                             child: _EmptyCaption(text: '暂无可引用文本'),
                           )
                         else
-                          _snippetList(inspected.snippets, newestFirst: false),
+                          _snippetList(
+                            inspected.snippets,
+                            newestFirst: false,
+                            canQuote: state.modeEnabled,
+                          ),
                       ] else ...[
                         SliverPadding(
                           padding: const EdgeInsets.fromLTRB(16, 3, 16, 12),
@@ -292,7 +300,24 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                                       ),
                                     ],
                                   ),
-                                  if (state.phase == ClassroomPhase.idle) ...[
+                                  if (!state.modeEnabled &&
+                                      widget.onEnter != null) ...[
+                                    const SizedBox(height: 10),
+                                    ElasticControl(
+                                      child: prism.FilledButton(
+                                        key: const ValueKey('classroom-enable'),
+                                        onPressed: intermediate
+                                            ? null
+                                            : () => _perform(
+                                                widget.onEnter!,
+                                                error: '无法启用课堂模式',
+                                              ),
+                                        child: const Text('启用课堂模式'),
+                                      ),
+                                    ),
+                                  ],
+                                  if (state.modeEnabled &&
+                                      state.phase == ClassroomPhase.idle) ...[
                                     const SizedBox(height: 8),
                                     Text(
                                       '音频片段将发送至 DeepSeek 进行转写。',
@@ -303,8 +328,9 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                                           ),
                                     ),
                                   ],
-                                  if (state.phase == ClassroomPhase.idle ||
-                                      resumable) ...[
+                                  if (state.modeEnabled &&
+                                      (state.phase == ClassroomPhase.idle ||
+                                          resumable)) ...[
                                     const SizedBox(height: 10),
                                     ElasticControl(
                                       enabled: state.canStart && !intermediate,
@@ -416,7 +442,13 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
         ),
       ];
     }
-    return [_snippetList(state.snippets, newestFirst: true)];
+    return [
+      _snippetList(
+        state.snippets,
+        newestFirst: true,
+        canQuote: state.modeEnabled,
+      ),
+    ];
   }
 
   /// Audio is appended chronologically and displayed live-first; file passages
@@ -424,6 +456,7 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
   Widget _snippetList(
     List<ClassroomSnippet> snippets, {
     required bool newestFirst,
+    required bool canQuote,
   }) {
     int itemIndex(int index) =>
         newestFirst ? snippets.length - index - 1 : index;
@@ -445,7 +478,7 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
             padding: const EdgeInsets.only(bottom: 8),
             child: _TranscriptRow(
               snippet: snippet,
-              onQuote: (text) => _quote(snippet, text),
+              onQuote: canQuote ? (text) => _quote(snippet, text) : null,
             ),
           );
         },
@@ -571,7 +604,7 @@ class _TranscriptRow extends StatelessWidget {
   const _TranscriptRow({required this.snippet, required this.onQuote});
 
   final ClassroomSnippet snippet;
-  final ValueChanged<String> onQuote;
+  final ValueChanged<String>? onQuote;
 
   @override
   Widget build(BuildContext context) {
@@ -593,12 +626,13 @@ class _TranscriptRow extends StatelessWidget {
                       ),
                 ),
               ),
-              GlassChip(
-                key: ValueKey('classroom-quote-${snippet.id}'),
-                label: '引用',
-                onTap: () => onQuote(snippet.text),
-                glass: prism.LiquidGlassStyle.pill(scheme),
-              ),
+              if (onQuote != null)
+                GlassChip(
+                  key: ValueKey('classroom-quote-${snippet.id}'),
+                  label: '引用',
+                  onTap: () => onQuote!(snippet.text),
+                  glass: prism.LiquidGlassStyle.pill(scheme),
+                ),
             ],
           ),
           prism.SelectableText(
@@ -607,8 +641,10 @@ class _TranscriptRow extends StatelessWidget {
             style: prism.AppTextStyle.body
                 .of(context)
                 .copyWith(color: scheme.onSurface),
-            contextMenuBuilder: (context, editable) =>
-                _selectionMenu(context, editable, onQuote),
+            contextMenuBuilder: onQuote == null
+                ? null
+                : (context, editable) =>
+                      _selectionMenu(context, editable, onQuote!),
           ),
         ],
       ),

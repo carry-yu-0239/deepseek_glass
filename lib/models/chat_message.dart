@@ -16,6 +16,7 @@ class ChatMessage {
     this.generation,
     this.usage,
     this.classroomEvidence,
+    this.isolatedFromClassroom = false,
     Map<String, String>? attachmentImages,
     List<String>? attachments,
   }) : createdAt = createdAt ?? DateTime.now(),
@@ -33,6 +34,9 @@ class ChatMessage {
   final Map<String, String> attachmentImages;
   DeepSeekUsage? usage;
   final String? classroomEvidence;
+
+  /// The client prepared this ordinary turn with a classroom-safe history.
+  final bool isolatedFromClassroom;
   bool get canContinue =>
       status == MessageStatus.interrupted &&
       (stopReason == 'max_tokens' || stopReason == 'stopped') &&
@@ -67,6 +71,7 @@ class ChatMessage {
     if (attachmentImages.isNotEmpty) 'attachmentImages': attachmentImages,
     if (usage != null) 'usage': usage!.toJson(),
     if (classroomEvidence != null) 'classroomEvidence': classroomEvidence,
+    if (isolatedFromClassroom) 'isolatedFromClassroom': true,
   };
   factory ChatMessage.fromJson(Map<String, dynamic> json) {
     final role = json['role'] as String;
@@ -84,6 +89,7 @@ class ChatMessage {
       role: role,
       content: content,
       classroomEvidence: json['classroomEvidence'] as String?,
+      isolatedFromClassroom: json['isolatedFromClassroom'] == true,
       status: status,
       stopReason: json['stopReason'] as String?,
       generation: json['generation'] is Map<String, dynamic>
