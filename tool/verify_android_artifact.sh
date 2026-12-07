@@ -79,7 +79,7 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
 fi
 
 {
-  printf '### 安装\n\n%s\n\n' "$review"
+  printf '### 安装\n\n**仅供新装，未完成安卓真机验收。**\n\n%s\n\n' "$review"
   printf '### 本版更新\n\n'
   printf '%s\n' \
     '- 受管草稿与课堂转录恢复，项目与课堂资料引用可回溯。' \
