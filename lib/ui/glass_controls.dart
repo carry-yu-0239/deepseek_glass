@@ -105,6 +105,7 @@ class GlassActionMenu extends StatelessWidget {
     required this.items,
     this.glyph = Glyphs.more,
     this.enabled = true,
+    this.quiet = false,
   });
 
   final Key? buttonKey;
@@ -113,9 +114,19 @@ class GlassActionMenu extends StatelessWidget {
   final Glyph glyph;
   final bool enabled;
 
+  /// Use Prism's flat press surface to avoid a glass layer on every reply.
+  final bool quiet;
+
   @override
   Widget build(BuildContext context) {
+    Widget trigger(VoidCallback? onPressed) => prism.IconButton(
+      key: buttonKey,
+      tooltip: tooltip,
+      icon: GlyphIcon(glyph, size: quiet ? 19 : null),
+      onPressed: enabled ? onPressed : null,
+    );
     if (MediaQuery.disableAnimationsOf(context)) {
+      if (quiet) return trigger(() => _staticMenu(context, tooltip, items));
       return GlassIconAction(
         buttonKey: buttonKey,
         tooltip: tooltip,
@@ -123,20 +134,17 @@ class GlassActionMenu extends StatelessWidget {
         onPressed: enabled ? () => _staticMenu(context, tooltip, items) : null,
       );
     }
+    final anchor = ElasticControl(
+      enabled: enabled,
+      child: prism.PopupAnchor(
+        targetBuilder: trigger,
+        popupBuilder: (_) => prism.PopupMenu(items: items),
+      ),
+    );
+    if (quiet) return anchor;
     return prism.TonalButtonTheme(
       glass: prism.LiquidGlassScope.of(context),
-      child: ElasticControl(
-        enabled: enabled,
-        child: prism.PopupAnchor(
-          targetBuilder: (open) => prism.IconButton(
-            key: buttonKey,
-            tooltip: tooltip,
-            icon: GlyphIcon(glyph),
-            onPressed: enabled ? open : null,
-          ),
-          popupBuilder: (_) => prism.PopupMenu(items: items),
-        ),
-      ),
+      child: anchor,
     );
   }
 
@@ -158,8 +166,38 @@ class GlassActionMenu extends StatelessWidget {
               padding: const EdgeInsets.only(left: 10, bottom: 6),
               child: Text(title, style: prism.AppTextStyle.headline.of(sheet)),
             ),
-            for (final entry in entries)
+            for (final (index, entry) in entries.indexed) ...[
+              if (index > 0 && entry.section != null)
+                Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 10,
+                    vertical: 4,
+                  ),
+                  child: SizedBox(
+                    height: 1,
+                    child: ColoredBox(
+                      color: prism.Theme.of(sheet).colorScheme.outlineVariant,
+                    ),
+                  ),
+                ),
+              if (entry.section?.title case final label?)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(10, 4, 10, 2),
+                  child: Text(
+                    label,
+                    style: prism.AppTextStyle.caption1.of(sheet),
+                  ),
+                ),
               prism.TextButton(
+                style: entry.danger
+                    ? prism.ButtonStyle(
+                        foregroundColor: WidgetStateProperty.resolveWith(
+                          (states) => states.contains(WidgetState.disabled)
+                              ? null
+                              : prism.Theme.of(sheet).colorScheme.error,
+                        ),
+                      )
+                    : null,
                 onPressed: entry.onPressed == null && entry.subItems.isEmpty
                     ? null
                     : () => Navigator.pop(sheet, entry),
@@ -168,13 +206,15 @@ class GlassActionMenu extends StatelessWidget {
                     if (entry.glyph case final glyph?) ...[
                       GlyphIcon(glyph, size: 20),
                       const SizedBox(width: 9),
-                    ],
+                    ] else
+                      const SizedBox(width: 29),
                     Expanded(child: Text(entry.label)),
                     if (entry.checked == true)
                       const GlyphIcon(Glyphs.check, size: 17),
                   ],
                 ),
               ),
+            ],
           ],
         ),
       ),

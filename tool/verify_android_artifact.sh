@@ -53,21 +53,25 @@ declared="$(awk '/^version:[[:space:]]/ {print $2}' pubspec.yaml | tr -d '\r')"
 [[ "$version" == "${declared%+*}" && "$code" == "${declared##*+}" ]] ||
   fail "APK version $version+$code differs from pubspec version $declared"
 
-# Fingerprint of the signing certificate from the verified published v0.2.0 APK.
-baseline=086e9a51da31973832a70ce6ed30587e5322f979a62acc33482c94dfc8c82f14
-if [[ "$fingerprints" == "$baseline" ]]; then
-  signer_match=yes
-  review='安装包签名证书与 v0.2.0 一致。尚未进行真机覆盖安装和数据迁移测试。'
+# Verified certificate fingerprints of both published upgrade baselines.
+baseline_020=086e9a51da31973832a70ce6ed30587e5322f979a62acc33482c94dfc8c82f14
+baseline_033=644bdef032e673948218dbba5f80085dd4175dd979cba4469fb5c7d66695adac
+match_020=no
+match_033=no
+if [[ "$fingerprints" == "$baseline_020" ]]; then match_020=yes; fi
+if [[ "$fingerprints" == "$baseline_033" ]]; then match_033=yes; fi
+if [[ "$match_033" == no && "$match_020" == no ]]; then
+  review='与 v0.3.3 和 v0.2.0 签名不同，无法直接覆盖安装。旧版有本地数据时请勿卸载。'
 else
-  signer_match=no
-  review='安装包签名证书与 v0.2.0 不一致，Android 不能直接覆盖安装。不建议卸载旧版，卸载会删除旧版的本地数据。'
+  review='签名对照见 SIGNING.txt；未验证覆盖安装和数据迁移。旧版有本地数据时请勿卸载。'
 fi
 
 report="$(dirname "$apk")/SIGNING.txt"
 {
   printf 'package=%s\nversionCode=%s\nversionName=%s\n' "$name" "$code" "$version"
-  printf 'certificate_sha256=%s\nv0.2.0_certificate_sha256=%s\ncertificate_matches_v0.2.0=%s\n' \
-    "$fingerprints" "$baseline" "$signer_match"
+  printf 'certificate_sha256=%s\n' "$fingerprints"
+  printf 'v0.3.3_certificate_sha256=%s\ncertificate_matches_v0.3.3=%s\n' "$baseline_033" "$match_033"
+  printf 'v0.2.0_certificate_sha256=%s\ncertificate_matches_v0.2.0=%s\n' "$baseline_020" "$match_020"
 } | tee "$report"
 
 if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
@@ -82,8 +86,8 @@ fi
   printf '### 安装\n\n**仅供新装，未完成安卓真机验收。**\n\n%s\n\n' "$review"
   printf '### 本版更新\n\n'
   printf '%s\n' \
-    '- 受管草稿与课堂转录恢复，项目与课堂资料引用可回溯。' \
-    '- 支持知识收藏、跨对话引用和跳回原文。' \
-    '- 导出前可选择消息和预览。PDF 支持搜索、复制中英文正文，保留长图并新增 JSON 数据导出。' \
-    '- 课堂默认使用精准模式。未经真实 API 对照测试的连续模式不开放。'
+    '- 整理回复下方的操作区，常用操作就地保留，其余收进菜单。' \
+    '- 修复重复创建空白对话，不影响已有对话与草稿。' \
+    '- 调整历史选中样式，统一对话与历史菜单的图标。' \
+    '- 对话参数集中到分段控制和档位滑杆，保留继承与手动覆盖。'
 } > "$(dirname "$apk")/RELEASE_BODY.md"

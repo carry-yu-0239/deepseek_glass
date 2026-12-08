@@ -109,7 +109,10 @@ void main() {
       expect(captures, ['start', 'finish']);
       expect(pending, hasLength(1));
       expect(send().stopLabel, '取消识别');
-      await tester.tap(find.byKey(const ValueKey(('history-row', 'b'))));
+      // Unused placeholder chats are hidden from History. New chat should reuse
+      // the seeded vacant chat without touching the detached recognition in a.
+      expect(find.byKey(const ValueKey(('history-row', 'b'))), findsNothing);
+      await tester.tap(find.byKey(const ValueKey('new-chat')));
       await waitFor(() => send().stopLabel != '取消识别');
       expect(send().stopLabel, isNot('取消识别'));
       await record();

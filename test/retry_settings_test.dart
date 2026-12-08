@@ -3,7 +3,6 @@ import 'package:deepseek_glass/main.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
 import 'package:deepseek_glass/models/generation_settings.dart';
 import 'package:deepseek_glass/storage/local_store.dart';
-import 'package:deepseek_glass/ui/glass_controls.dart';
 import 'package:deepseek_glass/ui/message_bubble.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
@@ -32,17 +31,15 @@ void main() {
         );
         await tester.pumpAndSettle();
         if (useOriginal) {
-          final options = tester
-              .widgetList<GlassActionMenu>(find.byType(GlassActionMenu))
-              .singleWhere((menu) => menu.tooltip == '重试选项');
-          options.items
-              .singleWhere((item) => item.label == '按原参数重试')
-              .onPressed!();
+          final menu = find.byTooltip('更多回复操作');
+          await tester.ensureVisible(menu);
+          await tester.tap(menu);
+          await tester.pumpAndSettle();
+          await tester.tap(find.text('按原参数重试'));
         } else {
-          final bubble = tester
-              .widgetList<MessageBubble>(find.byType(MessageBubble))
-              .singleWhere((bubble) => !bubble.message.isUser);
-          bubble.onRetry!();
+          final retry = find.byTooltip('重新生成');
+          await tester.ensureVisible(retry);
+          await tester.tap(retry);
         }
         await tester.pumpAndSettle();
         final settings = captured.single;

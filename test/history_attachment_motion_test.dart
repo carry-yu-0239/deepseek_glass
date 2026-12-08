@@ -5,6 +5,7 @@ import 'package:deepseek_glass/l10n.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
 import 'package:deepseek_glass/screens/history_sheet.dart';
 import 'package:deepseek_glass/ui/attachment_preview.dart';
+import 'package:deepseek_glass/ui/glass_controls.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -89,6 +90,154 @@ void main() {
     await tester.tap(find.byKey(const ValueKey(('history-row', 'first'))));
     await tester.pumpAndSettle();
     expect(active, same(first));
+    expect(tester.takeException(), isNull);
+  });
+
+  for (final reduced in [false, true]) {
+    testWidgets(
+      'history selection fills under independent menu (reduced: $reduced)',
+      (tester) async {
+        _phone(tester);
+        tester.view.physicalSize = const Size(320, 740);
+        final session = ChatSession(id: 'empty', name: '新对话');
+        final other = ChatSession(id: 'second', name: '第二条');
+        final selected = find.byKey(
+          const ValueKey(('history-selection', 'empty')),
+        );
+        final row = find.byKey(const ValueKey(('history-row', 'empty')));
+        final button = find.byKey(const ValueKey('chat-options-empty'));
+        var rowSelections = 0;
+        var renames = 0;
+        await tester.pumpWidget(
+          _host(
+            prism.PrismScaffold(
+              bar: const PreferredSize(
+                preferredSize: Size.zero,
+                child: SizedBox.shrink(),
+              ),
+              body: HistorySheet(
+                inline: true,
+                sessions: [session, other],
+                active: session,
+                onSelect: (_) => rowSelections++,
+                rename: (_) async => renames++,
+                remove: (_) async {},
+                onChanged: (_, _) async {},
+              ),
+            ),
+            reduced: reduced,
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        expect(tester.widget<prism.PressSurface>(row).selected, isTrue);
+        expect(tester.getRect(selected), tester.getRect(row));
+        expect(
+          tester.getRect(selected).contains(tester.getCenter(button)),
+          isTrue,
+        );
+        expect(find.ancestor(of: button, matching: row), findsNothing);
+        final options = tester
+            .widgetList<GlassActionMenu>(find.byType(GlassActionMenu))
+            .singleWhere(
+              (it) => it.buttonKey == const ValueKey('chat-options-empty'),
+            )
+            .items;
+        expect(options.map((it) => it.glyph), everyElement(isNotNull));
+        expect(
+          options.map((it) => it.glyph).toSet(),
+          hasLength(options.length),
+        );
+        final export = options.singleWhere((it) => it.label == '导出');
+        expect(export.onPressed, isNull);
+        expect(export.subItems, isEmpty);
+        expect(options.last.danger, isTrue);
+
+        await tester.tap(button);
+        await tester.pumpAndSettle();
+        expect(rowSelections, 0);
+        expect(find.text('重命名'), findsOneWidget);
+        expect(
+          tester.getTopLeft(find.text('导出')).dx,
+          closeTo(tester.getTopLeft(find.text('重命名')).dx, .1),
+        );
+        expect(
+          tester.getTopLeft(find.text('删除')).dx,
+          closeTo(tester.getTopLeft(find.text('重命名')).dx, .1),
+        );
+        await tester.tap(find.text('重命名'));
+        await tester.pumpAndSettle();
+        expect(renames, 1);
+        expect(rowSelections, 0);
+        await tester.tap(find.text('新对话'));
+        await tester.pumpAndSettle();
+        expect(rowSelections, 1);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
+
+  testWidgets('wide history panel retains export submenu leading icons', (
+    tester,
+  ) async {
+    _phone(tester);
+    tester.view.physicalSize = const Size(1060, 720);
+    final session = ChatSession(
+      id: 'archive',
+      name: '实验记录',
+      archived: true,
+      messages: [ChatMessage(role: 'user', content: '样例')],
+    );
+    await tester.pumpWidget(
+      _host(
+        prism.PrismScaffold(
+          bar: const PreferredSize(
+            preferredSize: Size.zero,
+            child: SizedBox.shrink(),
+          ),
+          body: Align(
+            alignment: Alignment.centerLeft,
+            child: SizedBox(
+              width: 300,
+              child: HistorySheet(
+                sessions: [session],
+                active: session,
+                inline: true,
+                rename: (_) async {},
+                remove: (_) async {},
+                onChanged: (_, _) async {},
+                captureExport: (_) async => null,
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('归档'));
+    await tester.pumpAndSettle();
+    final button = find.byKey(const ValueKey('chat-options-archive'));
+    final options = tester
+        .widget<GlassActionMenu>(find.byType(GlassActionMenu))
+        .items;
+    final export = options.singleWhere((item) => item.label == '导出');
+    expect(
+      options.singleWhere((item) => item.label == '取消归档').glyph,
+      isNot(export.glyph),
+    );
+    expect(export.subItems.map((item) => item.glyph), everyElement(isNotNull));
+    expect(export.subItems.map((item) => item.glyph).toSet(), hasLength(4));
+
+    await tester.tap(button);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('导出'));
+    await tester.pumpAndSettle();
+    expect(find.text('PDF'), findsOneWidget);
+    expect(find.text('数据备份 · JSON'), findsOneWidget);
+    expect(
+      tester.getTopLeft(find.text('PDF')).dx,
+      closeTo(tester.getTopLeft(find.text('数据备份 · JSON')).dx, .1),
+    );
     expect(tester.takeException(), isNull);
   });
 

@@ -146,7 +146,13 @@ void main() {
       await touch(find.byKey(const ValueKey('conversation-settings')));
       expect(find.text('对话配置'), findsOneWidget);
       await choose('model', 'Pro');
-      await choose('effort', '最高');
+      final effort = find.byKey(const ValueKey('conversation-effort-slider'));
+      await tester.ensureVisible(effort);
+      await tester.tapAt(
+        tester.getTopRight(effort) +
+            Offset(-10, tester.getSize(effort).height / 2),
+      );
+      await tester.pumpAndSettle();
       await choose('search', '关闭');
       await touch(find.byKey(const ValueKey('conversation-settings-apply')));
       expect(find.textContaining('Pro · 最高推理'), findsOneWidget);

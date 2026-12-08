@@ -236,6 +236,7 @@ class HistorySheet extends StatefulWidget {
 
 class HistorySheetState extends State<HistorySheet> {
   final _index = HistoryIndex();
+  static const _rowMenuLane = 52.0;
   List<HistoryGroup>? _lastSections;
   var _rows = <Object>[];
   static const _searchDelay = Duration(milliseconds: 220);
@@ -518,7 +519,10 @@ class HistorySheetState extends State<HistorySheet> {
                   }
                 },
                 child: prism.ListRow(
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  padding: const EdgeInsetsDirectional.only(
+                    start: 10,
+                    end: _rowMenuLane + 6,
+                  ),
                   horizontalTitleGap: 8,
                   title: Row(
                     children: [
@@ -591,46 +595,54 @@ class HistorySheetState extends State<HistorySheet> {
               return Padding(
                 key: ValueKey(session.id),
                 padding: const EdgeInsets.only(bottom: 3),
-                child: Row(
+                child: Stack(
+                  fit: StackFit.passthrough,
                   children: [
-                    Expanded(
+                    ElasticControl(
                       // Keep the pressed row mounted across selection updates
-                      // so Prism's release spring can finish.
-                      child: ElasticControl(
-                        child: Stack(
-                          fit: StackFit.passthrough,
-                          children: [
-                            if (selected)
-                              Positioned.fill(
-                                child: IgnorePointer(
-                                  child: prism.LiquidGlass(
-                                    style: prism.LiquidGlassStyle.regular(
-                                      scheme,
-                                    ),
-                                    borderRadius: prism.AppRadius.md,
-                                    child: const SizedBox.expand(),
-                                  ),
+                      // so Prism's release spring can finish. The pane fills
+                      // the whole row, behind the separate menu target.
+                      child: Stack(
+                        fit: StackFit.passthrough,
+                        children: [
+                          if (selected)
+                            Positioned.fill(
+                              child: IgnorePointer(
+                                key: ValueKey((
+                                  'history-selection',
+                                  session.id,
+                                )),
+                                child: prism.LiquidGlass(
+                                  style: prism.LiquidGlassStyle.regular(scheme),
+                                  borderRadius: prism.AppRadius.md,
+                                  child: const SizedBox.expand(),
                                 ),
                               ),
-                            row,
-                          ],
-                        ),
+                            ),
+                          row,
+                        ],
                       ),
                     ),
-                    if (_sharingId == session.id)
-                      const Padding(
-                        padding: EdgeInsets.all(12),
-                        child: prism.ActivityIndicator(
-                          size: 19,
-                          semanticLabel: '正在导出',
-                        ),
-                      )
-                    else
-                      GlassActionMenu(
-                        buttonKey: ValueKey('chat-options-${session.id}'),
-                        tooltip: '对话选项',
-                        items: _actions(session),
+                    PositionedDirectional(
+                      top: 0,
+                      bottom: 0,
+                      end: 2,
+                      width: _rowMenuLane,
+                      child: Center(
+                        child: _sharingId == session.id
+                            ? const prism.ActivityIndicator(
+                                size: 19,
+                                semanticLabel: '正在导出',
+                              )
+                            : GlassActionMenu(
+                                buttonKey: ValueKey(
+                                  'chat-options-${session.id}',
+                                ),
+                                tooltip: '对话选项',
+                                items: _actions(session),
+                              ),
                       ),
+                    ),
                   ],
                 ),
               );
@@ -667,6 +679,9 @@ class HistorySheetState extends State<HistorySheet> {
         ),
         prism.PopupMenuItem(
           label: session.archived ? '取消归档' : '归档',
+          glyph: session.archived
+              ? _HistoryGlyphs.restore
+              : _HistoryGlyphs.archive,
           onPressed: enabled
               ? () =>
                     _toggle(session, HistoryMutation.archive(!session.archived))
@@ -686,12 +701,19 @@ class HistorySheetState extends State<HistorySheet> {
         ),
       prism.PopupMenuItem(
         label: '导出',
+        glyph: _HistoryGlyphs.export,
         subItems:
             hasContent && _sharingId == null && widget.captureExport != null
             ? [
                 for (final format in ChatExportFormat.values)
                   prism.PopupMenuItem(
                     label: format.title,
+                    glyph: switch (format) {
+                      ChatExportFormat.markdown => _HistoryGlyphs.markdown,
+                      ChatExportFormat.pdf => _HistoryGlyphs.document,
+                      ChatExportFormat.data => _HistoryGlyphs.data,
+                      ChatExportFormat.image => _HistoryGlyphs.image,
+                    },
                     onPressed: () => _export(session, format),
                   ),
               ]
@@ -700,6 +722,7 @@ class HistorySheetState extends State<HistorySheet> {
       if (!widget.readOnly)
         prism.PopupMenuItem(
           label: '删除',
+          glyph: _HistoryGlyphs.remove,
           danger: true,
           section: const prism.PopupMenuSection(),
           onPressed:
@@ -726,6 +749,64 @@ abstract final class _HistoryGlyphs {
       'M12 3 L14.6 8.4 L20.5 9.2 L16.2 13.3 L17.3 19.3 L12 16.5 L6.7 19.3 L7.8 13.3 L3.5 9.2 L9.4 8.4 Z',
       role: GlyphRole.line,
     ),
+  ]);
+  static const archive = Glyph([
+    GlyphPath(
+      'M5 5 H19 Q20 5 20 6 V8 Q20 9 19 9 H5 Q4 9 4 8 V6 Q4 5 5 5 Z '
+      'M6 9 V18 Q6 19 7 19 H17 Q18 19 18 18 V9 M10 12 H14',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const restore = Glyph([
+    GlyphPath(
+      'M5 12 V18 Q5 19 6 19 H18 Q19 19 19 18 V12 M5 12 H8 M16 12 H19 '
+      'M12 16 V11 Q12 8 9 8 H5 M8 5 L5 8 L8 11',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const export = Glyph([
+    GlyphPath(
+      'M12 14 V4 M8 8 L12 4 L16 8 M7 11 H6 Q5 11 5 12 V18 Q5 19 6 19 '
+      'H18 Q19 19 19 18 V12 Q19 11 18 11 H17',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const remove = Glyph([
+    GlyphPath(
+      'M4 7 H20 M9 7 V4 H15 V7 M6 7 L7 19 Q7.2 20 8.2 20 H15.8 '
+      'Q16.8 20 17 19 L18 7 M10 11 V16 M14 11 V16',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const markdown = Glyph([
+    GlyphPath(
+      'M5 6 H19 Q20 6 20 7 V17 Q20 18 19 18 H5 Q4 18 4 17 V7 Q4 6 5 6 Z '
+      'M7 15 V9 L10 12.5 L13 9 V15 M16.5 10 V15 M15 13.5 L16.5 15 L18 13.5',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const document = Glyph([
+    GlyphPath(
+      'M7 4 H13 L18 9 V19 Q18 20 17 20 H7 Q6 20 6 19 V5 Q6 4 7 4 Z '
+      'M13 4 V9 H18 M9 13 H15 M9 16 H14',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const data = Glyph([
+    GlyphPath(
+      'M9 5 H8 Q6 5 6 7 V10 Q6 12 4 12 Q6 12 6 14 V17 Q6 19 8 19 H9 '
+      'M15 5 H16 Q18 5 18 7 V10 Q18 12 20 12 Q18 12 18 14 V17 Q18 19 16 19 H15 '
+      'M10.5 12 H13.5',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const image = Glyph([
+    GlyphPath(
+      'M6 5 H18 Q19 5 19 6 V18 Q19 19 18 19 H6 Q5 19 5 18 V6 Q5 5 6 5 Z '
+      'M5 16 L9.5 12 L12 14 L15.5 10.5 L19 14',
+      role: GlyphRole.line,
+    ),
+    GlyphCircle(9, 8.5, 1, solid: true),
   ]);
 }
 
