@@ -92,10 +92,11 @@ class HistoryDatabase extends GeneratedDatabase {
       _derived[deviceKey] ??= _derive(deviceKey);
 
   Future<(SecretKey, SecretKey)> _derive(SecretKey key) async {
-    final material = await Hkdf(
-      hmac: _mac,
-      outputLength: 64,
-    ).deriveKey(secretKey: key, info: utf8.encode('glassseek/drift/v1'));
+    final material = await Hkdf(hmac: _mac, outputLength: 64).deriveKey(
+      secretKey: key,
+      nonce: List<int>.filled(32, 0),
+      info: utf8.encode('glassseek/drift/v1'),
+    );
     final bytes = await material.extractBytes();
     return (SecretKey(bytes.sublist(0, 32)), SecretKey(bytes.sublist(32)));
   }
