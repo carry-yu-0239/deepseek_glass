@@ -95,7 +95,7 @@ void main() {
       expect(first, contains('请求应答'));
 
       await reopen(_ChangedClassroom());
-      final retry = find.text('重新生成');
+      final retry = find.byTooltip('重新生成');
       await tester.ensureVisible(retry);
       await tester.tap(retry);
       await tester.pumpAndSettle();
@@ -506,7 +506,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('重新生成'));
+      await tester.tap(find.byTooltip('重新生成'));
       await tester.pumpAndSettle();
       expect(captured, isEmpty);
       expect(store.session.messages.last.content, '不应发送的间接派生');

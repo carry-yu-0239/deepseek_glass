@@ -340,6 +340,7 @@ class _WorkspacesSheetState extends State<WorkspacesSheet> {
                   items: [
                     prism.PopupMenuItem(
                       label: '全局资料',
+                      glyph: ChatGlyphs.globe,
                       checked: _owner == null,
                       onPressed: () =>
                           _changeTab(_WorkspaceTab.library, keepOwner: false),
@@ -347,6 +348,7 @@ class _WorkspacesSheetState extends State<WorkspacesSheet> {
                     for (final project in _workspace.projects)
                       prism.PopupMenuItem(
                         label: project.name,
+                        glyph: _projectGlyph,
                         checked: _owner == project.id,
                         onPressed: () => _changeTab(
                           _WorkspaceTab.library,
@@ -409,6 +411,8 @@ class _WorkspacesSheetState extends State<WorkspacesSheet> {
                       prism.PopupMenuItem(
                         label: '移除文件',
                         glyph: _trashGlyph,
+                        danger: true,
+                        section: const prism.PopupMenuSection(),
                         onPressed: () => _deleteFile(file),
                       ),
                     ],
@@ -471,6 +475,8 @@ class _WorkspacesSheetState extends State<WorkspacesSheet> {
           prism.PopupMenuItem(
             label: '删除项目',
             glyph: _trashGlyph,
+            danger: true,
+            section: const prism.PopupMenuSection(),
             onPressed: () => _deleteProject(project),
           ),
         ],

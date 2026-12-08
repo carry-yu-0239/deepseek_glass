@@ -100,6 +100,57 @@ import 'ui/appearance_backdrop.dart';
 import 'ui/appearance_scope.dart';
 import 'ui/appearance_workspace.dart';
 
+// The native Prism menu draws each symbol with the same 24-unit grid, round
+// caps and stroke width as its built-in glyphs.
+abstract final class _ChatMenuGlyphs {
+  static const tasks = Glyph([
+    GlyphBox(4, 4, 20, 20, 3),
+    GlyphPath(
+      'M7.5 9 L9 10.5 L11.5 8 M14 9.5 H17 M8 15 H10 M14 15 H17',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const commands = Glyph([
+    GlyphBox(3, 5, 21, 19, 3),
+    GlyphPath('M7 9 L10 12 L7 15 M13 15 H17', role: GlyphRole.line),
+  ]);
+  static const locationLink = Glyph([
+    GlyphPath(
+      'M9.5 14.5 L14.5 9.5 M8.2 11.4 L6.2 13.4 A3.2 3.2 0 0 0 10.7 17.9 L12.6 16 M11.4 8.2 L13.4 6.2 A3.2 3.2 0 0 1 17.9 10.7 L16 12.6',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const reading = Glyph([
+    GlyphPath(
+      'M8 4 H4 V8 M16 4 H20 V8 M20 16 V20 H16 M8 20 H4 V16 M8 9 H16 M8 12 H16 M8 15 H13',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const classroom = Glyph([
+    GlyphBox(3, 4, 21, 16, 2),
+    GlyphPath(
+      'M12 16 V20 M8 20 H16 M7 12 L10.5 8.5 L13 11 L16.5 8',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const appearance = Glyph([
+    GlyphPath(
+      'M14 3.6 A8.4 8.4 0 1 0 20.4 15 C16 16 10 10 14 3.6 Z',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const usage = Glyph([
+    GlyphPath('M4 4 V20 H21 M8 16 V12 M13 16 V8 M18 16 V5', role: GlyphRole.line),
+  ]);
+  static const clipboardImage = Glyph([
+    GlyphPath(
+      'M9 5 H6 A1 1 0 0 0 5 6 V19 A1 1 0 0 0 6 20 H18 A1 1 0 0 0 19 19 V6 A1 1 0 0 0 18 5 H15 M8 16 L11 13 L13 15 L15 12 L17 15',
+      role: GlyphRole.line,
+    ),
+    GlyphBox(9, 3, 15, 7, 1),
+  ]);
+}
+
 class GlassSeekApp extends StatefulWidget {
   const GlassSeekApp({
     super.key,
@@ -4862,19 +4913,62 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     setState(() => _phoneTab = index);
   }
 
+  bool _isPristineChat(ChatSession session) {
+    final id = session.id;
+    final active = isCurrentSession(session);
+    final draft = _drafts[id];
+    return session.messages.isEmpty &&
+        session.name == null &&
+        session.parentId == null &&
+        !session.pinned &&
+        !session.favorite &&
+        !session.archived &&
+        !session.classroomMode &&
+        !session.hasClassroomRecord &&
+        session.classroomBinding == null &&
+        session.overrides.isEmpty &&
+        !_deletionPending(session) &&
+        (!active || (_input.text.isEmpty && !_hasComposerInput)) &&
+        (draft == null || (draft.text.isEmpty && draft.files.isEmpty)) &&
+        _referenceDrafts[id]?.isNotEmpty != true &&
+        _restoredReferenceIds[id]?.isNotEmpty != true &&
+        _classroomQuotes[id]?.isNotEmpty != true &&
+        _messageQuotes[id]?.isNotEmpty != true &&
+        _draftTextHistories[id]?.canUndo != true &&
+        _draftTextHistories[id]?.canRedo != true &&
+        !_predictionMuted.contains(id) &&
+        !_useFlashOnce.contains(id) &&
+        _nextContext[id]?.isNotEmpty != true &&
+        !_runs.containsKey(id) &&
+        !_uploads.containsKey(id) &&
+        !_dictations.containsKey(id) &&
+        !_deferredSends.containsKey(id) &&
+        !_projectPreparations.containsKey(id) &&
+        !_classroomFences.containsKey(id) &&
+        !_sessions.any((child) => child.parentId == id);
+  }
+
+  ChatSession _getOrCreateBlankChat() {
+    if (_isPristineChat(_activeSession)) return _activeSession;
+    final project = _activeSession.projectId;
+    final reusable = _sessions
+        .where((session) => session.projectId == project)
+        .where(_isPristineChat)
+        .firstOrNull;
+    if (reusable != null) return reusable;
+    final fresh = ChatSession(projectId: project);
+    _sessions.insert(0, fresh);
+    return fresh;
+  }
+
   void _newChat() {
-    if (!_canNavigate ||
-        _storageReadOnly ||
-        _historyMutationBarrier != null ||
-        (_messages.isEmpty &&
-            !_hasComposerInput &&
-            !_activeSession.classroomMode))
-      return;
+    if (!_canNavigate || _storageReadOnly) return;
+    final session = _getOrCreateBlankChat();
+    final reuseActive = isCurrentSession(session);
+    if (reuseActive && _phoneTab == 1) return;
     _showConversation();
     playGlassFeedback(context);
-    final session = ChatSession(projectId: _activeSession.projectId);
-    _sessions.insert(0, session);
-    _activate(session);
+    if (!reuseActive) _activate(session);
   }
 
   Future<void> _renameSession(ChatSession session) async {
@@ -5551,7 +5645,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
 
   HistorySheet _history({bool inline = false, bool showHeading = true}) =>
       HistorySheet(
-        sessions: _workspaceSessions,
+        // Older versions may have saved several untouched placeholders.
+        // Don't let them fill History, and don't delete records to tidy the UI.
+        sessions: _workspaceSessions
+            .where(
+              (session) =>
+                  isCurrentSession(session) || !_isPristineChat(session),
+            )
+            .toList(),
         showHeading: showHeading,
         captureExport: _captureExport,
         captureImages: _captureExportImages,
@@ -5744,13 +5845,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       _queuedShares.add(share);
       return;
     }
-    if (_messages.isNotEmpty ||
-        _hasComposerInput ||
-        _activeSession.classroomMode) {
-      final fresh = ChatSession(projectId: _activeSession.projectId);
-      _sessions.insert(0, fresh);
-      _activate(fresh);
-    }
+    final target = _getOrCreateBlankChat();
+    if (!isCurrentSession(target)) _activate(target);
     setState(() {
       final text = share.text.trim();
       _input.text = share.fromSelection && text.isNotEmpty
@@ -6150,7 +6246,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                   label: _liveTaskCount > 0
                                       ? '生成任务 · $_liveTaskCount'
                                       : '生成任务',
-                                  glyph: ChatGlyphs.thinking,
+                                  glyph: _ChatMenuGlyphs.tasks,
                                   onPressed: _showGenerationTasks,
                                 ),
                                 if (_ready)
@@ -6173,29 +6269,31 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                 if (!phone)
                                   prism.PopupMenuItem(
                                     label: '命令面板',
-                                    glyph: ChatGlyphs.context,
+                                    glyph: _ChatMenuGlyphs.commands,
                                     onPressed: _showDesktopCommands,
                                   ),
                                 prism.PopupMenuItem(
                                   label: '打开定位链接',
-                                  glyph: ChatGlyphs.reference,
+                                  glyph: _ChatMenuGlyphs.locationLink,
                                   onPressed: _pasteLocationLink,
                                 ),
                                 if (_messages.isNotEmpty && visible)
                                   prism.PopupMenuItem(
                                     label: _readingFocus ? '退出专注阅读' : '专注阅读',
-                                    glyph: ChatGlyphs.reference,
+                                    glyph: _readingFocus
+                                        ? Glyphs.close
+                                        : _ChatMenuGlyphs.reading,
                                     onPressed: _toggleReadingFocus,
                                   ),
                                 if (_messages.isNotEmpty)
                                   prism.PopupMenuItem(
                                     label: '在对话中搜索',
-                                    glyph: ChatGlyphs.context,
+                                    glyph: Glyphs.search,
                                     onPressed: _searchConversation,
                                   ),
                                 prism.PopupMenuItem(
                                   label: '课堂模式',
-                                  glyph: ChatGlyphs.reference,
+                                  glyph: _ChatMenuGlyphs.classroom,
                                   onPressed: _openClassroom,
                                 ),
                                 if (_activeSession.classroomMode &&
@@ -6207,7 +6305,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                   ),
                                 prism.PopupMenuItem(
                                   label: '资料库',
-                                  glyph: ChatGlyphs.attachment,
+                                  glyph: ChatGlyphs.reference,
                                   onPressed: () =>
                                       _openWorkspaces(library: true),
                                 ),
@@ -6216,17 +6314,17 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                 ))
                                   prism.PopupMenuItem(
                                     label: '返回原对话',
-                                    glyph: ChatGlyphs.chat,
+                                    glyph: Glyphs.arrowBack,
                                     onPressed: _showBranchOrigin,
                                   ),
                                 prism.PopupMenuItem(
                                   label: '外观',
-                                  glyph: ChatGlyphs.settings,
+                                  glyph: _ChatMenuGlyphs.appearance,
                                   onPressed: () => showGlassAppearance(context),
                                 ),
                                 prism.PopupMenuItem(
                                   label: '余额与用量',
-                                  glyph: ChatGlyphs.history,
+                                  glyph: _ChatMenuGlyphs.usage,
                                   onPressed: _showUsage,
                                 ),
                               ],
@@ -6842,7 +6940,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       prism.IconButton(
         key: const ValueKey('active-generation-tasks'),
         tooltip: '生成任务',
-        icon: const GlyphIcon(ChatGlyphs.thinking),
+        icon: const GlyphIcon(_ChatMenuGlyphs.tasks),
         onPressed: _showGenerationTasks,
       ),
     if (!phone || _phoneTab != 2)
@@ -7360,7 +7458,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                           items: [
                             prism.PopupMenuItem(
                               label: '粘贴图片',
-                              glyph: ChatGlyphs.attachment,
+                              glyph: _ChatMenuGlyphs.clipboardImage,
                               onPressed: _pasteClipboardImage,
                             ),
                             prism.PopupMenuItem(
@@ -7370,7 +7468,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                             ),
                             prism.PopupMenuItem(
                               label: '相册与文件',
-                              glyph: ChatGlyphs.attachment,
+                              glyph: ChatGlyphs.folder,
                               onPressed: _pickFiles,
                             ),
                           ],

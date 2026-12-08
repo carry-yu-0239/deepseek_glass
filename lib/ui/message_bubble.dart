@@ -21,6 +21,13 @@ import 'glass_controls.dart';
 import 'prism_motion.dart';
 import 'rich_reply.dart';
 
+typedef _ReplyAction = ({
+  String label,
+  Glyph glyph,
+  VoidCallback run,
+  Key? key,
+});
+
 class MessageBubble extends StatefulWidget {
   const MessageBubble({
     required this.message,
@@ -86,6 +93,38 @@ class MessageBubbleState extends State<MessageBubble> {
     GlyphPath('M4 9 H8 L12 5 V19 L8 15 H4 Z', role: GlyphRole.line),
     GlyphPath('M15 9 Q18 12 15 15 M18 6 Q23 12 18 18', role: GlyphRole.line),
   ]);
+  static const _quoteGlyph = Glyph([
+    GlyphPath(
+      'M9.5 6 C6 7.5 5 10 5 13 V17 H10 V12 H5.2 M18.5 6 C15 7.5 14 10 14 13 V17 H19 V12 H14.2',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const _refreshGlyph = Glyph([
+    GlyphPath('M20 11 A8 8 0 1 0 18 17.5 M20 5 V11 H14', role: GlyphRole.line),
+  ]);
+  static const _bookmarkGlyph = Glyph([
+    GlyphPath(
+      'M6 5 Q6 4 7 4 H17 Q18 4 18 5 V20 L12 16 L6 20 Z',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const _linkGlyph = Glyph([
+    GlyphPath(
+      'M10 8 L12.5 5.5 A4.25 4.25 0 0 1 18.5 11.5 L16 14 M8 10 L5.5 12.5 A4.25 4.25 0 0 0 11.5 18.5 L14 16 M9 15 L15 9',
+      role: GlyphRole.line,
+    ),
+  ]);
+  static const _moreHorizontal = Glyph([
+    GlyphCircle(5, 12, 1.5, solid: true),
+    GlyphCircle(12, 12, 1.5, solid: true),
+    GlyphCircle(19, 12, 1.5, solid: true),
+  ]);
+  static const _detailsGlyph = Glyph([
+    GlyphCircle(12, 12, 8.2, role: GlyphRole.line),
+    GlyphPath('M12 11 V16', role: GlyphRole.line),
+    GlyphCircle(12, 8.1, 1, solid: true),
+  ]);
+  static const _actionTarget = 48.0;
   static const _urlSchemes = {'http', 'https'};
 
   Future<void> _open(String? url) async {
@@ -420,6 +459,173 @@ class MessageBubbleState extends State<MessageBubble> {
     );
   }
 
+  Widget _replyFooter(
+    BuildContext context,
+    ChatMessage message,
+    ChatMessage current,
+  ) {
+    final isLatest = identical(message, current);
+    final config = message.effectiveGeneration ?? message.generation;
+    final hasContent = message.content.isNotEmpty;
+    final versions = current.previousReplies;
+    final version = isLatest
+        ? versions.length + 1
+        : versions.indexWhere((item) => item.versionId == message.versionId) +
+              1;
+    final caption = prism.AppTextStyle.caption1.of(context, emphasized: true);
+    final metaStyle = prism.ButtonStyle.from(
+      minimumSize: const Size(0, 44),
+      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+      iconSize: 14,
+      foregroundColor: widget.scheme.onSurfaceVariant,
+      textStyle: caption,
+    );
+    final direct = <_ReplyAction>[
+      if (hasContent)
+        (
+          label: _copied ? '已复制' : '复制回复',
+          glyph: _copied ? Glyphs.check : Glyphs.copy,
+          run: () => unawaited(_copy(message.content)),
+          key: ValueKey(('copy-reply', message.id)),
+        ),
+      if (widget.onQuote case final quote? when isLatest)
+        (
+          label: '引用追问',
+          glyph: _quoteGlyph,
+          run: quote,
+          key: ValueKey(('quote-reply', message.id)),
+        ),
+      if (widget.onSpeak case final speak? when isLatest && hasContent)
+        (
+          label: widget.speaking ? '停止朗读' : '朗读',
+          glyph: widget.speaking ? ChatGlyphs.stop : _readGlyph,
+          run: speak,
+          key: ValueKey(('read-reply', message.id)),
+        ),
+      if (widget.onRetry case final retry? when isLatest)
+        (
+          label: '重新生成',
+          glyph: _refreshGlyph,
+          run: retry,
+          key: ValueKey(('retry-reply', message.id)),
+        ),
+    ];
+    final secondary = <prism.PopupMenuItem>[
+      if (widget.onSaveKnowledge case final save? when isLatest)
+        prism.PopupMenuItem(
+          label: '收藏',
+          glyph: _bookmarkGlyph,
+          onPressed: save,
+        ),
+      if (widget.onCopyLocation case final locate? when isLatest && hasContent)
+        prism.PopupMenuItem(
+          label: '复制定位链接',
+          glyph: _linkGlyph,
+          onPressed: () => unawaited(locate()),
+        ),
+      if (widget.onRetryOriginal case final retry? when isLatest)
+        prism.PopupMenuItem(
+          label: '按原参数重试',
+          glyph: ChatGlyphs.history,
+          onPressed: retry,
+        ),
+    ];
+
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (config != null ||
+              versions.isNotEmpty ||
+              (!isLatest && widget.onSelectVersion != null))
+            Wrap(
+              key: const ValueKey('reply-metadata'),
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                if (config != null)
+                  prism.Tooltip(
+                    message: '回复详情',
+                    child: prism.TextButton.icon(
+                      onPressed: () => unawaited(_showRequestDetails(message)),
+                      style: metaStyle,
+                      icon: const GlyphIcon(_detailsGlyph),
+                      label: Text(config.isPro ? 'V4 Pro' : 'Flash'),
+                    ),
+                  ),
+                if (versions.isNotEmpty)
+                  prism.TextButton.icon(
+                    onPressed: _inspectVersion,
+                    style: metaStyle,
+                    icon: const GlyphIcon(Glyphs.picker),
+                    label: Text('版本 $version/${versions.length + 1}'),
+                  ),
+                if (!isLatest && widget.onSelectVersion != null)
+                  prism.TextButton(
+                    onPressed: () => widget.onSelectVersion!(message.versionId),
+                    child: const Text('使用此版本'),
+                  ),
+              ],
+            ),
+          if (isLatest && widget.onContinue != null)
+            prism.TextButton.icon(
+              onPressed: widget.onContinue,
+              icon: const GlyphIcon(Glyphs.chevronForward, size: 16),
+              label: const Text('继续生成'),
+            ),
+          if (direct.isNotEmpty || secondary.isNotEmpty)
+            LayoutBuilder(
+              builder: (context, bounds) {
+                final slots = bounds.hasBoundedWidth
+                    ? (bounds.maxWidth / _actionTarget).floor()
+                    : direct.length + 1;
+                final needsMenu = secondary.isNotEmpty || direct.length > slots;
+                final visible = needsMenu
+                    ? (slots - 1).clamp(0, direct.length)
+                    : direct.length;
+                return Row(
+                  key: const ValueKey('reply-action-row'),
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    for (final action in direct.take(visible))
+                      SizedBox.square(
+                        dimension: _actionTarget,
+                        child: ElasticControl(
+                          child: prism.IconButton(
+                            key: action.key,
+                            onPressed: action.run,
+                            tooltip: action.label,
+                            icon: GlyphIcon(action.glyph, size: 19),
+                          ),
+                        ),
+                      ),
+                    if (needsMenu)
+                      SizedBox.square(
+                        dimension: _actionTarget,
+                        child: GlassActionMenu(
+                          tooltip: '更多回复操作',
+                          glyph: _moreHorizontal,
+                          quiet: true,
+                          items: [
+                            for (final action in direct.skip(visible))
+                              prism.PopupMenuItem(
+                                label: action.label,
+                                glyph: action.glyph,
+                                onPressed: action.run,
+                              ),
+                            ...secondary,
+                          ],
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final current = widget.message;
@@ -730,100 +936,7 @@ class MessageBubbleState extends State<MessageBubble> {
                   style: caption,
                 ),
               ),
-            Wrap(
-              spacing: 4,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                if (current.previousReplies.isNotEmpty)
-                  GlassChip(
-                    label:
-                        '版本 ${isLatest ? current.previousReplies.length + 1 : current.previousReplies.indexWhere((item) => item.versionId == message.versionId) + 1}/${current.previousReplies.length + 1}',
-                    onTap: _inspectVersion,
-                    glass: glass,
-                  ),
-                if (!isLatest && widget.onSelectVersion != null)
-                  GlassChip(
-                    label: '使用此版本',
-                    onTap: () => widget.onSelectVersion!(message.versionId),
-                    glass: glass,
-                  ),
-                if (isLatest && widget.onContinue != null)
-                  GlassChip(
-                    label: '继续生成',
-                    onTap: widget.onContinue!,
-                    glass: glass,
-                  ),
-                if (isLatest &&
-                    widget.onCopyLocation != null &&
-                    message.content.isNotEmpty)
-                  GlassIconAction(
-                    buttonKey: ValueKey(('copy-message-link', message.id)),
-                    tooltip: '复制定位链接',
-                    icon: const GlyphIcon(ChatGlyphs.context),
-                    onPressed: () => unawaited(widget.onCopyLocation!()),
-                  ),
-                if (isLatest && widget.onSaveKnowledge != null)
-                  ElasticControl(
-                    child: prism.TextButton(
-                      key: ValueKey(('save-knowledge', message.id)),
-                      onPressed: widget.onSaveKnowledge,
-                      child: const Text('收藏'),
-                    ),
-                  ),
-                if (isLatest && widget.onQuote != null)
-                  GlassIconAction(
-                    buttonKey: ValueKey(('quote-reply', message.id)),
-                    tooltip: '引用追问',
-                    icon: const GlyphIcon(ChatGlyphs.reference),
-                    onPressed: widget.onQuote,
-                  ),
-                if (message.content.isNotEmpty)
-                  prism.IconButton(
-                    tooltip: _copied ? '已复制' : '复制回复',
-                    icon: GlyphIcon(_copied ? Glyphs.check : Glyphs.copy),
-                    onPressed: () => _copy(message.content),
-                  ),
-                if (isLatest &&
-                    widget.onSpeak != null &&
-                    message.content.isNotEmpty)
-                  prism.IconButton(
-                    tooltip: widget.speaking ? '停止朗读' : '朗读',
-                    icon: GlyphIcon(
-                      widget.speaking ? ChatGlyphs.stop : _readGlyph,
-                    ),
-                    onPressed: widget.onSpeak,
-                  ),
-                if (isLatest && widget.onRetry != null)
-                  ElasticControl(
-                    child: prism.TextButton(
-                      onPressed: widget.onRetry,
-                      child: const Text('重新生成'),
-                    ),
-                  ),
-                if (isLatest && widget.onRetryOriginal != null)
-                  GlassActionMenu(
-                    tooltip: '重试选项',
-                    items: [
-                      prism.PopupMenuItem(
-                        label: '使用当前参数',
-                        onPressed: widget.onRetry,
-                      ),
-                      prism.PopupMenuItem(
-                        label: '按原参数重试',
-                        onPressed: widget.onRetryOriginal,
-                      ),
-                    ],
-                  ),
-                if ((message.effectiveGeneration ?? message.generation)
-                    case final config?)
-                  GlassChip(
-                    label: config.isPro ? 'V4 Pro' : 'Flash',
-                    onTap: () => unawaited(_showRequestDetails(message)),
-                    glass: glass,
-                  ),
-              ],
-            ),
+            _replyFooter(context, message, current),
           ],
         ],
       ),
