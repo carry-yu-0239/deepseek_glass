@@ -7,6 +7,9 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
+import 'profile_directory.dart';
+import 'storage_profile.dart';
+
 import '../models/draft_snapshot.dart';
 import '../models/sent_attachment.dart';
 import 'encrypted_file_blob.dart';
@@ -23,13 +26,16 @@ class DraftAssetException implements Exception {
 /// The caller commits the owning view record before removing released assets.
 class DraftAssetStore {
   DraftAssetStore({
+    this.profile = StorageProfile.original,
     Future<Directory> Function()? supportDirectory,
     Future<Directory> Function()? temporaryDirectory,
     FlutterSecureStorage secureStorage = const FlutterSecureStorage(),
-  }) : _supportDirectory = supportDirectory ?? getApplicationSupportDirectory,
+  }) : _supportDirectory =
+           supportDirectory ?? (() => profileDirectory(profile)),
        _temporaryDirectory = temporaryDirectory ?? getTemporaryDirectory,
        _secureStorage = secureStorage;
 
+  final StorageProfile profile;
   final Future<Directory> Function() _supportDirectory, _temporaryDirectory;
   final FlutterSecureStorage _secureStorage;
 
@@ -61,7 +67,7 @@ class DraftAssetStore {
   }
 
   Future<SecretKey> _key({required bool create}) async {
-    final value = await _secureStorage.read(key: _keyName);
+    final value = await _secureStorage.read(key: profile.key(_keyName));
     if (value != null) {
       try {
         final bytes = base64Decode(value);
@@ -74,7 +80,7 @@ class DraftAssetStore {
     if (!create) throw const DraftAssetException('草稿附件密钥已丢失');
     final key = await _cipher.newSecretKey();
     await _secureStorage.write(
-      key: _keyName,
+      key: profile.key(_keyName),
       value: base64Encode(await key.extractBytes()),
     );
     return key;
@@ -179,6 +185,39 @@ class DraftAssetStore {
       }
     }
   }
+
+  static void validateBackupFile(String owner, DraftAttachment attachment) {
+    if (owner.isEmpty ||
+        owner.length > 160 ||
+        !_validId.hasMatch(attachment.assetId)) {
+      throw const FormatException('Invalid draft attachment ID');
+    }
+    if (!WorkspaceStore.supportsMetadata(attachment.name, attachment.size) ||
+        _unsafeName.hasMatch(attachment.name)) {
+      throw const FormatException('Invalid draft attachment');
+    }
+  }
+
+  // Only called against a new, unpublished restore profile.
+  Future<void> restoreBackupFile(
+    String owner,
+    DraftAttachment attachment,
+    Stream<List<int>> source,
+  ) => _withRoot((root) async {
+    validateBackupFile(owner, attachment);
+    final home = await _ownerDirectory(root, owner);
+    await home.create(recursive: true);
+    final file = _blob(home, attachment.assetId);
+    if (await file.exists())
+      throw const FormatException('Duplicate attachment');
+    await EncryptedFileBlob(_cipher).write(
+      source: source,
+      size: attachment.size,
+      key: await _key(create: true),
+      file: file,
+      aad: _aad(owner, attachment),
+    );
+  });
 
   Stream<List<int>> openRead(String owner, DraftAttachment attachment) async* {
     try {

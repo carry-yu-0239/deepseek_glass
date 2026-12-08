@@ -2,7 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart' show immutable;
 import 'package:flutter/painting.dart' show TextStyle;
-import 'package:shared_preferences/shared_preferences.dart';
+import '../storage/storage_profile.dart';
 
 enum AppearanceTheme { system, light, dark }
 
@@ -203,10 +203,12 @@ class AppearanceSettings {
 }
 
 class AppearanceStore {
+  AppearanceStore({this.profile = StorageProfile.original});
+  final StorageProfile profile;
   static const _key = 'glassseek_appearance_v1';
 
   Future<AppearanceSettings> read() async {
-    final raw = (await SharedPreferences.getInstance()).getString(_key);
+    final raw = (await profile.preferences()).getString(_key);
     if (raw == null) return const AppearanceSettings();
     try {
       final decoded = jsonDecode(raw);
@@ -220,7 +222,7 @@ class AppearanceStore {
   }
 
   Future<void> write(AppearanceSettings settings) async {
-    final preferences = await SharedPreferences.getInstance();
+    final preferences = await profile.preferences();
     if (!await preferences.setString(_key, jsonEncode(settings.toJson()))) {
       throw StateError('Unable to save appearance');
     }

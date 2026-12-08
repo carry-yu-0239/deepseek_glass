@@ -1,4 +1,6 @@
 import 'package:deepseek_glass/main.dart';
+import 'package:deepseek_glass/screens/backup_sheet.dart';
+import 'package:deepseek_glass/storage/local_store.dart';
 import 'package:deepseek_glass/ui/prism_motion.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -95,6 +97,42 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+
+  testWidgets('phone settings opens the independent encrypted backup sheet', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(390, 844);
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      buildGlassSeekApp(
+        liquidGlass: null,
+        store: LocalStore(),
+        onProfileRestored: (_) => fail('Preview must not publish a profile'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final dock = find.byKey(const ValueKey('native-chat-dock'));
+    await tester.tap(
+      find.descendant(of: dock, matching: find.text('设置')).first,
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('settings-backup')));
+    await tester.pumpAndSettle();
+    final sheet = find.byType(BackupSheet);
+    expect(sheet, findsOneWidget);
+    await tester.tap(find.descendant(of: sheet, matching: find.text('恢复备份')));
+    await tester.pumpAndSettle();
+    expect(find.text('选择并校验备份'), findsOneWidget);
+    await tester.tap(find.text('选择并校验备份'));
+    await tester.pumpAndSettle();
+    expect(find.text('请输入备份口令。'), findsOneWidget);
+    expect(find.text('恢复所选数据'), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('Prism arrival keeps one live child and honors reduced motion', (
     tester,

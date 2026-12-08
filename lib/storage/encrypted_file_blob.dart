@@ -69,7 +69,9 @@ class EncryptedFileBlob {
     required SecretKey key,
     required BlobAssociatedData aad,
   }) async* {
-    if (await file.length() != encryptedSize(size)) {
+    if (await FileSystemEntity.type(file.path, followLinks: false) !=
+            FileSystemEntityType.file ||
+        await file.length() != encryptedSize(size)) {
       throw const FormatException('Attachment length mismatch');
     }
     final source = await file.open();

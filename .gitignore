@@ -25,3 +25,6 @@ key.properties
 
 # Reproducible offline export font (see tool/prepare_pdf_font.py)
 /assets/pdf/document-sans.ttf
+
+# Local Prism compatibility override for the Web build
+/pubspec_overrides.yaml

@@ -2,7 +2,6 @@ import 'dart:convert';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 
 import '../models/chat_message.dart';
@@ -10,6 +9,10 @@ import '../models/draft_snapshot.dart';
 import '../models/generation_settings.dart';
 import '../models/knowledge_entry.dart';
 import '../models/usage.dart';
+
+import 'history_connection.dart';
+import 'history_database.dart';
+import 'storage_profile.dart';
 
 enum LocalRecordKind { conversation, view, usage }
 
@@ -22,6 +25,28 @@ class LocalRecoveryIssue {
 }
 
 class LocalStore {
+  LocalStore({
+    this.profile = StorageProfile.original,
+    HistoryDatabase? database,
+    bool preserveLegacy = false,
+  }) : _database = database,
+       _preserveLegacy = preserveLegacy;
+
+  factory LocalStore.persistent(StorageProfile profile) => LocalStore(
+    profile: profile,
+    database: openHistoryDatabase(profile),
+    preserveLegacy: true,
+  );
+
+  final StorageProfile profile;
+  final HistoryDatabase? _database;
+  final bool _preserveLegacy;
+  List<ChatSession>? _openingSessions;
+  int _storageRevision = 0;
+  int get databaseVersion => _database?.schemaVersion ?? 0;
+
+  Future<void> close() => _enqueue(() async => _database?.close());
+
   static const _secure = FlutterSecureStorage();
   static const _keyName = 'deepseek_api_key';
   static const _historyName = 'glassseek_history_v1';
@@ -79,13 +104,13 @@ class LocalStore {
 
   static const _sendHintName = 'glassseek_send_mode_hint_seen';
   Future<bool> readSendModeHintSeen() async =>
-      (await SharedPreferences.getInstance()).getBool(_sendHintName) ?? false;
+      (await profile.preferences()).getBool(_sendHintName) ?? false;
   Future<void> markSendModeHintSeen() async {
-    await (await SharedPreferences.getInstance()).setBool(_sendHintName, true);
+    await (await profile.preferences()).setBool(_sendHintName, true);
   }
 
   Future<GenerationSettings> readGenerationSettings() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await profile.preferences();
     final raw = prefs.getString(_settingsName);
     if (raw == null) return const GenerationSettings();
     try {
@@ -98,7 +123,7 @@ class LocalStore {
   }
 
   Future<void> saveGenerationSettings(GenerationSettings settings) async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await profile.preferences();
     if (!await prefs.setString(_settingsName, jsonEncode(settings.toJson()))) {
       throw StateError('无法保存设置');
     }
@@ -106,14 +131,12 @@ class LocalStore {
 
   static const _budgetName = 'glassseek_daily_usage_budget_cny';
   Future<double?> readDailyUsageBudget() async {
-    final value = (await SharedPreferences.getInstance()).getDouble(
-      _budgetName,
-    );
+    final value = (await profile.preferences()).getDouble(_budgetName);
     return value != null && value.isFinite && value > 0 ? value : null;
   }
 
   Future<void> saveDailyUsageBudget(double? value) async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await profile.preferences();
     if (value == null) {
       if (!await prefs.remove(_budgetName)) throw StateError('无法保存额度');
     } else {
@@ -128,7 +151,7 @@ class LocalStore {
   static const _maxKnowledgeItems = 240;
 
   Future<List<KnowledgeEntry>> readKnowledge() => _enqueue(() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await profile.preferences();
     final valid = <KnowledgeEntry>[];
     for (final name in prefs.getKeys().where(
       (key) => key.startsWith(_knowledgePrefix),
@@ -151,8 +174,25 @@ class LocalStore {
     return List.unmodifiable(valid);
   });
 
+  Future<List<KnowledgeEntry>> readKnowledgeForBackup() => _enqueue(() async {
+    final prefs = await profile.preferences();
+    final entries = <KnowledgeEntry>[];
+    for (final name in prefs.getKeys().where(
+      (name) => name.startsWith(_knowledgePrefix),
+    )) {
+      final entry = KnowledgeEntry.fromJson(
+        jsonDecode(await _decrypt(prefs, name)) as Map,
+      );
+      if (name != '$_knowledgePrefix${entry.id}')
+        throw const FormatException('Knowledge ID mismatch');
+      entries.add(entry);
+    }
+    entries.sort((a, b) => a.id.compareTo(b.id));
+    return entries;
+  });
+
   Future<void> saveKnowledge(KnowledgeEntry entry) => _enqueue(() async {
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await profile.preferences();
     final name = '$_knowledgePrefix${entry.id}';
     if (!prefs.containsKey(name) &&
         prefs
@@ -167,7 +207,7 @@ class LocalStore {
 
   Future<void> removeKnowledge(String id) => _enqueue(() async {
     if (!KnowledgeEntry.validId(id)) throw ArgumentError.value(id);
-    final prefs = await SharedPreferences.getInstance();
+    final prefs = await profile.preferences();
     final name = '$_knowledgePrefix$id';
     if (prefs.containsKey(name) && !await prefs.remove(name)) {
       throw StateError('无法移除知识收藏');
@@ -181,12 +221,12 @@ class LocalStore {
 
   Future<SecretKey> _historyKey({required bool create}) async {
     if (_key case final cached?) return cached;
-    final existing = await _secure.read(key: _encryptionKeyName);
+    final existing = await _secure.read(key: profile.key(_encryptionKeyName));
     if (existing != null) return _key = SecretKey(base64Decode(existing));
     if (!create) throw StateError('本地会话加密密钥丢失。');
     final key = await _cipher.newSecretKey();
     await _secure.write(
-      key: _encryptionKeyName,
+      key: profile.key(_encryptionKeyName),
       value: base64Encode(await key.extractBytes()),
     );
     return _key = key;
@@ -199,7 +239,7 @@ class LocalStore {
   }
 
   Future<String> _decrypt(
-    SharedPreferences prefs,
+    ProfilePreferences prefs,
     String name, {
     bool legacy = false,
   }) async {
@@ -220,7 +260,7 @@ class LocalStore {
   }
 
   Future<void> _setEncrypted(
-    SharedPreferences prefs,
+    ProfilePreferences prefs,
     String name,
     List<int> bytes,
   ) async {
@@ -234,8 +274,15 @@ class LocalStore {
     }
   }
 
-  Future<void> _initialize(SharedPreferences prefs) async {
+  Future<void> _initialize(ProfilePreferences prefs) async {
     if (_index != null) return;
+    final database = _database;
+    if (database != null && await database.initialized) {
+      _openingSessions = _loadDatabase(
+        (await database.read(await _historyKey(create: false)))!,
+      );
+      return;
+    }
     if (prefs.containsKey(_manifestName)) {
       final raw = jsonDecode(await _decrypt(prefs, _manifestName)) as Map;
       final index = _HistoryIndex.fromJson(raw);
@@ -331,8 +378,16 @@ class LocalStore {
   }
 
   Future<List<ChatSession>> _readCommittedSessions(
-    SharedPreferences prefs,
+    ProfilePreferences prefs,
   ) async {
+    if (_openingSessions case final sessions?) {
+      _openingSessions = null;
+      return sessions;
+    }
+    if (_storageRevision != 0) {
+      final data = (await _database!.read(await _historyKey(create: false)))!;
+      return _loadDatabase(data);
+    }
     final sessions = <ChatSession>[];
     Object? firstError;
     StackTrace? firstStack;
@@ -367,16 +422,19 @@ class LocalStore {
   Future<({List<ChatSession> sessions, String? activeId})> readSessions() {
     final revision = _saveRevision;
     return _enqueue(() async {
-      final prefs = await SharedPreferences.getInstance();
+      final prefs = await profile.preferences();
       await _initialize(prefs);
-      final index = _index!;
       final sessions = await _readCommittedSessions(prefs);
+      await _migrate(prefs, sessions);
+      final index = _index!;
       if (revision == _saveRevision) {
         _snapshottedIds
           ..clear()
           ..addAll(index.records.keys);
       }
-      if (_recoveryIssues.isEmpty && prefs.containsKey(_manifestName)) {
+      if (_database == null &&
+          _recoveryIssues.isEmpty &&
+          prefs.containsKey(_manifestName)) {
         await _removeObsolete(prefs, index);
       }
       final activeId = sessions.any((session) => session.id == index.activeId)
@@ -391,10 +449,12 @@ class LocalStore {
   Future<({List<ChatSession> sessions, String? activeId})>
   retryRecovery() async {
     await _enqueue(() async {
-      final prefs = await SharedPreferences.getInstance();
+      final prefs = await profile.preferences();
       await prefs.reload();
       _key = null;
       _index = null;
+      _storageRevision = 0;
+      _openingSessions = null;
       _recoveryIssues.clear();
       _recordHashes.clear();
       _snapshottedIds.clear();
@@ -446,9 +506,11 @@ class LocalStore {
     _saveRevision++;
     final ledger = usageLedger;
     return _enqueue(() async {
-      final prefs = await SharedPreferences.getInstance();
+      final prefs = await profile.preferences();
       await _initialize(prefs);
-      if (!_verifiedCommittedRecords) await _readCommittedSessions(prefs);
+      if (!_verifiedCommittedRecords) {
+        await _migrate(prefs, await _readCommittedSessions(prefs));
+      }
       if (_recoveryIssues.isNotEmpty) throw StateError('本地会话处于只读恢复状态。');
       final previousRecords = retryFailed
           ? null
@@ -488,7 +550,7 @@ class LocalStore {
   }
 
   Future<void> _commit(
-    SharedPreferences prefs, {
+    ProfilePreferences prefs, {
     required Iterable<String> ids,
     required String? activeId,
     required Map<String, String> snapshots,
@@ -497,6 +559,17 @@ class LocalStore {
     Map<String, double>? scrollOffsets,
     bool force = false,
   }) async {
+    if (_database != null) {
+      await _commitDatabase(
+        ids.toList(),
+        activeId,
+        snapshots,
+        ledger,
+        drafts ?? _drafts,
+        scrollOffsets ?? _scrollOffsets,
+      );
+      return;
+    }
     final old = _index ?? const _HistoryIndex();
     final nextRecords = <String, String>{};
     final nextViews = <String, String>{};
@@ -605,12 +678,118 @@ class LocalStore {
     }
   }
 
+  List<ChatSession> _loadDatabase(HistoryData data) {
+    _storageRevision = data.revision;
+    _recoveryIssues
+      ..removeWhere((issue) => issue.kind == LocalRecordKind.conversation)
+      ..addAll(
+        data.damagedIds.map(
+          (id) => LocalRecoveryIssue(LocalRecordKind.conversation, id),
+        ),
+      );
+    final sessions = data.sessions.map(ChatSession.fromJson).toList();
+    _index = _HistoryIndex(
+      records: {for (final session in sessions) session.id: session.id},
+      activeId: data.state['activeId'] as String?,
+    );
+    _drafts
+      ..clear()
+      ..addAll(
+        (data.state['drafts'] as Map).map(
+          (id, value) =>
+              MapEntry(id as String, DraftSnapshot.fromJson(value as Map)),
+        ),
+      );
+    _scrollOffsets
+      ..clear()
+      ..addAll(
+        (data.state['offsets'] as Map).map(
+          (id, value) => MapEntry(id as String, (value as num).toDouble()),
+        ),
+      );
+    usageLedger = DeepSeekUsage.fromJson(data.state['usage'] as Map);
+    _committedLedger = usageLedger;
+    _verifiedCommittedRecords = true;
+    return sessions;
+  }
+
+  Future<void> _migrate(
+    ProfilePreferences prefs,
+    List<ChatSession> sessions,
+  ) async {
+    if (_database == null ||
+        _storageRevision != 0 ||
+        _recoveryIssues.isNotEmpty ||
+        !prefs.containsKey(_manifestName)) {
+      return;
+    }
+    await _commitDatabase(
+      sessions.map((session) => session.id).toList(),
+      _index!.activeId,
+      {
+        for (final session in sessions)
+          session.id: jsonEncode(session.toJson()),
+      },
+      usageLedger,
+      _drafts,
+      _scrollOffsets,
+    );
+  }
+
+  Future<void> _commitDatabase(
+    List<String> ids,
+    String? activeId,
+    Map<String, String> snapshots,
+    DeepSeekUsage ledger,
+    Map<String, DraftSnapshot> drafts,
+    Map<String, double> offsets,
+  ) async {
+    final nextDrafts = {
+      for (final id in ids)
+        if (drafts[id] case final draft? when !draft.isEmpty) id: draft,
+    };
+    final nextOffsets = {
+      for (final id in ids)
+        if (offsets[id] case final offset? when offset.isFinite && offset >= 0)
+          id: offset,
+    };
+    final key = await _historyKey(create: _storageRevision == 0);
+    _storageRevision = await _database!.write(
+      key,
+      expectedRevision: _storageRevision,
+      ids: ids,
+      snapshots: snapshots,
+      state: {
+        'activeId': activeId,
+        'drafts': nextDrafts.map((id, draft) => MapEntry(id, draft.toJson())),
+        'offsets': nextOffsets,
+        'usage': ledger.toJson(),
+      },
+      verify: _storageRevision == 0,
+    );
+    _index = _HistoryIndex(
+      records: {for (final id in ids) id: id},
+      activeId: activeId,
+    );
+    _drafts
+      ..clear()
+      ..addAll(nextDrafts);
+    _scrollOffsets
+      ..clear()
+      ..addAll(nextOffsets);
+    _committedLedger = ledger;
+    _verifiedCommittedRecords = true;
+  }
+
   Future<void> _removeObsolete(
-    SharedPreferences prefs,
+    ProfilePreferences prefs,
     _HistoryIndex index,
   ) async {
     final live = {...index.records.values, ...index.views.values, index.usage};
     for (final key in prefs.getKeys()) {
+      if (_preserveLegacy && (key == _historyName || key == _encryptedName)) {
+        continue;
+      }
       if (key != _historyName &&
           key != _encryptedName &&
           (!key.startsWith(_recordPrefix) || live.contains(key))) {

@@ -88,6 +88,9 @@ import 'services/android_speech.dart';
 import 'ui/attachment_preview.dart';
 import 'screens/usage_sheet.dart';
 import 'screens/prompt_templates.dart';
+import 'screens/backup_sheet.dart';
+import 'services/backup/backup_repository.dart';
+import 'storage/storage_profile.dart';
 import 'screens/appearance_sheet.dart';
 import 'screens/workspace_sheet.dart';
 import 'services/prompt_prediction.dart';
@@ -162,6 +165,8 @@ class GlassSeekApp extends StatefulWidget {
     this.classroomAudio,
     this.classroomAudioJobs,
     this.speech,
+    this.storageProfile = StorageProfile.original,
+    this.onProfileRestored,
   });
   final DeepSeekClient Function()? clientFactory;
   final PromptPredictionController Function()? predictionFactory;
@@ -172,26 +177,36 @@ class GlassSeekApp extends StatefulWidget {
   final ClassroomAudio? classroomAudio;
   final ClassroomAudioJobStore? classroomAudioJobs;
   final DeepSeekSpeech? speech;
+  final StorageProfile storageProfile;
+  final ValueChanged<StorageProfile>? onProfileRestored;
   @override
   State<GlassSeekApp> createState() => _GlassSeekAppState();
 }
 
 class _GlassSeekAppState extends State<GlassSeekApp>
     with WidgetsBindingObserver {
-  late final _store = widget.store ?? LocalStore();
+  late final _store =
+      widget.store ??
+      (widget.onProfileRestored == null
+          ? LocalStore()
+          : LocalStore.persistent(widget.storageProfile));
   late final _historyPersistence = HistoryPersistence(_store);
-  late final _draftAssets = widget.draftAssetStore ?? DraftAssetStore();
-  late final _workspaceStore = widget.workspaceStore ?? WorkspaceStore();
+  late final _draftAssets =
+      widget.draftAssetStore ?? DraftAssetStore(profile: widget.storageProfile);
+  late final _workspaceStore =
+      widget.workspaceStore ?? WorkspaceStore(profile: widget.storageProfile);
   late final _classroomStore =
       widget.classroomStore ??
       ClassroomStore(
+        profile: widget.storageProfile,
         pdfPages: AndroidBridge.available
             ? (file) => ClassroomAudio.readPdfPages(file.path!)
             : null,
       );
   late final _classroomAudio = widget.classroomAudio ?? ClassroomAudio();
   late final _classroomAudioJobs =
-      widget.classroomAudioJobs ?? ClassroomAudioJobStore();
+      widget.classroomAudioJobs ??
+      ClassroomAudioJobStore(profile: widget.storageProfile);
   late final _classroomRecording = ClassroomRecording(
     audio: _classroomAudio,
     jobs: _classroomAudioJobs,
@@ -523,7 +538,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       _predictions.clear();
       _draftSaveTimer?.cancel();
       _readingSaveTimer?.cancel();
-      if (!_restoring && !_storageUnavailable) {
+      if (!_restoring && !_storageUnavailable && !_backupOpen) {
         unawaited(_saveSafely());
       }
     }
@@ -1212,6 +1227,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     hasDocument: (!inline || _phoneTab == 2) && _hasDocumentContext,
     onAppearance: () => showGlassAppearance(context),
     onUsage: _showUsage,
+    onBackup: widget.onProfileRestored == null ? null : _openBackup,
     onSave: (key, settings) async {
       if (!settings.remotePredictionsEnabled)
         _predictions.clear(discardCache: true);
@@ -1233,6 +1249,45 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       _refreshPredictions();
     },
   );
+
+  bool _backupOpen = false;
+
+  Future<void> _openBackup() async {
+    if (_backupOpen ||
+        !_canNavigate ||
+        _storageReadOnly ||
+        _liveTaskCount != 0 ||
+        _transcribing) {
+      if (mounted) setState(() => _error = '请等待进行中的任务结束，再打开加密备份。');
+      return;
+    }
+    _endComposerEditing();
+    _draftSaveTimer?.cancel();
+    _readingSaveTimer?.cancel();
+    _backupOpen = true;
+    final lease = _historyPersistence.beginMutation();
+    try {
+      if (!mounted) return;
+      final result = await prism.showFormSheet<StorageProfile>(
+        context: context,
+        builder: (_) => BackupSheet(
+          repository: BackupRepository(
+            _store,
+            workspace: _workspaceStore,
+            classrooms: _classroomStore,
+            attachments: _draftAssets,
+            recordings: _classroomAudioJobs,
+          ),
+          prepare: () => _save(historyTransaction: true),
+        ),
+      );
+      if (result != null && mounted) widget.onProfileRestored?.call(result);
+    } finally {
+      _backupOpen = false;
+      _historyPersistence.endMutation(lease);
+      if (mounted) _drainPendingNavigation();
+    }
+  }
 
   bool get _hasDocumentContext =>
       _files.any((file) => !AttachmentImages.isImage(file)) ||
@@ -4855,7 +4910,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     _endComposerEditing();
     final value = await prism.showFormSheet<String>(
       context: context,
-      builder: (_) => const PromptTemplatesSheet(),
+      builder: (_) => PromptTemplatesSheet(
+        book: PromptTemplateBook(profile: widget.storageProfile),
+      ),
     );
     if (value != null && mounted && _canNavigate && !_uploading)
       _insertDraftText(value);
@@ -5259,6 +5316,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
 
   @override
   void dispose() {
+    if (widget.store == null && widget.onProfileRestored != null) {
+      unawaited(_store.close().catchError((Object _) {}));
+    }
     _pendingHistoryDeletion?.dispose();
     for (final task in _deferredSends.values) {
       task.revoke();

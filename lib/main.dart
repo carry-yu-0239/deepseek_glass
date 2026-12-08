@@ -18,17 +18,27 @@ import 'storage/classroom_audio_job_store.dart';
 import 'storage/local_store.dart';
 import 'storage/draft_asset_store.dart';
 import 'storage/classroom_store.dart';
+import 'storage/storage_profile.dart';
 import 'storage/workspace_store.dart';
 import 'ui/appearance_scope.dart';
 import 'ui/appearance_workspace.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   debugPrint(
     'GlassSeek shader filters supported: ${ui.ImageFilter.isShaderFilterSupported}',
   );
   unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
-  runApp(buildGlassSeekApp());
+  void launch(StorageProfile profile) => runApp(
+    KeyedSubtree(
+      key: ValueKey(profile.id),
+      child: buildGlassSeekApp(
+        storageProfile: profile,
+        onProfileRestored: launch,
+      ),
+    ),
+  );
+  launch(await StorageProfile.readActive());
 }
 
 // PrismApp supplies the controls and routes. Markdown needs Material
@@ -45,9 +55,11 @@ Widget buildGlassSeekApp({
   ClassroomAudioJobStore? classroomAudioJobs,
   DeepSeekSpeech? speech,
   AppearanceStore? appearanceStore,
+  StorageProfile storageProfile = StorageProfile.original,
+  ValueChanged<StorageProfile>? onProfileRestored,
 }) => _GlassSeekRoot(
   liquidGlass: liquidGlass,
-  appearanceStore: appearanceStore,
+  appearanceStore: appearanceStore ?? AppearanceStore(profile: storageProfile),
   home: GlassSeekApp(
     clientFactory: clientFactory,
     predictionFactory: predictionFactory,
@@ -58,6 +70,8 @@ Widget buildGlassSeekApp({
     classroomAudio: classroomAudio,
     classroomAudioJobs: classroomAudioJobs,
     speech: speech,
+    storageProfile: storageProfile,
+    onProfileRestored: onProfileRestored,
   ),
 );
 

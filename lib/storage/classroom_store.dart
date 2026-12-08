@@ -8,9 +8,11 @@ import 'package:cryptography/cryptography.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/foundation.dart' show compute;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 import 'package:xml/xml.dart';
+
+import 'profile_directory.dart';
+import 'storage_profile.dart';
 
 import '../models/classroom.dart';
 import '../models/document_location.dart';
@@ -27,17 +29,20 @@ class ClassroomException implements Exception {
 
 class ClassroomStore {
   ClassroomStore({
+    this.profile = StorageProfile.original,
     Future<Directory> Function()? supportDirectory,
     FlutterSecureStorage secureStorage = const FlutterSecureStorage(),
     Future<String> Function(PlatformFile)? pdfText,
     Future<List<String>> Function(PlatformFile)? pdfPages,
     Future<void> Function(String room)? beforePublishIndex,
-  }) : _supportDirectory = supportDirectory ?? getApplicationSupportDirectory,
+  }) : _supportDirectory =
+           supportDirectory ?? (() => profileDirectory(profile)),
        _secure = secureStorage,
        _pdfText = pdfText,
        _pdfPages = pdfPages,
        _beforePublishIndex = beforePublishIndex;
 
+  final StorageProfile profile;
   final Future<Directory> Function() _supportDirectory;
   final FlutterSecureStorage _secure;
   final Future<String> Function(PlatformFile)? _pdfText;
@@ -129,11 +134,11 @@ class ClassroomStore {
       throw const ClassroomException('无法读取课堂密钥');
     }
 
-    final first = parse(await _secure.read(key: _keyName));
+    final first = parse(await _secure.read(key: profile.key(_keyName)));
     if (first != null) return first;
     if (!create) throw const ClassroomException('课堂密钥已丢失');
     final run = _keyWriter.then((_) async {
-      final concurrent = parse(await _secure.read(key: _keyName));
+      final concurrent = parse(await _secure.read(key: profile.key(_keyName)));
       if (concurrent != null) return concurrent;
       if (parent != null && await parent.exists()) {
         await for (final item in parent.list(followLinks: false)) {
@@ -143,7 +148,7 @@ class ClassroomStore {
       }
       final key = await _cipher.newSecretKey();
       await _secure.write(
-        key: _keyName,
+        key: profile.key(_keyName),
         value: base64Encode(await key.extractBytes()),
       );
       return key;
@@ -156,6 +161,32 @@ class ClassroomStore {
 
   Future<ClassroomSnapshot> read(String chatId) =>
       _enqueue(chatId, (file) async => (await _read(file, chatId)).snapshot);
+
+  Future<Map<String, dynamic>?> readBackup(String room) => _enqueue(room, (
+    target,
+  ) async {
+    if (!await target.exists()) return null;
+    final state = (await _read(target, room)).snapshot;
+    return {
+      'nextSegment': state.nextSegment,
+      'nextDocument': state.nextDocument,
+      'segments': [for (final item in state.segments) item.toJson()],
+      'documents': [for (final item in state.documents) item.toJson()],
+      'audioReceipts': [for (final item in state.audioReceipts) item.toJson()],
+    };
+  });
+
+  Future<void> restoreBackup(String room, Map<String, dynamic> data) =>
+      _enqueue(room, (target) async {
+        final state = decodeBackup(data);
+        await _commitIndex(
+          target,
+          room,
+          const _ClassroomRead(ClassroomSnapshot()),
+          state,
+        );
+        await _read(target, room);
+      });
 
   Future<_ClassroomRead> _read(File source, String chatId) async {
     if (!await source.exists()) {
@@ -172,7 +203,7 @@ class ClassroomStore {
         return await _openIndex(source, chatId, key, json);
       if (json['version'] != 1) throw const FormatException();
       return _ClassroomRead(
-        _decodeSnapshot(
+        decodeBackup(
           json,
         ).withStorage(await source.length(), _ClassroomRecordIo.maxRoomBytes),
       );
@@ -183,7 +214,7 @@ class ClassroomStore {
     }
   }
 
-  ClassroomSnapshot _decodeSnapshot(Map<String, dynamic> json) {
+  static ClassroomSnapshot decodeBackup(Map<String, dynamic> json) {
     final segments = (json['segments'] as List)
         .map(
           (value) => ClassroomSegment.fromJson(

@@ -8,6 +8,9 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
 
+import 'profile_directory.dart';
+import 'storage_profile.dart';
+
 import '../models/workspace.dart';
 import '../models/generation_overrides.dart';
 import '../services/workspace_naming.dart';
@@ -40,13 +43,16 @@ class StagedWorkspaceFiles {
 
 class WorkspaceStore {
   WorkspaceStore({
+    this.profile = StorageProfile.original,
     Future<Directory> Function()? supportDirectory,
     Future<Directory> Function()? temporaryDirectory,
     FlutterSecureStorage secureStorage = const FlutterSecureStorage(),
-  }) : _supportDirectory = supportDirectory ?? getApplicationSupportDirectory,
+  }) : _supportDirectory =
+           supportDirectory ?? (() => profileDirectory(profile)),
        _temporaryDirectory = temporaryDirectory ?? getTemporaryDirectory,
        _secureStorage = secureStorage;
 
+  final StorageProfile profile;
   final Future<Directory> Function() _supportDirectory;
   final Future<Directory> Function() _temporaryDirectory;
   final FlutterSecureStorage _secureStorage;
@@ -90,14 +96,14 @@ class WorkspaceStore {
 
   static bool isSupported(PlatformFile file) =>
       (file.path != null || file.bytes != null || file.readStream != null) &&
-      _validFile(file.name, file.size);
+      supportsMetadata(file.name, file.size);
 
   static String _extension(String name) {
     final end = name.lastIndexOf('.');
     return end < 0 ? '' : name.substring(end + 1).toLowerCase();
   }
 
-  static bool _validFile(String name, int length) {
+  static bool supportsMetadata(String name, int length) {
     final extension = _extension(name);
     final limit = _images.contains(extension) || _rich.contains(extension)
         ? 64
@@ -132,7 +138,7 @@ class WorkspaceStore {
   File _blob(Directory home, String id) => File(_child(home.path, '$id.bin'));
 
   Future<SecretKey> _key({required bool create}) async {
-    final secret = await _secureStorage.read(key: _keyName);
+    final secret = await _secureStorage.read(key: profile.key(_keyName));
     if (secret != null) {
       try {
         final key = base64Decode(secret);
@@ -145,7 +151,7 @@ class WorkspaceStore {
     if (!create) throw const WorkspaceException('资料库密钥已丢失');
     final key = await _cipher.newSecretKey();
     await _secureStorage.write(
-      key: _keyName,
+      key: profile.key(_keyName),
       value: base64Encode(await key.extractBytes()),
     );
     return key;
@@ -153,6 +159,46 @@ class WorkspaceStore {
 
   Future<WorkspaceSnapshot> read() =>
       _withLock(() async => _readIndex(await _workspaceDirectory()));
+
+  Stream<List<int>> openBackupFile(WorkspaceFile item) async* {
+    if (!_validId.hasMatch(item.id)) throw const FormatException();
+    final home = await _workspaceDirectory();
+    yield* EncryptedFileBlob(_cipher).read(
+      file: _blob(home, item.id),
+      size: item.size,
+      key: await _key(create: false),
+      aad: (chunk, size) => _aad(item, chunk, size),
+    );
+  }
+
+  // Only called against a new, unpublished restore profile.
+  Future<void> restoreBackup(WorkspaceSnapshot snapshot) => _withLock(() async {
+    validateBackup(snapshot);
+    final home = await _workspaceDirectory();
+    await _writeIndex(
+      home,
+      snapshot.projects,
+      snapshot.files,
+      snapshot.pendingDeletions,
+    );
+    await _readIndex(home); // reuse the active index's validation and quotas
+  });
+
+  Future<void> restoreBackupFile(
+    WorkspaceFile item,
+    Stream<List<int>> source,
+  ) => _withLock(() async {
+    if (!_validId.hasMatch(item.id)) throw const FormatException();
+    final home = await _workspaceDirectory();
+    final key = await _key(create: false);
+    await EncryptedFileBlob(_cipher).write(
+      source: source,
+      size: item.size,
+      key: key,
+      file: _blob(home, item.id),
+      aad: (chunk, size) => _aad(item, chunk, size),
+    );
+  });
 
   Future<WorkspaceSnapshot> _readIndex(Directory home) async {
     final index = _index(home);
@@ -188,50 +234,58 @@ class WorkspaceStore {
             (entry.value as List).cast<String>(),
           ),
       };
-      final projectIds = {for (final project in projects) project.id};
-      final fileIds = {for (final file in files) file.id};
-      if (pending.length > _maxPendingDeletions ||
-          pending.entries.any(
-            (entry) =>
-                !_validId.hasMatch(entry.key) ||
-                projectIds.contains(entry.key) ||
-                entry.value.length > maxFiles ||
-                entry.value.any(
-                  (id) => !_validId.hasMatch(id) || fileIds.contains(id),
-                ),
-          ) ||
-          projectIds.length != projects.length ||
-          fileIds.length != files.length ||
-          projects.length > maxProjects ||
-          files.length > maxFiles ||
-          projects.any(
-            (project) =>
-                !_validId.hasMatch(project.id) ||
-                project.name.trim().isEmpty ||
-                project.name.runes.length > maxProjectNameLength ||
-                project.systemPrompt.runes.length > maxProjectPromptLength,
-          ) ||
-          files.any(
-            (file) =>
-                !_validId.hasMatch(file.id) ||
-                (file.projectId != null &&
-                    !projectIds.contains(file.projectId)) ||
-                !_validFile(file.name, file.size) ||
-                _badNameChars.hasMatch(file.name),
-          ) ||
-          files.fold<int>(0, (bytes, entry) => bytes + entry.size) >
-              maxTotalBytes) {
-        throw const FormatException();
-      }
-      return WorkspaceSnapshot(
+      final snapshot = WorkspaceSnapshot(
         projects: List.unmodifiable(projects),
         files: List.unmodifiable(files),
         pendingDeletions: Map.unmodifiable(pending),
       );
+      validateBackup(snapshot);
+      return snapshot;
     } on WorkspaceException {
       rethrow;
     } on Object {
       throw const WorkspaceException('无法读取资料库');
+    }
+  }
+
+  static void validateBackup(WorkspaceSnapshot snapshot) {
+    final projects = snapshot.projects;
+    final files = snapshot.files;
+    final pending = snapshot.pendingDeletions;
+    final projectIds = {for (final project in projects) project.id};
+    final fileIds = {for (final file in files) file.id};
+    if (pending.length > _maxPendingDeletions ||
+        pending.entries.any(
+          (entry) =>
+              !_validId.hasMatch(entry.key) ||
+              projectIds.contains(entry.key) ||
+              entry.value.length > maxFiles ||
+              entry.value.any(
+                (id) => !_validId.hasMatch(id) || fileIds.contains(id),
+              ),
+        ) ||
+        projectIds.length != projects.length ||
+        fileIds.length != files.length ||
+        projects.length > maxProjects ||
+        files.length > maxFiles ||
+        projects.any(
+          (project) =>
+              !_validId.hasMatch(project.id) ||
+              project.name.trim().isEmpty ||
+              project.name.runes.length > maxProjectNameLength ||
+              project.systemPrompt.runes.length > maxProjectPromptLength,
+        ) ||
+        files.any(
+          (file) =>
+              !_validId.hasMatch(file.id) ||
+              (file.projectId != null &&
+                  !projectIds.contains(file.projectId)) ||
+              !supportsMetadata(file.name, file.size) ||
+              _badNameChars.hasMatch(file.name),
+        ) ||
+        files.fold<int>(0, (bytes, entry) => bytes + entry.size) >
+            maxTotalBytes) {
+      throw const FormatException();
     }
   }
 

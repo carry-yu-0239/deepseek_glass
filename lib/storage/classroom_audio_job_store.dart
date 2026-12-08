@@ -4,8 +4,10 @@ import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
-import 'package:path_provider/path_provider.dart';
 import 'package:uuid/uuid.dart';
+
+import 'profile_directory.dart';
+import 'storage_profile.dart';
 
 import '../models/classroom_audio_job.dart';
 import 'encrypted_file_blob.dart';
@@ -26,13 +28,16 @@ class AudioQueueException implements Exception {
 /// a caller that has already committed a transcript or an explicit gap.
 class ClassroomAudioJobStore {
   ClassroomAudioJobStore({
+    this.profile = StorageProfile.original,
     Future<Directory> Function()? supportDirectory,
     FlutterSecureStorage secureStorage = const FlutterSecureStorage(),
     this.maxBytes = 8 * 1024 * 1024,
     this.maxAudio = const Duration(seconds: 180),
-  }) : _supportDirectory = supportDirectory ?? getApplicationSupportDirectory,
+  }) : _supportDirectory =
+           supportDirectory ?? (() => profileDirectory(profile)),
        _secure = secureStorage;
 
+  final StorageProfile profile;
   final Future<Directory> Function() _supportDirectory;
   final FlutterSecureStorage _secure;
   final int maxBytes;
@@ -98,7 +103,7 @@ class ClassroomAudioJobStore {
       );
 
   Future<SecretKey> _key({bool create = false}) async {
-    final existing = await _secure.read(key: _keyName);
+    final existing = await _secure.read(key: profile.key(_keyName));
     if (existing != null) {
       try {
         final bytes = base64Decode(existing);
@@ -111,7 +116,7 @@ class ClassroomAudioJobStore {
     if (!create) throw const AudioQueueException('课堂录音队列密钥已丢失');
     final key = await _cipher.newSecretKey();
     await _secure.write(
-      key: _keyName,
+      key: profile.key(_keyName),
       value: base64Encode(await key.extractBytes()),
     );
     return key;
@@ -186,9 +191,21 @@ class ClassroomAudioJobStore {
   String _fileId(File source) =>
       source.path.split(Platform.pathSeparator).last.split('.').first;
 
-  Future<AudioJob> retain(AudioJob job, File sealedWav) => _locked((
-    directory,
-  ) async {
+  Future<AudioJob> retain(AudioJob job, File sealedWav) {
+    Stream<List<int>> source() async* {
+      if (await sealedWav.length() != job.byteLength) {
+        throw const AudioQueueException('课堂录音分片不完整');
+      }
+      yield* sealedWav.openRead();
+    }
+
+    return retainStream(job, source());
+  }
+
+  Future<AudioJob> retainStream(
+    AudioJob job,
+    Stream<List<int>> audio,
+  ) => _locked((directory) async {
     final id = await _id(job);
     final metadata = _metadata(directory, id);
     final existing = await _metadataFiles(directory);
@@ -199,9 +216,6 @@ class ClassroomAudioJobStore {
         throw const AudioQueueException('课堂录音分片标识冲突');
       }
       return saved;
-    }
-    if (await sealedWav.length() != job.byteLength) {
-      throw const AudioQueueException('课堂录音分片不完整');
     }
     var samples = job.sampleEnd - job.sampleStart;
     var bytes = EncryptedFileBlob.encryptedSize(job.byteLength);
@@ -224,7 +238,7 @@ class ClassroomAudioJobStore {
     var createdPayload = false;
     try {
       await EncryptedFileBlob(_cipher).write(
-        source: sealedWav.openRead(),
+        source: audio,
         size: job.byteLength,
         key: key,
         file: temporary,
@@ -268,6 +282,15 @@ class ClassroomAudioJobStore {
     if (!saved.sameCapture(job)) throw const AudioQueueException('课堂录音分片标识冲突');
     return (job: saved, payload: _audio(directory, id), id: id, key: key);
   }
+
+  Future<List<AudioJob>> readBackup() => _locked((directory) async {
+    final files = await _metadataFiles(directory);
+    if (files.isEmpty) return const [];
+    final key = await _key();
+    return [
+      for (final file in files) await _readMetadata(file, _fileId(file), key),
+    ];
+  });
 
   Future<Uint8List> readAudio(AudioJob job) => _locked((directory) async {
     final loaded = await _load(directory, job);

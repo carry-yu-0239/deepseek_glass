@@ -21,10 +21,11 @@ class SettingsSheet extends StatefulWidget {
     this.inline = false,
     this.onAppearance,
     this.onUsage,
+    this.onBackup,
   });
   final String initialKey;
   final bool hasDocument, inline;
-  final VoidCallback? onAppearance, onUsage;
+  final VoidCallback? onAppearance, onUsage, onBackup;
   final GenerationSettings initial;
   final Future<void> Function(String key, GenerationSettings settings) onSave;
   @override
@@ -653,6 +654,15 @@ class _SettingsSheetState extends State<SettingsSheet> {
                       key: const ValueKey('settings-usage'),
                       onPressed: _busy ? null : () => _openShortcut(open),
                       child: const Text('余额与用量'),
+                    ),
+                  ),
+                if (widget.onBackup case final open?)
+                  ElasticControl(
+                    enabled: !_busy,
+                    child: prism.TextButton(
+                      key: const ValueKey('settings-backup'),
+                      onPressed: _busy ? null : () => _openShortcut(open),
+                      child: const Text('加密备份'),
                     ),
                   ),
                 ElasticControl(
