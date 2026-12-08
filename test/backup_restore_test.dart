@@ -200,6 +200,10 @@ void main() {
         }
         ..readingOffsets = {'parent': 41};
       await local.saveSessions([parent, branch], branch.id);
+      const secure = FlutterSecureStorage();
+      const deviceKeyName = 'glassseek_history_aes_key_v2';
+      final sourceKey = await secure.read(key: deviceKeyName);
+      expect(sourceKey, isNotEmpty);
       final archive = await _bytes(
         BackupRepository(local).export(_password, BackupCancellation()),
       );
@@ -209,6 +213,7 @@ void main() {
         password: _password,
         cancellation: BackupCancellation(),
       );
+      addTearDown(decoded.unlock.dispose);
       expect(jsonEncode(decoded.manifest), isNot(contains(_secret)));
       expect(
         jsonEncode(decoded.manifest),
@@ -223,19 +228,58 @@ void main() {
       final empty = LocalStore.persistent(StorageProfile.original);
       final repository = BackupRepository(empty);
       Stream<List<int>> source() => Stream.value(archive);
+      await empty.saveSessions([
+        ChatSession(id: 'target-sentinel'),
+      ], 'target-sentinel');
+      await expectLater(
+        repository.inspect(
+          source,
+          'incorrect transfer password',
+          BackupCancellation(),
+        ),
+        throwsA(isA<SecretBoxAuthenticationError>()),
+      );
+      expect(
+        (await empty.readSessions()).sessions.single.id,
+        'target-sentinel',
+      );
       final preview = await repository.inspect(
         source,
         _password,
         BackupCancellation(),
       );
+      addTearDown(preview.unlock.dispose);
       expect(preview.catalog.sessions.length, 2);
       expect(preview.catalog.assetSizes.length, 3);
-      expect((await empty.readSessions()).sessions, isEmpty);
-      final target = await repository.restore(source, preview, (
+      final plan = (
         sections: BackupSection.values.toSet(),
         mode: BackupMode.replace,
         conflict: BackupConflict.useBackup,
-      ), BackupCancellation());
+      );
+      final damaged = Uint8List.fromList(archive)..[archive.length - 10] ^= 1;
+      await expectLater(
+        repository.restore(
+          () => Stream.value(damaged),
+          preview,
+          plan,
+          BackupCancellation(),
+        ),
+        throwsA(isA<SecretBoxAuthenticationError>()),
+      );
+      expect((await StorageProfile.readActive()).id, isEmpty);
+      expect(
+        (await empty.readSessions()).sessions.single.id,
+        'target-sentinel',
+      );
+      final target = await repository.restore(
+        source,
+        preview,
+        plan,
+        BackupCancellation(),
+      );
+      final importedKey = await secure.read(key: target.key(deviceKeyName));
+      expect(importedKey, isNotEmpty);
+      expect(importedKey, isNot(sourceKey));
       expect((await StorageProfile.readActive()).id, target.id);
       await empty.close();
 

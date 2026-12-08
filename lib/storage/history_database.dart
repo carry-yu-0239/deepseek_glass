@@ -7,6 +7,8 @@ import 'package:flutter/foundation.dart' show listEquals;
 
 const historySchemaVersion = 1;
 
+typedef _PageChildren = Map<String, Map<String, List<QueryRow>>>;
+
 typedef HistoryData = ({
   List<Map<String, dynamic>> sessions,
   Map<String, dynamic> state,
@@ -21,6 +23,7 @@ class HistoryDatabase extends GeneratedDatabase {
   @override
   Iterable<TableInfo<Table, Object?>> get allTables => const [];
 
+  static const _pageSize = 32;
   static const _entities = [
     'messages',
     'reply_versions',
@@ -173,13 +176,14 @@ class HistoryDatabase extends GeneratedDatabase {
     final order = (metadata['order'] as List).cast<String>();
     final sessions = <Map<String, dynamic>>[];
     final damaged = <String>[];
-    for (var start = 0; start < order.length; start += 32) {
-      final end = start + 32 < order.length ? start + 32 : order.length;
+    for (var start = 0; start < order.length; start += _pageSize) {
+      final end = (start + _pageSize).clamp(0, order.length);
       final rows = await customSelect(
         'SELECT owner, ordinal, body FROM sessions WHERE ordinal >= ? '
         'AND ordinal < ? ORDER BY ordinal, owner',
         variables: [Variable(start), Variable(end)],
       ).get();
+      final children = await _readPageChildren(rows);
       final byOrdinal = <int, List<QueryRow>>{};
       for (final row in rows) {
         (byOrdinal[row.read<int>('ordinal')] ??= []).add(row);
@@ -187,7 +191,11 @@ class HistoryDatabase extends GeneratedDatabase {
       for (var index = start; index < end; index++) {
         final id = order[index];
         try {
-          final session = await _readSession(key, byOrdinal[index]!.single);
+          final session = await _readSession(
+            key,
+            byOrdinal[index]!.single,
+            children,
+          );
           if (session['id'] != id)
             throw const FormatException('Session order mismatch');
           sessions.add(session);
@@ -211,18 +219,48 @@ class HistoryDatabase extends GeneratedDatabase {
     SecretKey key, {
     required int start,
     required int limit,
-  }) async {
+  }) {
     RangeError.checkNotNegative(start);
     RangeError.checkValueInInterval(limit, 1, 128);
-    final rows = await customSelect(
-      'SELECT owner, body FROM sessions WHERE ordinal >= ? '
-      'ORDER BY ordinal, owner LIMIT ?',
-      variables: [Variable(start), Variable(limit)],
-    ).get();
-    return [for (final row in rows) await _readSession(key, row)];
+    return transaction(() async {
+      final rows = await customSelect(
+        'SELECT owner, body FROM sessions WHERE ordinal >= ? '
+        'ORDER BY ordinal, owner LIMIT ?',
+        variables: [Variable(start), Variable(limit)],
+      ).get();
+      final children = await _readPageChildren(rows);
+      return [for (final row in rows) await _readSession(key, row, children)];
+    });
   }
 
-  Future<Map<String, dynamic>> _readSession(SecretKey key, QueryRow row) async {
+  Future<_PageChildren> _readPageChildren(List<QueryRow> parents) async {
+    if (parents.isEmpty) return {};
+    // Owner keys are already HMAC values. SQLite binds only those keys and
+    // returns ciphertext for the selected page in one query per entity.
+    final owners = [
+      for (final row in parents) Variable(row.read<Uint8List>('owner')),
+    ];
+    final placeholders = List.filled(owners.length, '?').join(', ');
+    final grouped = <String, Map<String, List<QueryRow>>>{};
+    for (final entity in _entities) {
+      final children = await customSelect(
+        'SELECT owner, message, version, body FROM $entity WHERE owner IN ($placeholders)',
+        variables: owners,
+      ).get();
+      for (final child in children) {
+        final owner = base64Encode(child.read<Uint8List>('owner'));
+        final entities = grouped[owner] ??= {};
+        (entities[entity] ??= []).add(child);
+      }
+    }
+    return grouped;
+  }
+
+  Future<Map<String, dynamic>> _readSession(
+    SecretKey key,
+    QueryRow row,
+    _PageChildren page,
+  ) async {
     final owner = row.read<Uint8List>('owner');
     final session = await _open(
       key,
@@ -235,13 +273,10 @@ class HistoryDatabase extends GeneratedDatabase {
     final layout = (session.remove('_layout') as List).cast<List>();
     final messages = <Map<String, dynamic>>[];
     final groups = <String, Map<(int, int), Map<String, dynamic>>>{};
+    final children = page.remove(base64Encode(owner));
     for (final entity in _entities) {
       final values = <(int, int), Map<String, dynamic>>{};
-      final children = await customSelect(
-        'SELECT message, version, body FROM $entity WHERE owner = ?',
-        variables: [Variable(owner)],
-      ).get();
-      for (final child in children) {
+      for (final child in children?[entity] ?? const <QueryRow>[]) {
         final m = child.read<int>('message'), v = child.read<int>('version');
         values[(m, v)] = await _open(
           key,

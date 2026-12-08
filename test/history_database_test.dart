@@ -1,11 +1,13 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:cryptography/cryptography.dart';
 import 'package:deepseek_glass/models/chat_message.dart';
 import 'package:deepseek_glass/models/draft_snapshot.dart';
 import 'package:deepseek_glass/screens/history_sheet.dart';
 import 'package:deepseek_glass/storage/history_database.dart';
 import 'package:deepseek_glass/storage/local_store.dart';
+import 'package:drift/drift.dart';
 import 'package:drift/native.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -26,16 +28,18 @@ void main() {
       );
       addTearDown(() => directory.delete(recursive: true));
       final file = File('${directory.path}/history.sqlite');
+      const sessionCount = 500;
       final previous = ReplyVersion.freeze(
         ChatMessage(
           id: 'first-reply',
           role: 'assistant',
           versionId: 'first-version',
-          content: '私密历史回复检索-marker',
+          content: '私密历史回复检索-Marker',
+          attachments: const ['历史附件-Origin.TXT'],
         ),
       );
       final sessions = List.generate(
-        140,
+        sessionCount,
         (index) => ChatSession(
           id: 'private-conversation-$index',
           name: 'Private-title-marker-$index',
@@ -62,9 +66,25 @@ void main() {
       await legacy.saveSessions(sessions, sessions[90].id);
       final prefs = await SharedPreferences.getInstance();
       final original = {for (final key in prefs.getKeys()) key: prefs.get(key)};
-      final db = HistoryDatabase(NativeDatabase(file));
+      final queries = _SelectCount();
+      final db = HistoryDatabase(NativeDatabase(file).interceptWith(queries));
       final store = LocalStore(database: db);
-      final loaded = await store.readSessions();
+      expect(await db.initialized, isFalse);
+      await db.customStatement(
+        "CREATE TRIGGER interrupt_migration BEFORE INSERT ON sessions "
+        "WHEN NEW.ordinal = 8 BEGIN SELECT RAISE(ABORT, 'injected fault'); END",
+      );
+      await expectLater(store.readSessions(), throwsA(anything));
+      expect(await db.initialized, isFalse);
+      final remaining = await db
+          .customSelect('SELECT count(*) AS total FROM sessions')
+          .getSingle();
+      expect(remaining.read<int>('total'), 0);
+      expect({
+        for (final key in prefs.getKeys()) key: prefs.get(key),
+      }, original);
+      await db.customStatement('DROP TRIGGER interrupt_migration');
+      final loaded = await store.retryRecovery();
       expect(loaded.activeId, sessions[90].id);
       expect(
         loaded.sessions.map((session) => session.id),
@@ -76,16 +96,23 @@ void main() {
       );
       expect(store.readingOffsets[sessions.first.id], 27);
       final matches = HistoryIndex()..update(loaded.sessions);
-      expect(matches.matches(HistoryFilter.chats, '历史回复检索').length, 140);
-      expect(
-        matches.matches(HistoryFilter.chats, 'Private-file-marker').length,
-        140,
-      );
+      for (final term in [
+        '历',
+        '历史',
+        '历史回复检索',
+        'mArKeR',
+        'private-FILE-MARKER',
+        '历史附件-origin.txt',
+      ]) {
+        expect(matches.matches(HistoryFilter.chats, term).length, sessionCount);
+      }
+      expect(matches.matches(HistoryFilter.chats, '历史不存在'), isEmpty);
+      expect(matches.matches(HistoryFilter.favorites, '历'), isEmpty);
       for (final (table, count) in [
-        ('sessions', 140),
-        ('messages', 280),
-        ('reply_versions', 140),
-        ('attachment_metadata', 140),
+        ('sessions', sessionCount),
+        ('messages', sessionCount * 2),
+        ('reply_versions', sessionCount),
+        ('attachment_metadata', sessionCount * 2),
       ]) {
         final row = await db
             .customSelect('SELECT count(*) AS total FROM $table')
@@ -93,7 +120,20 @@ void main() {
         expect(row.read<int>('total'), count);
       }
 
+      // A clean, cold reopen uses 16 pages and four child queries per page.
+      queries.total = 0;
+      final stopwatch = Stopwatch()..start();
+      final cold = await store.retryRecovery();
+      expect(cold.sessions.length, sessionCount);
+      expect(queries.total, 82);
+      // Keep the timing informative and the query count deterministic.
+      print(
+        'Cold storage read: ${cold.sessions.length} sessions, '
+        '${queries.total} SELECTs, ${stopwatch.elapsedMilliseconds} ms',
+      );
+
       // Inspect both main and WAL bytes while the connection is live.
+      expect(await File('${file.path}-wal').exists(), isTrue);
       for (final entity in directory.listSync().whereType<File>()) {
         final content = latin1.decode(await entity.readAsBytes());
         for (final marker in [
@@ -102,7 +142,7 @@ void main() {
           'Private-file-marker',
           'Private-draft-marker',
           'private-conversation-',
-          latin1.decode(utf8.encode('私密历史回复检索-marker')),
+          latin1.decode(utf8.encode('私密历史回复检索-Marker')),
         ]) {
           expect(content, isNot(contains(marker)));
         }
@@ -113,6 +153,20 @@ void main() {
       await db.customStatement(
         'UPDATE messages SET body = zeroblob(length(body)) WHERE owner = '
         '(SELECT owner FROM sessions WHERE ordinal = 0)',
+      );
+      final encodedKey = (await const FlutterSecureStorage().read(
+        key: 'glassseek_history_aes_key_v2',
+      ))!;
+      queries.total = 0;
+      final page = await db.readPage(
+        SecretKey(base64Decode(encodedKey)),
+        start: 100,
+        limit: 8,
+      );
+      expect(queries.total, 5);
+      expect(
+        page.map((session) => session['id']),
+        sessions.sublist(100, 108).map((session) => session.id),
       );
       final recovered = await store.retryRecovery();
       expect(recovered.sessions.length, sessions.length - 1);
@@ -176,4 +230,18 @@ void main() {
       await reopened.close();
     },
   );
+}
+
+class _SelectCount extends QueryInterceptor {
+  int total = 0;
+
+  @override
+  Future<List<Map<String, Object?>>> runSelect(
+    QueryExecutor executor,
+    String statement,
+    List<Object?> args,
+  ) {
+    if (statement.startsWith('SELECT')) total++;
+    return super.runSelect(executor, statement, args);
+  }
 }

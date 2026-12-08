@@ -34,7 +34,7 @@ typedef HistoryGroup = ({HistoryDateGroup group, List<ChatSession> chats});
 /// edited or received more streaming text.
 class HistoryIndex {
   final _messageText = Expando<({String raw, String normalized})>();
-  final _versionText = Expando<String>();
+  final _versionText = Expando<List<String>>();
   final _results = <(HistoryFilter, String), List<ChatSession>>{};
   final _presentations = Expando<({Object signature, String preview})>();
   var _sessions = <ChatSession>[];
@@ -79,7 +79,23 @@ class HistoryIndex {
       _results[key] = cached;
       return cached;
     }
-    final included = _sessions.where((session) {
+    // A longer substring can only match conversations found by its prefix.
+    // Limit reuse to the same filter and view revision. The first query still
+    // checks the full text, including single-character CJK searches.
+    var candidates = _sessions;
+    var longestPrefix = 0;
+    if (query.isNotEmpty) {
+      for (final MapEntry(key: (cachedFilter, prefix), :value)
+          in _results.entries) {
+        if (cachedFilter == filter &&
+            prefix.length > longestPrefix &&
+            query.startsWith(prefix)) {
+          candidates = value;
+          longestPrefix = prefix.length;
+        }
+      }
+    }
+    final included = candidates.where((session) {
       final visible = switch (filter) {
         HistoryFilter.chats => !session.archived,
         HistoryFilter.favorites => session.favorite && !session.archived,
@@ -92,11 +108,9 @@ class HistoryIndex {
             (message) =>
                 _normalized(message).contains(query) ||
                 message.previousReplies.any(
-                  (version) =>
-                      (_versionText[version] ??=
-                              (version.toJson()['content'] as String)
-                                  .toLowerCase())
-                          .contains(query),
+                  (version) => (_versionText[version] ??= _versionFields(
+                    version,
+                  )).any((field) => field.contains(query)),
                 ) ||
                 message.attachments.any(
                   (name) => name.toLowerCase().contains(query),
@@ -111,6 +125,15 @@ class HistoryIndex {
     // Bound retained result lists even when typing many distinct queries.
     if (_results.length >= 8) _results.remove(_results.keys.first);
     return _results[key] = result;
+  }
+
+  List<String> _versionFields(ReplyVersion version) {
+    final snapshot = version.toJson();
+    return [
+      if (snapshot['content'] case final String content) content.toLowerCase(),
+      if (snapshot['attachments'] case final List files)
+        for (final file in files.whereType<String>()) file.toLowerCase(),
+    ];
   }
 
   String _normalized(ChatMessage message) {
