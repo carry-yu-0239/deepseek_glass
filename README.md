@@ -33,7 +33,7 @@ The overlay adds Android share targets, selected-text actions, camera capture, a
 - DeepSeek Flash and V4 Pro with SSE streaming, cancellation, and continuation from a supported partial reply.
 - A generation settings sheet for model, thinking effort, optional output-token limit, sampling, system instructions, search and link reading.
 - Image and document attachments through the DeepSeek Files API, with source links and expandable thinking in the response.
-- API key in `flutter_secure_storage`; AES-256-GCM encrypted conversations in local SharedPreferences; the encryption key is stored in platform secure storage. Legacy histories migrate automatically.
+- API key in `flutter_secure_storage`. Native apps migrate history to encrypted Drift/SQLite records and retain the previous data. Web keeps encrypted browser records.
 - Markdown and copyable code blocks, searchable/renameable/deletable chat history, and editing or re-generating into a separate conversation without replacing the original.
 
 ## Chat workspace
@@ -44,6 +44,10 @@ The overlay adds Android share targets, selected-text actions, camera capture, a
 - Prism appearance settings and two-column tablet workspace. On phones, the native dock orders History, Chat, and Settings and clears the keyboard area. The composer uses a unified microphone/send control with a hold-and-release per-message mode picker. Reading typography (family, line and letter spacing) is persisted separately from font size. Anchored glass menus and reduced-motion fallbacks use Prism controls.
 
 `prism_ui` is GPL-3.0. This app depends on it directly; if you distribute the app, the combined work may be subject to GPL-3.0 obligations, including corresponding source and legal notices. Review the package license before distribution. The DeepSeek `chat-demo` is MIT; its license does not override Prism UI's license.
+
+## Encrypted backups
+
+Open **设置 → 加密备份** to create a portable `.glassseek` file or verify and restore selected data from one. You can replace the selected categories or merge by record ID. Keep the passphrase with your backup plan and set up API access separately on any new device. See the [backup format, Web build, and migration guide](docs/backup-and-migration-v0.3.6.md).
 
 ## Classroom mode
 

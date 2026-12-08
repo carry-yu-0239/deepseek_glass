@@ -53,23 +53,25 @@ declared="$(awk '/^version:[[:space:]]/ {print $2}' pubspec.yaml | tr -d '\r')"
 [[ "$version" == "${declared%+*}" && "$code" == "${declared##*+}" ]] ||
   fail "APK version $version+$code differs from pubspec version $declared"
 
-# Verified public certificate fingerprints. v0.3.4 is the current
-# upgrade baseline for v0.3.5; older comparisons are informational.
+# Fingerprints from verified public APKs. v0.3.5 is the current upgrade baseline.
+baseline_035=d16324f869042ed9b2babaca08ae459cfa4a9b7b2fe001af3830ba007a93aff5
 baseline_034=a4f981f9ada08c96c97f55db3f5d2a6da18163d5ab5fa7ae32c4b26e1b07c08e
 baseline_020=086e9a51da31973832a70ce6ed30587e5322f979a62acc33482c94dfc8c82f14
 baseline_033=644bdef032e673948218dbba5f80085dd4175dd979cba4469fb5c7d66695adac
+match_035=no
 match_020=no
 match_034=no
 match_033=no
+if [[ "$fingerprints" == "$baseline_035" ]]; then match_035=yes; fi
 if [[ "$fingerprints" == "$baseline_020" ]]; then match_020=yes; fi
 if [[ "$fingerprints" == "$baseline_033" ]]; then match_033=yes; fi
 if [[ "$fingerprints" == "$baseline_034" ]]; then match_034=yes; fi
 upgrade_match=no
-if [[ "$match_034" == yes && "$code" -gt 18 ]]; then
+if [[ "$match_035" == yes && "$code" -gt 19 ]]; then
   upgrade_match=yes
-  review='与 v0.3.4 签名一致且版本号递增，尚未进行真机覆盖安装与数据迁移验证。'
+  review='与 v0.3.5 签名一致且版本号递增。覆盖安装与迁移验证由发布工作流另行确认。'
 else
-  review='仅供新装，无法覆盖安装 v0.3.4。旧版有本地数据时请勿卸载。'
+  review='此 APK 的签名与 v0.3.5 不同，无法覆盖安装。旧版有本地数据时请保留现有安装。'
 fi
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   printf 'upgrade_signer_match=%s\n' "$upgrade_match" >> "$GITHUB_OUTPUT"
@@ -79,6 +81,7 @@ report="$(dirname "$apk")/SIGNING.txt"
 {
   printf 'package=%s\nversionCode=%s\nversionName=%s\n' "$name" "$code" "$version"
   printf 'certificate_sha256=%s\n' "$fingerprints"
+  printf 'v0.3.5_certificate_sha256=%s\ncertificate_matches_v0.3.5=%s\n' "$baseline_035" "$match_035"
   printf 'v0.3.4_certificate_sha256=%s\ncertificate_matches_v0.3.4=%s\n' "$baseline_034" "$match_034"
   printf 'upgrade_signer_match=%s\n' "$upgrade_match"
   printf 'v0.3.3_certificate_sha256=%s\ncertificate_matches_v0.3.3=%s\n' "$baseline_033" "$match_033"
@@ -97,7 +100,7 @@ fi
   printf '### 安装\n\n%s\n\n' "$review"
   printf '### 本版更新\n\n'
   printf '%s\n' \
-    '- 重构生成任务、课堂录音、请求证据、会话持久化与自适应页面骨架。' \
-    '- 保留原功能、界面和本地数据格式。Android 真机交互尚未验收。' \
-    '- 详见 [架构与验证报告](https://github.com/carry-yu-0239/deepseek_glass/blob/v0.3.5/docs/architecture-v0.3.5.md)。'
+    '- 设置新增 .glassseek 加密备份，支持按数据类型恢复与增量合并。' \
+    '- 原生端会话迁移到加密的 SQLite 记录，保留旧版数据作为回滚来源。' \
+    '- 详见 [备份与迁移说明](https://github.com/carry-yu-0239/deepseek_glass/blob/v0.3.6/docs/backup-and-migration-v0.3.6.md)。'
 } > "$(dirname "$apk")/RELEASE_BODY.md"

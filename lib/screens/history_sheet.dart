@@ -34,6 +34,7 @@ typedef HistoryGroup = ({HistoryDateGroup group, List<ChatSession> chats});
 /// edited or received more streaming text.
 class HistoryIndex {
   final _messageText = Expando<({String raw, String normalized})>();
+  final _versionText = Expando<String>();
   final _results = <(HistoryFilter, String), List<ChatSession>>{};
   final _presentations = Expando<({Object signature, String preview})>();
   var _sessions = <ChatSession>[];
@@ -90,6 +91,13 @@ class HistoryIndex {
           session.messages.any(
             (message) =>
                 _normalized(message).contains(query) ||
+                message.previousReplies.any(
+                  (version) =>
+                      (_versionText[version] ??=
+                              (version.toJson()['content'] as String)
+                                  .toLowerCase())
+                          .contains(query),
+                ) ||
                 message.attachments.any(
                   (name) => name.toLowerCase().contains(query),
                 ),

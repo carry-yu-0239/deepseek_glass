@@ -179,7 +179,7 @@ extension _ClassroomRecordIo on ClassroomStore {
       if (value['id'] != id) throw const FormatException();
       documents.add(value);
     }
-    final snapshot = _decodeSnapshot({
+    final snapshot = ClassroomStore.decodeBackup({
       'nextSegment': index['nextSegment'],
       'nextDocument': index['nextDocument'],
       'segments': [for (final id in order) blocks[id]],

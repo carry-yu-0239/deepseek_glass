@@ -7,6 +7,7 @@ import 'package:prism_ui/icons/icons.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 import 'package:uuid/uuid.dart';
 
+import '../storage/storage_profile.dart';
 import '../ui/glass_controls.dart';
 import '../ui/glass_segments.dart';
 import '../ui/prism_motion.dart';
@@ -27,9 +28,11 @@ class PromptTemplate {
 class PromptTemplateBook {
   const PromptTemplateBook({
     FlutterSecureStorage storage = const FlutterSecureStorage(),
+    this.profile = StorageProfile.original,
   }) : _storage = storage;
 
   final FlutterSecureStorage _storage;
+  final StorageProfile profile;
   static const _key = 'glassseek_prompt_templates_v1';
 
   static const presets = [
@@ -66,7 +69,7 @@ class PromptTemplateBook {
   ];
 
   Future<List<PromptTemplate>> read() async {
-    final raw = await _storage.read(key: _key);
+    final raw = await _storage.read(key: profile.key(_key));
     if (raw == null) return [];
     final list = jsonDecode(raw) as List;
     return [
@@ -76,7 +79,7 @@ class PromptTemplateBook {
   }
 
   Future<void> save(List<PromptTemplate> entries) => _storage.write(
-    key: _key,
+    key: profile.key(_key),
     value: jsonEncode([for (final value in entries) value.toJson()]),
   );
 }
