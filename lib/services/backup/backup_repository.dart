@@ -22,6 +22,7 @@ typedef BackupPreview = ({
   String fingerprint,
   String localFingerprint,
   int conflicts,
+  BackupUnlock unlock,
 });
 
 class BackupDependencyError implements Exception {
@@ -129,18 +130,23 @@ class BackupRepository {
       cancellation: cancellation,
       validate: (raw) => incoming = BackupCatalog.fromJson(raw),
     );
-    final local = await capture(cancellation);
-    return (
-      catalog: incoming,
-      fingerprint: result.fingerprint,
-      localFingerprint: await _fingerprint(local),
-      conflicts: local.conflictsWith(incoming),
-    );
+    try {
+      final local = await capture(cancellation);
+      return (
+        catalog: incoming,
+        fingerprint: result.fingerprint,
+        localFingerprint: await _fingerprint(local),
+        conflicts: local.conflictsWith(incoming),
+        unlock: result.unlock,
+      );
+    } catch (_) {
+      result.unlock.dispose();
+      rethrow;
+    }
   }
 
   Future<StorageProfile> restore(
     BackupStream source,
-    String password,
     BackupPreview preview,
     BackupPlan plan,
     BackupCancellation cancellation,
@@ -225,7 +231,7 @@ class BackupRepository {
       }
       await BackupArchive.decode(
         source: source,
-        password: password,
+        unlock: preview.unlock,
         cancellation: cancellation,
         expectedFingerprint: preview.fingerprint,
         readAsset: (id, bytes) async {

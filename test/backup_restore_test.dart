@@ -235,7 +235,7 @@ void main() {
       expect(preview.catalog.sessions.length, 2);
       expect(preview.catalog.assetSizes.length, 3);
       expect((await empty.readSessions()).sessions, isEmpty);
-      final target = await repository.restore(source, _password, preview, (
+      final target = await repository.restore(source, preview, (
         sections: BackupSection.values.toSet(),
         mode: BackupMode.replace,
         conflict: BackupConflict.useBackup,
@@ -403,21 +403,28 @@ void main() {
           cancellation: BackupCancellation(),
         ),
       );
-      Future<void> decode(
-        List<int> bytes, [
-        String password = _password,
-      ]) async {
+      await expectLater(
+        BackupArchive.decode(
+          source: () => Stream.value(archive),
+          password: 'a different passphrase',
+          cancellation: BackupCancellation(),
+        ),
+        throwsA(isA<SecretBoxAuthenticationError>()),
+      );
+      final verified = await BackupArchive.decode(
+        source: () => Stream.value(archive),
+        password: _password,
+        cancellation: BackupCancellation(),
+      );
+      addTearDown(verified.unlock.dispose);
+      Future<void> decode(List<int> bytes) async {
         await BackupArchive.decode(
           source: () => Stream.value(bytes),
-          password: password,
+          unlock: verified.unlock,
           cancellation: BackupCancellation(),
         );
       }
 
-      await expectLater(
-        decode(archive, 'a different passphrase'),
-        throwsA(isA<SecretBoxAuthenticationError>()),
-      );
       final edited = Uint8List.fromList(archive)..[archive.length - 30] ^= 1;
       await expectLater(
         decode(edited),
@@ -429,6 +436,9 @@ void main() {
       );
       final future = Uint8List.fromList(archive)..[9] = 100;
       await expectLater(decode(future), throwsFormatException);
+      final differentHeader = Uint8List.fromList(archive)..[10] ^= 1;
+      await expectLater(decode(differentHeader), throwsFormatException);
+
       await expectLater(
         BackupArchive.decode(
           source: () => Stream.value(archive),
@@ -492,13 +502,7 @@ void main() {
         'Backup name',
       );
       await expectLater(
-        repository.restore(
-          source,
-          _password,
-          preview,
-          keep,
-          BackupCancellation(),
-        ),
+        repository.restore(source, preview, keep, BackupCancellation()),
         throwsStateError,
       );
       expect((await StorageProfile.readActive()).id, isEmpty);
@@ -509,7 +513,6 @@ void main() {
       final other = BackupRepository(local);
       final target = await other.restore(
         source,
-        _password,
         preview,
         keep,
         BackupCancellation(),
@@ -535,7 +538,6 @@ void main() {
       );
       final merged = await repaired.restore(
         source,
-        _password,
         secondPreview,
         keep,
         BackupCancellation(),

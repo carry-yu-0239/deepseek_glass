@@ -37,7 +37,7 @@ class _BackupSheetState extends State<BackupSheet> {
   BackupCancellation? _task;
   BackupStream? _source;
   BackupPreview? _preview;
-  String? _verifiedPassword, _status;
+  String? _status;
   bool _import = false;
   BackupMode _mode = BackupMode.merge;
   BackupConflict _conflict = BackupConflict.keepLocal;
@@ -47,7 +47,7 @@ class _BackupSheetState extends State<BackupSheet> {
     _task?.cancel();
     _password.dispose();
     _confirmation.dispose();
-    _verifiedPassword = null;
+    _preview?.unlock.dispose();
     super.dispose();
   }
 
@@ -167,20 +167,20 @@ class _BackupSheetState extends State<BackupSheet> {
       }
       await widget.prepare();
       final preview = await widget.repository.inspect(source, password, task);
+      if (!mounted) {
+        preview.unlock.dispose();
+        throw const BackupCancelled();
+      }
       _source = source;
       _preview = preview;
-      _verifiedPassword = password;
       _password.clear();
       _status = '备份校验通过';
     });
   }
 
   Future<void> _restore() async {
-    final source = _source, preview = _preview, password = _verifiedPassword;
-    if (source == null ||
-        preview == null ||
-        password == null ||
-        _sections.isEmpty) {
+    final source = _source, preview = _preview;
+    if (source == null || preview == null || _sections.isEmpty) {
       return;
     }
     if (_mode == BackupMode.replace) {
@@ -230,14 +230,13 @@ class _BackupSheetState extends State<BackupSheet> {
       if (accepted != true || !mounted) return;
     }
     await _run('正在恢复所选数据…', (task) async {
-      final result = await widget.repository.restore(
-        source,
-        password,
-        preview,
-        (sections: Set.of(_sections), mode: _mode, conflict: _conflict),
-        task,
-      );
-      _verifiedPassword = null;
+      final result = await widget.repository.restore(source, preview, (
+        sections: Set.of(_sections),
+        mode: _mode,
+        conflict: _conflict,
+      ), task);
+      preview.unlock.dispose();
+      _preview = null;
       if (mounted) Navigator.pop<StorageProfile>(context, result);
     });
   }
@@ -292,9 +291,9 @@ class _BackupSheetState extends State<BackupSheet> {
                   if (busy) return;
                   setState(() {
                     _import = item;
+                    _preview?.unlock.dispose();
                     _preview = null;
                     _source = null;
-                    _verifiedPassword = null;
                     _status = null;
                     _password.clear();
                     _confirmation.clear();

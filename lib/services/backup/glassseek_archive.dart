@@ -22,6 +22,16 @@ class BackupCancellation {
   }
 }
 
+/// An in-memory unlock for the exact authenticated archive header.
+class BackupUnlock {
+  BackupUnlock._(this._key, this._header);
+
+  final SecretKey _key;
+  final Uint8List _header;
+
+  void dispose() => _key.destroy();
+}
+
 class BackupArchive {
   static const formatVersion = 1;
   static const maxMetadata = 64 * 1024 * 1024;
@@ -38,7 +48,10 @@ class BackupArchive {
     if (bytes.isEmpty || bytes.length > 1024) {
       throw const FormatException('Invalid backup password length');
     }
-    return SecretKey(await compute(_derive, (bytes, salt)));
+    return SecretKeyData(
+      await compute(_derive, (bytes, salt)),
+      overwriteWhenDestroyed: true,
+    );
   }
 
   static Future<List<int>> _derive((List<int>, List<int>) input) async {
@@ -89,48 +102,61 @@ class BackupArchive {
     final random = Random.secure();
     final salt = List<int>.generate(16, (_) => random.nextInt(256));
     final header = [..._magic, formatVersion, ...salt];
-    final cipher = _Frames(await _key(password, salt), header);
-    cancellation.check();
-    yield header;
-    yield await cipher.seal(_int(metadata.length));
-    for (var at = 0; at < metadata.length; at += _block) {
+    final key = await _key(password, salt);
+    final cipher = _Frames(key, header);
+    try {
       cancellation.check();
-      yield await cipher.seal(
-        metadata.sublist(at, min(at + _block, metadata.length)),
-      );
-    }
-    for (final MapEntry(key: id, value: size) in sizes.entries) {
-      final source = _Bytes(assets[id]!());
-      final digest = Sha256().newHashSink();
-      try {
-        for (var at = 0; at < size; at += _block) {
-          cancellation.check();
-          final bytes = await source.read(min(_block, size - at));
-          digest.add(bytes);
-          yield await cipher.seal(bytes);
-        }
-        if (!await source.done) throw const FormatException('File grew');
-      } finally {
-        await source.close();
+      yield header;
+      yield await cipher.seal(_int(metadata.length));
+      for (var at = 0; at < metadata.length; at += _block) {
+        cancellation.check();
+        yield await cipher.seal(
+          metadata.sublist(at, min(at + _block, metadata.length)),
+        );
       }
-      digest.close();
-      yield await cipher.seal((await digest.hash()).bytes);
+      for (final MapEntry(key: id, value: size) in sizes.entries) {
+        final source = _Bytes(assets[id]!());
+        final digest = Sha256().newHashSink();
+        try {
+          for (var at = 0; at < size; at += _block) {
+            cancellation.check();
+            final bytes = await source.read(min(_block, size - at));
+            digest.add(bytes);
+            yield await cipher.seal(bytes);
+          }
+          if (!await source.done) throw const FormatException('File grew');
+        } finally {
+          await source.close();
+        }
+        digest.close();
+        yield await cipher.seal((await digest.hash()).bytes);
+      }
+      cancellation.check();
+      yield await cipher.seal(const [0]);
+    } finally {
+      key.destroy();
     }
-    cancellation.check();
-    yield await cipher.seal(const [0]);
   }
 
-  static Future<({Map<String, dynamic> manifest, String fingerprint})> decode({
+  static Future<
+    ({Map<String, dynamic> manifest, String fingerprint, BackupUnlock unlock})
+  >
+  decode({
     required BackupStream source,
-    required String password,
+    String? password,
+    BackupUnlock? unlock,
     required BackupCancellation cancellation,
     void Function(Map<String, dynamic>)? validate,
     BackupAssetReader? readAsset,
     String? expectedFingerprint,
   }) async {
     cancellation.check();
+    if ((password == null) == (unlock == null)) {
+      throw ArgumentError('Provide one backup unlock method');
+    }
     final incoming = _Bytes(source());
     final fingerprint = Sha256().newHashSink();
+    BackupUnlock? derived;
     try {
       final header = await incoming.read(_headerSize);
       if (!listEquals(header.sublist(0, _magic.length), _magic)) {
@@ -139,7 +165,16 @@ class BackupArchive {
       if (header[_magic.length] != formatVersion) {
         throw const FormatException('Unsupported GlassSeek backup version');
       }
-      final cipher = _Frames(await _key(password, header.sublist(10)), header);
+      if (unlock != null && !listEquals(header, unlock._header)) {
+        throw const FormatException('Backup changed after preview');
+      }
+      final access =
+          unlock ??
+          (derived = BackupUnlock._(
+            await _key(password!, header.sublist(10)),
+            header,
+          ));
+      final cipher = _Frames(access._key, header);
       Future<Uint8List> read(int size) async {
         cancellation.check();
         return cipher.open(await incoming.read(size + _tag));
@@ -191,7 +226,10 @@ class BackupArchive {
       if (expectedFingerprint != null && hash != expectedFingerprint) {
         throw const FormatException('Backup changed after preview');
       }
-      return (manifest: manifest, fingerprint: hash);
+      return (manifest: manifest, fingerprint: hash, unlock: access);
+    } catch (_) {
+      derived?.dispose();
+      rethrow;
     } finally {
       await incoming.close();
     }

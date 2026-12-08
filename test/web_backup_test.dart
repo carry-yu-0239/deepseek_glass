@@ -56,7 +56,7 @@ void main() {
         password,
         BackupCancellation(),
       );
-      final restored = await backup.restore(source, password, preview, (
+      final restored = await backup.restore(source, preview, (
         sections: BackupSection.values.toSet(),
         mode: BackupMode.replace,
         conflict: BackupConflict.useBackup,
