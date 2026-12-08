@@ -53,23 +53,34 @@ declared="$(awk '/^version:[[:space:]]/ {print $2}' pubspec.yaml | tr -d '\r')"
 [[ "$version" == "${declared%+*}" && "$code" == "${declared##*+}" ]] ||
   fail "APK version $version+$code differs from pubspec version $declared"
 
-# Verified certificate fingerprints of both published upgrade baselines.
+# Verified public certificate fingerprints. v0.3.4 is the current
+# upgrade baseline for v0.3.5; older comparisons are informational.
+baseline_034=a4f981f9ada08c96c97f55db3f5d2a6da18163d5ab5fa7ae32c4b26e1b07c08e
 baseline_020=086e9a51da31973832a70ce6ed30587e5322f979a62acc33482c94dfc8c82f14
 baseline_033=644bdef032e673948218dbba5f80085dd4175dd979cba4469fb5c7d66695adac
 match_020=no
+match_034=no
 match_033=no
 if [[ "$fingerprints" == "$baseline_020" ]]; then match_020=yes; fi
 if [[ "$fingerprints" == "$baseline_033" ]]; then match_033=yes; fi
-if [[ "$match_033" == no && "$match_020" == no ]]; then
-  review='与 v0.3.3 和 v0.2.0 签名不同，无法直接覆盖安装。旧版有本地数据时请勿卸载。'
+if [[ "$fingerprints" == "$baseline_034" ]]; then match_034=yes; fi
+upgrade_match=no
+if [[ "$match_034" == yes && "$code" -gt 18 ]]; then
+  upgrade_match=yes
+  review='与 v0.3.4 签名一致且版本号递增，尚未进行真机覆盖安装与数据迁移验证。'
 else
-  review='签名对照见 SIGNING.txt；未验证覆盖安装和数据迁移。旧版有本地数据时请勿卸载。'
+  review='仅供新装，无法覆盖安装 v0.3.4。旧版有本地数据时请勿卸载。'
+fi
+if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+  printf 'upgrade_signer_match=%s\n' "$upgrade_match" >> "$GITHUB_OUTPUT"
 fi
 
 report="$(dirname "$apk")/SIGNING.txt"
 {
   printf 'package=%s\nversionCode=%s\nversionName=%s\n' "$name" "$code" "$version"
   printf 'certificate_sha256=%s\n' "$fingerprints"
+  printf 'v0.3.4_certificate_sha256=%s\ncertificate_matches_v0.3.4=%s\n' "$baseline_034" "$match_034"
+  printf 'upgrade_signer_match=%s\n' "$upgrade_match"
   printf 'v0.3.3_certificate_sha256=%s\ncertificate_matches_v0.3.3=%s\n' "$baseline_033" "$match_033"
   printf 'v0.2.0_certificate_sha256=%s\ncertificate_matches_v0.2.0=%s\n' "$baseline_020" "$match_020"
 } | tee "$report"
@@ -83,11 +94,10 @@ if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
 fi
 
 {
-  printf '### 安装\n\n**仅供新装，未完成安卓真机验收。**\n\n%s\n\n' "$review"
+  printf '### 安装\n\n%s\n\n' "$review"
   printf '### 本版更新\n\n'
   printf '%s\n' \
-    '- 整理回复下方的操作区，常用操作就地保留，其余收进菜单。' \
-    '- 修复重复创建空白对话，不影响已有对话与草稿。' \
-    '- 调整历史选中样式，统一对话与历史菜单的图标。' \
-    '- 对话参数集中到分段控制和档位滑杆，保留继承与手动覆盖。'
+    '- 重构生成任务、课堂录音、请求证据、会话持久化与自适应页面骨架。' \
+    '- 保留原功能、界面和本地数据格式。Android 真机交互尚未验收。' \
+    '- 详见 [架构与验证报告](https://github.com/carry-yu-0239/deepseek_glass/blob/v0.3.5/docs/architecture-v0.3.5.md)。'
 } > "$(dirname "$apk")/RELEASE_BODY.md"

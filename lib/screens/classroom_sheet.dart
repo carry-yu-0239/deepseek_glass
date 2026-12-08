@@ -5,13 +5,14 @@ import 'package:flutter/widgets.dart';
 import 'package:prism_ui/icons/icons.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
+import '../models/classroom.dart' show ClassroomPhase;
 import '../models/draft_snapshot.dart';
 import '../ui/glass_chip.dart';
 import '../ui/glass_controls.dart';
 import '../ui/glass_segments.dart';
 import '../ui/prism_motion.dart';
 
-enum ClassroomPhase { idle, starting, recording, paused, stopping }
+export '../models/classroom.dart' show ClassroomPhase;
 
 class ClassroomSnippet {
   const ClassroomSnippet({

@@ -10,6 +10,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      fresh_install_only:
+        description: "Explicitly publish a fresh-install-only APK (no upgrade from the current release)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -88,8 +93,11 @@ jobs:
       - name: Install Flutter dependencies
         run: flutter pub get
 
+      - name: Check Dart formatting
+        run: dart format --output=none --set-exit-if-changed lib test
+
       - name: Analyze application
-        run: flutter analyze --no-fatal-infos --no-fatal-warnings
+        run: flutter analyze --no-fatal-infos
 
       - name: Run all application tests
         run: flutter test
@@ -98,6 +106,7 @@ jobs:
         run: flutter build apk --release
 
       - name: Verify APK identity and signature
+        id: signing
         run: bash tool/verify_android_artifact.sh build/app/outputs/flutter-apk/app-release.apk
 
       - name: Generate SHA256 checksum
@@ -117,11 +126,30 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
-      - name: Publish GitHub Release
+      - name: Gate release publication
+        id: publish
         if: steps.release.outputs.tag != ''
+        shell: bash
+        env:
+          UPGRADE_SIGNER_MATCH: ${{ steps.signing.outputs.upgrade_signer_match }}
+          APPROVED_FRESH_INSTALL: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.fresh_install_only }}
+          # One-time owner-approved fresh install, on the reviewed baseline only.
+          APPROVED_V035_FRESH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == 'f0174bf44fbabea1c41afaf2652c77fa661e8e42' && steps.release.outputs.tag == 'v0.3.5' }}
+        run: |
+          if [[ "$APPROVED_V035_FRESH" == true ]]; then
+            echo "fresh_only=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "$UPGRADE_SIGNER_MATCH" == yes || "$APPROVED_FRESH_INSTALL" == true || "$APPROVED_V035_FRESH" == true ]]; then
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::APK cannot update the current published release. Artifact retained; release publication skipped."
+          fi
+
+      - name: Publish GitHub Release
+        if: steps.publish.outputs.allowed == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          name: GlassSeek ${{ steps.release.outputs.tag }}
+          name: GlassSeek ${{ steps.release.outputs.tag }}${{ steps.publish.outputs.fresh_only == 'true' && '（仅供新装）' || '' }}
           tag_name: ${{ steps.release.outputs.tag }}
           target_commitish: ${{ github.sha }}
           generate_release_notes: true

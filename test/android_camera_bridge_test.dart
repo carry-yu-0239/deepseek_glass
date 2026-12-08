@@ -23,7 +23,8 @@ void main() {
         expect(call.method, 'capturePhoto');
         return {
           'name': 'IMG_20261205_103300.jpg',
-          'path': '/data/user/0/com.carryyu.glassseek.deepseek_glass/cache/glassseek-camera/photo-1.jpg',
+          'path':
+              '/data/user/0/com.carryyu.glassseek.deepseek_glass/cache/glassseek-camera/photo-1.jpg',
           'size': 685622,
         };
       });
