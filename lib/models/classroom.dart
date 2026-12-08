@@ -1,6 +1,8 @@
 import 'classroom_audio_job.dart';
 import 'document_location.dart';
 
+enum ClassroomPhase { idle, starting, recording, paused, stopping }
+
 enum ClassroomTimePrecision {
   legacyInterpolated('legacy_interpolated'),
   capturedChunk('captured_chunk');
