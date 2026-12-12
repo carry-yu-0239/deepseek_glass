@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
+import '../models/classroom_turn_manifest.dart';
 import '../api/deepseek_client.dart';
 import '../services/study.dart';
 import '../services/study_practice.dart';
@@ -15,8 +16,14 @@ class StudySheet extends StatefulWidget {
     this.focus,
     this.selection,
     this.reply,
+    this.startReview = false,
+    this.recent = const [],
+    this.sent,
   });
   final StudyCourse course;
+  final bool startReview;
+  final List<String> recent;
+  final ClassroomTurnManifest? sent;
   final StudyHit? focus;
   final String? selection, reply;
   final DeepSeekClient Function() client;
@@ -32,9 +39,12 @@ class _StudySheetState extends State<StudySheet> {
   );
   final abort = Completer<void>();
   List<StudyHit> hits = [];
+  Set<String> sentKeys = {};
   String question = '', answer = '', notice = '';
   bool busy = false;
-  late final store = StudyMap(course.project.id);
+  late final store = course.project == null
+      ? StudyMap.lesson(course.owner.id)
+      : StudyMap(course.project!.id);
   List<StudyNote> notes = [];
   (int, String)? expanded;
   bool reviewing = false;
@@ -138,7 +148,20 @@ class _StudySheetState extends State<StudySheet> {
     final saved = course.savedAnswers();
     return [
       Text('复习地图', style: title),
-      if (notes.isEmpty) const Text('在检索结果中标记疑问，或从资料库加入收藏的聊天答案。'),
+      if (notes.isEmpty) const Text('还没有保存的问题。可从回答下方存入复习。'),
+      if (widget.recent.isNotEmpty) ...[
+        const SizedBox(height: 12),
+        Text('本节提问 · 点选回顾相关原文', style: title),
+        for (final q in widget.recent)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: button(clipStudy(q, 52), () {
+              input.text = clipStudy(q, 240);
+              setState(() => reviewing = false);
+              search();
+            }),
+          ),
+      ],
       for (final (i, n) in notes.indexed) ...[
         const SizedBox(height: 16),
         Text(n.title, style: title),
@@ -199,7 +222,9 @@ class _StudySheetState extends State<StudySheet> {
   @override
   void initState() {
     super.initState();
-    if (widget.focus != null || fromChat) {
+    if (widget.startReview) {
+      review();
+    } else if (widget.focus != null || fromChat) {
       search();
     } else {
       resume();
@@ -239,7 +264,23 @@ class _StudySheetState extends State<StudySheet> {
       return;
     }
     hits = await course.search(question, widget.focus);
-    if (hits.isEmpty) notice = '课程证据不足，请补充课堂或资料';
+    if (widget.sent case final manifest?) {
+      final originals = course.passages(course.owner, course.frozen).toList();
+      final verified = <StudyHit>[];
+      for (final e in manifest.excerpts) {
+        final source = originals
+            .where((h) => h.id == e.range.snippetId && e.range.matches(h.raw))
+            .firstOrNull;
+        if (source != null && await course.resolve(source.key) != null) {
+          verified.add(
+            StudyHit(source.key, '[${source.id}] ${e.label}', e.range.text),
+          );
+        }
+      }
+      sentKeys = verified.map((h) => h.key).toSet();
+      hits = [...verified, ...hits.where((h) => !sentKeys.contains(h.key))];
+    }
+    if (hits.isEmpty) notice = '没有匹配的课程原文';
   });
   void ask() => run(() async {
     final key = widget.credential();
@@ -346,18 +387,30 @@ class _StudySheetState extends State<StudySheet> {
           )
         else if (!busy && hits.isNotEmpty)
           const Text('恢复至少一条引用后保存'),
-        if (!busy && hits.isEmpty) button('重新检索', search),
+        if (!busy && hits.isEmpty)
+          button(
+            '只存问题',
+            () => review(
+              StudyNote(
+                clipStudy(question, 52),
+                question.runes.length > 52 ? question : '',
+                {},
+              ),
+            ),
+          ),
       ],
     );
     final evidence = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text('课堂原文 · 本地匹配', style: title),
-        Text(
-          '点开查看原文。以下是按问题找到的相关内容。',
-          style: prism.AppTextStyle.footnote.of(context),
-        ),
+        if (sentKeys.isNotEmpty)
+          Text('本轮发送的原文', style: title)
+        else if (!busy)
+          const Text('没有可核验的本轮课堂原文'),
         for (final h in hits) ...[
+          if (h ==
+              hits.where((item) => !sentKeys.contains(item.key)).firstOrNull)
+            Text('现在找到的相关资料 · 本地匹配', style: title),
           const SizedBox(height: 12),
           sourceRow(
             h.label,
@@ -407,8 +460,8 @@ class _StudySheetState extends State<StudySheet> {
                   flex: 2,
                   child: Text(
                     fromChat
-                        ? course.project.name
-                        : '${course.project.name} · 学习工作台',
+                        ? (course.project?.name ?? '本节课')
+                        : '${(course.project?.name ?? '本节课')} · 学习工作台',
                     style: title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -429,7 +482,9 @@ class _StudySheetState extends State<StudySheet> {
                   flex: 3,
                   child: prism.TextButton(
                     onPressed: () => Navigator.pop(context),
-                    child: Text(fromChat ? '返回聊天' : '返回课堂'),
+                    child: Text(
+                      fromChat || widget.startReview ? '返回聊天' : '返回课堂',
+                    ),
                   ),
                 ),
               ],

@@ -533,6 +533,31 @@ class ClassroomContext {
         if (addCandidate(cue)) break;
       }
     }
+    // A file question need not repeat words from the file. Sample a bounded
+    // opening, middle and end only when lexical search missed the document.
+    final asksAboutFile = RegExp(
+      r'附件|课件|讲义|资料|文件|网页|文档|幻灯片|这(?:个|份|篇|里面).{0,6}(?:讲|写|说|内容|重点)|^(?:请|帮我)?(?:总结|概括|梳理)(?:一下)?[。！？?]*$|\b(?:html|pptx?|pdf|attachment|document|slides?)\b',
+      caseSensitive: false,
+    ).hasMatch(query);
+    if (asksAboutFile &&
+        exact.isEmpty &&
+        search.clockSeconds == null &&
+        search.intent == ClassroomQueryIntent.concept &&
+        documents.isNotEmpty &&
+        !RegExp(r'不要用|不用|忽略|不参考|不看').hasMatch(query) &&
+        !scored.any((m) => m.candidate.segment == null)) {
+      final named = documents.where(
+        (d) => query.toLowerCase().contains(d.name.toLowerCase()),
+      );
+      final targets = named.isNotEmpty ? named : documents.reversed;
+      final selected = targets.take(3).toList();
+      for (final doc in selected) {
+        final n = doc.chunks.length;
+        for (final i in (selected.length == 1 ? {0, n ~/ 2, n - 1} : {0})) {
+          if (byId[doc.citation(i)] case final part?) addCandidate(part);
+        }
+      }
+    }
     for (final match in scored) {
       if (chosen.length >= maxCount || remaining < 12) break;
       addCandidate(match.candidate);

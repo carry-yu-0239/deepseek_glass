@@ -53,7 +53,8 @@ declared="$(awk '/^version:[[:space:]]/ {print $2}' pubspec.yaml | tr -d '\r')"
 [[ "$version" == "${declared%+*}" && "$code" == "${declared##*+}" ]] ||
   fail "APK version $version+$code differs from pubspec version $declared"
 
-# Release v0.3.7 SIGNING.txt. Older comparisons are informational.
+# Release v0.3.8 SIGNING.txt. Older comparisons are informational.
+baseline_038=0ef310b88ab8a892b0856eaf90df8164634cfda2d73e6db65dcc23249ae7bed1
 baseline_037=ed8763a7109da84e6ecfd79ad7bbdf9952f33c598424382fa09155d1331cbd55
 baseline_035=d16324f869042ed9b2babaca08ae459cfa4a9b7b2fe001af3830ba007a93aff5
 baseline_034=a4f981f9ada08c96c97f55db3f5d2a6da18163d5ab5fa7ae32c4b26e1b07c08e
@@ -70,9 +71,11 @@ if [[ "$fingerprints" == "$baseline_035" ]]; then match_035=yes; fi
 upgrade_match=no
 match_037=no
 if [[ "$fingerprints" == "$baseline_037" ]]; then match_037=yes; fi
-if [[ "$match_037" == yes && "$code" -gt 21 ]]; then
+match_038=no
+if [[ "$fingerprints" == "$baseline_038" ]]; then match_038=yes; fi
+if [[ "$match_038" == yes && "$code" -gt 22 ]]; then
   upgrade_match=yes
-  review='与 v0.3.7 签名一致且版本号递增，尚未进行真机覆盖安装与数据迁移验证。'
+  review='与 v0.3.8 签名一致且版本号递增，尚未进行真机覆盖安装与数据迁移验证。'
 else
   review='仅供新装、不能覆盖升级、不要为安装而卸载旧版。'
 fi
@@ -84,6 +87,7 @@ report="$(dirname "$apk")/SIGNING.txt"
 {
   printf 'package=%s\nversionCode=%s\nversionName=%s\n' "$name" "$code" "$version"
   printf 'certificate_sha256=%s\n' "$fingerprints"
+  printf 'v0.3.8_certificate_sha256=%s\ncertificate_matches_v0.3.8=%s\n' "$baseline_038" "$match_038"
   printf 'v0.3.7_certificate_sha256=%s\ncertificate_matches_v0.3.7=%s\n' "$baseline_037" "$match_037"
   printf 'v0.3.5_certificate_sha256=%s\ncertificate_matches_v0.3.5=%s\n' "$baseline_035" "$match_035"
   printf 'v0.3.4_certificate_sha256=%s\ncertificate_matches_v0.3.4=%s\n' "$baseline_034" "$match_034"
@@ -104,6 +108,6 @@ fi
   printf '### 安装\n\n%s\n\n' "$review"
   printf '### 本版更新\n\n'
   printf '%s\n' \
-    '- 在项目回答下点「对照课堂 · 存复习」，跨课核对原句和课件页，收起后返回聊天。' \
-    '- 可移除引用、保存问题和来源到复习地图。检索、预览和保存均在本地进行。'
+    '- 从新对话进入课堂，本地读取 HTML 正文、预览课件，直接提问。' \
+    '- 从回答查看本轮资料并保存问题，在输入框旁点「课后复习」。无需创建项目。'
 } > "$(dirname "$apk")/RELEASE_BODY.md"

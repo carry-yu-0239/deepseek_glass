@@ -6,9 +6,11 @@ import 'dart:typed_data';
 import 'package:archive/archive.dart' show getCrc32;
 import 'package:cryptography/cryptography.dart';
 import 'package:file_picker/file_picker.dart';
-import 'package:flutter/foundation.dart' show compute;
+import 'package:flutter/foundation.dart' show compute, kIsWeb;
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:html/parser.dart' as html;
+import 'package:html/dom.dart' as dom;
 import 'package:uuid/uuid.dart';
 import 'package:xml/xml.dart';
 
@@ -90,9 +92,9 @@ class ClassroomStore {
   static final _safeCue = RegExp(r'^C[1-9][0-9]{0,8}$');
   static final _safeDocument = RegExp(r'^D[1-9][0-9]{0,8}$');
 
-  Future<T> _enqueue<T>(String room, Future<T> Function(File) action) async {
-    final path = await _path(room);
-    final key = path.absolute.path;
+  Future<T> _enqueue<T>(String room, Future<T> Function(File?) action) async {
+    final path = kIsWeb ? null : await _path(room);
+    final key = path?.absolute.path ?? _browserKey(room);
     final before = _roomWriters[key] ?? Future<void>.value();
     final run = before.then((_) => action(path));
     final fence = run.then<void>((_) {}, onError: (Object _, StackTrace _) {});
@@ -157,7 +159,14 @@ class ClassroomStore {
   Future<ClassroomSnapshot> read(String chatId) =>
       _enqueue(chatId, (file) async => (await _read(file, chatId)).snapshot);
 
-  Future<_ClassroomRead> _read(File source, String chatId) async {
+  String _browserKey(String room) => 'glassseek.lesson.v1.$room';
+
+  Future<_ClassroomRead> _read(File? source, String chatId) async {
+    if (source == null) {
+      final data = await _secure.read(key: _browserKey(chatId));
+      if (data == null) return const _ClassroomRead(ClassroomSnapshot());
+      return _ClassroomRead(_decodeSnapshot(jsonDecode(data)));
+    }
     if (!await source.exists()) {
       // A crash before the first manifest swap (or just after deleting a
       // room) can leave encrypted objects that nobody can read. The scoped
@@ -469,13 +478,13 @@ class ClassroomStore {
           );
         }
         if (blocks.isEmpty) {
-          throw const ClassroomException('PDF 没有可提取文字；扫描版请先 OCR');
+          throw const ClassroomException('PDF 没有可提取文字，当前不支持扫描图片 OCR');
         }
         extracted = _DocumentExtraction(blocks, unavailablePages: blanks);
       } else if (readLegacy != null) {
         final text = await readLegacy(source);
         if (text.trim().isEmpty) {
-          throw const ClassroomException('PDF 没有可提取文字；扫描版请先 OCR');
+          throw const ClassroomException('PDF 没有可提取文字，当前不支持扫描图片 OCR');
         }
         extracted = _DocumentExtraction([
           _RawBlock(text, const DocumentLocation()),
@@ -604,6 +613,7 @@ class ClassroomStore {
       });
 
   Future<void> delete(String chatId) => _enqueue(chatId, (target) async {
+    if (target == null) return _secure.delete(key: _browserKey(chatId));
     _readCache.remove(target.path);
     if (await target.exists()) await target.delete();
     final objects = _recordsFor(target);
@@ -730,9 +740,7 @@ Future<_DocumentExtraction> _extractDocument((String, Uint8List) input) async {
     bytes,
   ).replaceAll('\r\n', '\n').replaceAll('\r', '\n');
   if (ext == 'html' || ext == 'htm') {
-    return _DocumentExtraction([
-      _RawBlock(_htmlText(raw), const DocumentLocation()),
-    ]);
+    return _htmlBody(raw);
   }
   if (ext == 'srt' || ext == 'vtt') {
     final blocks = <_RawBlock>[];
@@ -894,47 +902,84 @@ String _decodeText(Uint8List bytes) {
   return result;
 }
 
-String _htmlText(String raw) {
-  final stripped = raw
-      .replaceAll(RegExp(r'<!--[\s\S]*?-->'), '')
-      .replaceAll(
-        RegExp(
-          r'<(script|style|noscript)\b[^>]*>[\s\S]*?</\1\s*>',
-          caseSensitive: false,
-        ),
-        '',
-      )
-      .replaceAll(
-        RegExp(r'</?(?:p|div|li|h[1-6]|tr|br)\b[^>]*>', caseSensitive: false),
-        '\n',
-      )
-      .replaceAll(RegExp(r'<[^>]*>'), '');
-  return stripped.replaceAllMapped(
-    RegExp(r'&(amp|lt|gt|quot|apos|nbsp|#[0-9]+|#x[0-9a-fA-F]+);'),
-    (match) {
-      final key = match.group(1)!;
-      final known = const {
-        'amp': '&',
-        'lt': '<',
-        'gt': '>',
-        'quot': '"',
-        'apos': "'",
-        'nbsp': ' ',
-      }[key];
-      if (known != null) return known;
-      final hex = key.startsWith('#x');
-      final value = int.tryParse(
-        key.substring(hex ? 2 : 1),
-        radix: hex ? 16 : 10,
-      );
-      if (value == null ||
-          value <= 0 ||
-          value > 0x10ffff ||
-          (value >= 0xd800 && value <= 0xdfff))
-        return '';
-      return String.fromCharCode(value);
-    },
+// Pure Dart HTML5 parser. Never mounts nodes, runs scripts or loads resources.
+_DocumentExtraction _htmlBody(String raw) {
+  final page = html.parse(raw);
+  final out = StringBuffer();
+  final dynamicPage = page.querySelector('script,canvas,iframe') != null;
+  const ignored = {
+    'script',
+    'style',
+    'template',
+    'noscript',
+    'iframe',
+    'canvas',
+    'title',
+    'head',
+    'object',
+    'svg',
+  };
+  const blocks = {
+    'p',
+    'div',
+    'li',
+    'h1',
+    'h2',
+    'h3',
+    'h4',
+    'h5',
+    'h6',
+    'article',
+    'section',
+    'tr',
+    'br',
+    'pre',
+    'hr',
+    'blockquote',
+    'main',
+  };
+  final invisible = RegExp(
+    r'(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!important)?\s*(?:;|$)',
+    caseSensitive: false,
   );
+  void visit(dom.Node node, int depth) {
+    if (depth > 180) throw const ClassroomException('网页嵌套过深，无法安全提取正文');
+    if (node is dom.Text) {
+      out.write(node.data);
+      return;
+    }
+    if (node is! dom.Element) return;
+    final tag = node.localName;
+    if (ignored.contains(tag) ||
+        node.attributes.containsKey('hidden') ||
+        invisible.hasMatch(node.attributes['style'] ?? ''))
+      return;
+    if (blocks.contains(tag)) out.writeln();
+    for (final child in node.nodes) {
+      visit(child, depth + 1);
+    }
+    if (blocks.contains(tag)) out.writeln();
+    if (tag == 'td' || tag == 'th') out.write(' ');
+  }
+
+  if (page.body case final body?) visit(body, 0);
+  final text = out
+      .toString()
+      .replaceAll(RegExp(r'\n(?:[ \t]*\n)+'), '\n')
+      .trim();
+  if (text.isEmpty)
+    throw ClassroomException(
+      dynamicPage ? '没有静态正文，课堂不会运行脚本或加载嵌入页面' : '网页没有可提取的正文，未识别图片文字',
+    );
+  return _DocumentExtraction([
+    _RawBlock(
+      text,
+      DocumentLocation(
+        kind: dynamicPage ? 'html-static' : 'html',
+        heading: '网页正文节选',
+      ),
+    ),
+  ]);
 }
 
 Future<_DocumentExtraction> _extractOffice(
