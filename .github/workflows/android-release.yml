@@ -166,12 +166,21 @@ jobs:
           if [[ ! -s "$sdk/system-images/android-30/default/x86_64/package.xml" ]]; then
             timeout --kill-after=10s 360s "$sdkmanager" "$image" < "$answers"
           fi
-          phase='AVD creation and boot'
+          export ANDROID_USER_HOME="$RUNNER_TEMP/glassseek-android-home"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avd=glassseek_smoke_039
+          phase='AVD creation'
           echo "[$(date -u +%T)] $phase"
-          printf 'no\n' | timeout --kill-after=5s 45s "$sdk/cmdline-tools/latest/bin/avdmanager" create avd --force --name GlassSeekSmoke039 --package "$image"
+          printf 'no\n' | timeout --kill-after=5s 45s "$sdk/cmdline-tools/latest/bin/avdmanager" create avd --force --name "$avd" --package "$image" --path "$ANDROID_AVD_HOME/$avd.avd"
+          test -s "$ANDROID_AVD_HOME/$avd.ini"
+          timeout 15 "$sdk/emulator/emulator" -list-avds | grep -Fx "$avd"
+          phase='Emulator boot'
+          echo "[$(date -u +%T)] $phase"
           export ANDROID_SERIAL=emulator-5554
           timeout 15 adb start-server
-          "$sdk/emulator/emulator" -avd GlassSeekSmoke039 -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -feature -Vulkan </dev/null > "$log" 2>&1 &
+          "$sdk/emulator/emulator" -avd "$avd" -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -feature -Vulkan </dev/null > "$log" 2>&1 &
           emu_pid=$!
           deadline=$((SECONDS + 240))
           while [[ "$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" != 1 ]]; do
