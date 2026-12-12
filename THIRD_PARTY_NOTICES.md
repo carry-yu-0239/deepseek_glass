@@ -27,3 +27,7 @@ adapted from [DeepSeek Chat Demo](https://github.com/deepseek-ai/chat-demo)
 - License: [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0).
 - GlassSeek uses it to read the text layer of local Android PDFs. The optional
   JPX image decoder is not distributed with GlassSeek.
+
+## HTML parsing
+
+Dart [html](https://pub.dev/packages/html) 0.15.8 and [csslib](https://pub.dev/packages/csslib) 1.0.2 are covered by [html.txt](licenses/html.txt) and [csslib.txt](licenses/csslib.txt).

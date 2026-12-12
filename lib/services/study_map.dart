@@ -36,6 +36,7 @@ class StudyNote {
 /// Separate encrypted local notes. Never write through chat or classroom codecs.
 class StudyMap {
   StudyMap(String project) : key = 'study.v1.$project';
+  StudyMap.lesson(String session) : key = 'study.lesson.v1.$session';
   final String key;
   static const secure = FlutterSecureStorage();
   Future<List<StudyNote>> load() async => [

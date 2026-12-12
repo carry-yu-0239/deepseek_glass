@@ -300,6 +300,7 @@ Future<void> showClassroom(
   List<ClassroomQuote> initialQuotes = const [],
 }) => prism.showFormSheet<void>(
   context: context,
+  props: const prism.SheetProps(detents: [.87]),
   builder: (_) => ClassroomSheet(
     state: state,
     onStart: onStart,
@@ -346,7 +347,12 @@ class ClassroomSheet extends StatefulWidget {
 enum _ClassroomSection { transcript, files }
 
 class _ClassroomSheetState extends State<ClassroomSheet> {
-  _ClassroomSection _section = _ClassroomSection.transcript;
+  late _ClassroomSection _section =
+      widget.state.value.files.isNotEmpty &&
+          widget.state.value.snippets.isEmpty &&
+          widget.state.value.phase == ClassroomPhase.idle
+      ? _ClassroomSection.files
+      : _ClassroomSection.transcript;
   bool _recordPending = false, _filesPending = false;
   late final _quotes = widget.initialQuotes.toList();
   String? _actionError;
@@ -441,7 +447,7 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
               state.phase == ClassroomPhase.stopping;
           final resumable = state.phase == ClassroomPhase.paused;
           final phaseLabel = switch (state.phase) {
-            ClassroomPhase.idle => state.modeEnabled ? '待开始' : '课堂预览',
+            ClassroomPhase.idle => state.modeEnabled ? '分段转写' : '准备上课',
             ClassroomPhase.starting => '正在启动',
             ClassroomPhase.recording => '正在转写',
             ClassroomPhase.paused => '已暂停',
@@ -491,7 +497,14 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                           glass: prism.LiquidGlassStyle.pill(scheme),
                           onTap: intermediate
                               ? null
-                              : () => _perform(widget.onStop, error: '无法停止转写'),
+                              : () => _perform(() async {
+                                  await widget.onStop();
+                                  if (mounted)
+                                    setState(
+                                      () => _section =
+                                          _ClassroomSection.transcript,
+                                    );
+                                }, error: '无法停止转写'),
                         ),
                       if (focusId == null &&
                           inspected == null &&
@@ -547,233 +560,301 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                             canQuote: state.modeEnabled,
                           ),
                       ] else ...[
-                        if (widget.onStudy != null && state.modeEnabled)
-                          SliverToBoxAdapter(
-                            child: Wrap(
-                              alignment: WrapAlignment.center,
-                              children: [
-                                prism.TextButton(
-                                  onPressed: () => widget.onStudy!(null, null),
-                                  child: const Text('学习工作台'),
-                                ),
-                                if (state.snippets.isNotEmpty)
-                                  prism.TextButton(
-                                    onPressed: () => widget.onStudy!(
-                                      state.snippets.last,
-                                      null,
-                                    ),
-                                    child: const Text('刚才这段没听懂'),
-                                  ),
-                              ],
+                        if (state.modeEnabled ||
+                            state.files.isNotEmpty ||
+                            state.snippets.isNotEmpty) ...[
+                          SliverPadding(
+                            padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                            sliver: SliverToBoxAdapter(
+                              child: GlassChoices<_ClassroomSection>(
+                                choices: const [
+                                  (_ClassroomSection.transcript, '课堂转写'),
+                                  (_ClassroomSection.files, '课堂资料'),
+                                ],
+                                value: _section,
+                                onChanged: (section) =>
+                                    setState(() => _section = section),
+                              ),
                             ),
                           ),
-                        SliverPadding(
-                          padding: const EdgeInsets.fromLTRB(16, 3, 16, 12),
-                          sliver: SliverToBoxAdapter(
-                            child: _Surface(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      if (intermediate)
-                                        const prism.ActivityIndicator(size: 14)
-                                      else
-                                        Semantics(
-                                          excludeSemantics: true,
-                                          child: DecoratedBox(
-                                            decoration: BoxDecoration(
-                                              color: active
-                                                  ? scheme.primary
-                                                  : scheme.outline.withValues(
-                                                      alpha: .7,
-                                                    ),
-                                              shape: BoxShape.circle,
+                        ],
+                        if (!state.modeEnabled ||
+                            _section == _ClassroomSection.transcript ||
+                            state.pinnedEvidence)
+                          SliverPadding(
+                            padding: const EdgeInsets.fromLTRB(16, 3, 16, 12),
+                            sliver: SliverToBoxAdapter(
+                              child: _Surface(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        if (intermediate)
+                                          const prism.ActivityIndicator(
+                                            size: 14,
+                                          )
+                                        else
+                                          Semantics(
+                                            excludeSemantics: true,
+                                            child: DecoratedBox(
+                                              decoration: BoxDecoration(
+                                                color: active
+                                                    ? scheme.primary
+                                                    : scheme.outline.withValues(
+                                                        alpha: .7,
+                                                      ),
+                                                shape: BoxShape.circle,
+                                              ),
+                                              child: const SizedBox.square(
+                                                dimension: 8,
+                                              ),
                                             ),
-                                            child: const SizedBox.square(
-                                              dimension: 8,
+                                          ),
+                                        const SizedBox(width: 9),
+                                        Expanded(
+                                          child: Semantics(
+                                            liveRegion: true,
+                                            child: Text(
+                                              phaseLabel,
+                                              style: prism.AppTextStyle.headline
+                                                  .of(context),
                                             ),
                                           ),
                                         ),
-                                      const SizedBox(width: 9),
-                                      Expanded(
-                                        child: Semantics(
-                                          liveRegion: true,
+                                      ],
+                                    ),
+                                    if (!state.modeEnabled &&
+                                        widget.onEnter != null) ...[
+                                      const SizedBox(height: 8),
+                                      const Text(
+                                        '课件在本地提取文字。提问时按需发送相关片段。麦克风默认关闭。',
+                                      ),
+                                      const SizedBox(height: 12),
+                                      if (state.canEditFiles)
+                                        prism.FilledButton(
+                                          onPressed:
+                                              intermediate || _filesPending
+                                              ? null
+                                              : () => _perform(
+                                                  () async {
+                                                    await widget.onEnter!();
+                                                    if (!mounted ||
+                                                        !widget
+                                                            .state
+                                                            .value
+                                                            .modeEnabled)
+                                                      return;
+                                                    setState(
+                                                      () => _section =
+                                                          _ClassroomSection
+                                                              .files,
+                                                    );
+                                                    await widget.onAddFiles();
+                                                  },
+                                                  error: '无法添加课件',
+                                                  files: true,
+                                                ),
+                                          child: const Text('开启课堂并加课件'),
+                                        ),
+                                      ElasticControl(
+                                        child: prism.TextButton(
+                                          key: const ValueKey(
+                                            'classroom-enable',
+                                          ),
+                                          onPressed: intermediate
+                                              ? null
+                                              : () => _perform(
+                                                  widget.onEnter!,
+                                                  error: '无法启用课堂模式',
+                                                ),
                                           child: Text(
-                                            phaseLabel,
-                                            style: prism.AppTextStyle.headline
-                                                .of(context),
+                                            state.files.isEmpty
+                                                ? '直接上课'
+                                                : '继续这节课',
                                           ),
                                         ),
                                       ),
                                     ],
-                                  ),
-                                  if (state.storageBytes case final used?
-                                      when state.storageCapBytes != null) ...[
-                                    const SizedBox(height: 6),
-                                    Text(
-                                      '存储 ${(used / 1048576).toStringAsFixed(2)} / '
-                                      '${(state.storageCapBytes! / 1048576).toStringAsFixed(0)} MiB',
-                                      style: prism.AppTextStyle.caption1.of(
-                                        context,
-                                      ),
-                                    ),
-                                  ],
-                                  if (!state.modeEnabled &&
-                                      widget.onEnter != null) ...[
-                                    const SizedBox(height: 10),
-                                    ElasticControl(
-                                      child: prism.FilledButton(
-                                        key: const ValueKey('classroom-enable'),
-                                        onPressed: intermediate
-                                            ? null
-                                            : () => _perform(
-                                                widget.onEnter!,
-                                                error: '无法启用课堂模式',
-                                              ),
-                                        child: const Text('启用课堂模式'),
-                                      ),
-                                    ),
-                                  ],
-                                  if (state.pinnedEvidence &&
-                                      widget.onJoinLive != null) ...[
-                                    const SizedBox(height: 10),
-                                    ElasticControl(
-                                      child: prism.TextButton(
-                                        key: const ValueKey(
-                                          'classroom-join-live',
-                                        ),
-                                        onPressed:
-                                            !state.canJoinLive || intermediate
-                                            ? null
-                                            : () => _perform(
-                                                widget.onJoinLive!,
-                                                error: '无法关联课堂',
-                                              ),
-                                        child: const Text('关联当前课堂进度'),
-                                      ),
-                                    ),
-                                  ],
-                                  if (state.modeEnabled &&
-                                      !state.pinnedEvidence &&
-                                      state.phase == ClassroomPhase.idle) ...[
-                                    const SizedBox(height: 8),
-                                    Text(
-                                      '音频片段将发送至 DeepSeek 进行转写。',
-                                      style: prism.AppTextStyle.footnote
-                                          .of(context)
-                                          .copyWith(
-                                            color: scheme.onSurfaceVariant,
+                                    if (state.pinnedEvidence &&
+                                        widget.onJoinLive != null) ...[
+                                      const SizedBox(height: 10),
+                                      ElasticControl(
+                                        child: prism.TextButton(
+                                          key: const ValueKey(
+                                            'classroom-join-live',
                                           ),
-                                    ),
-                                  ],
-                                  if (state.modeEnabled &&
-                                      !state.pinnedEvidence &&
-                                      (state.phase == ClassroomPhase.idle ||
-                                          resumable)) ...[
-                                    const SizedBox(height: 10),
-                                    ElasticControl(
-                                      enabled: state.canStart && !intermediate,
-                                      child: prism.FilledButton(
-                                        key: const ValueKey('classroom-start'),
-                                        onPressed:
-                                            !state.canStart || intermediate
-                                            ? null
-                                            : () => _perform(
-                                                widget.onStart,
-                                                error: '无法启动转写',
-                                              ),
-                                        child: Text(
-                                          resumable ? '继续转写' : '同意并开始转写',
+                                          onPressed:
+                                              !state.canJoinLive || intermediate
+                                              ? null
+                                              : () => _perform(
+                                                  widget.onJoinLive!,
+                                                  error: '无法关联课堂',
+                                                ),
+                                          child: const Text('关联当前课堂进度'),
                                         ),
                                       ),
-                                    ),
-                                  ],
-                                  if (state.latestReadyAt case final latest?)
-                                    Padding(
-                                      padding: const EdgeInsets.only(top: 8),
-                                      child: Text(
-                                        '最新转写 ${_coverageClock(latest.toLocal())}',
+                                    ],
+                                    if (state.modeEnabled &&
+                                        state.canStart &&
+                                        !state.pinnedEvidence &&
+                                        (state.phase == ClassroomPhase.idle ||
+                                            resumable)) ...[
+                                      const SizedBox(height: 8),
+                                      Text(
+                                        '音频片段将发送至 DeepSeek 进行转写。',
+                                        style: prism.AppTextStyle.footnote
+                                            .of(context)
+                                            .copyWith(
+                                              color: scheme.onSurfaceVariant,
+                                            ),
+                                      ),
+                                    ],
+                                    if (state.modeEnabled &&
+                                        !state.pinnedEvidence &&
+                                        (state.phase == ClassroomPhase.idle ||
+                                            resumable)) ...[
+                                      const SizedBox(height: 10),
+                                      ElasticControl(
+                                        enabled:
+                                            state.canStart && !intermediate,
+                                        child: prism.FilledButton(
+                                          key: const ValueKey(
+                                            'classroom-start',
+                                          ),
+                                          onPressed:
+                                              !state.canStart || intermediate
+                                              ? null
+                                              : () => _perform(
+                                                  widget.onStart,
+                                                  error: '无法启动转写',
+                                                ),
+                                          child: Text(
+                                            resumable ? '继续转写' : '同意并开始分段转写',
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                    if (state.latestReadyAt case final latest?)
+                                      Padding(
+                                        padding: const EdgeInsets.only(top: 8),
+                                        child: Text(
+                                          '最新转写 ${_coverageClock(latest.toLocal())}',
+                                          style: prism.AppTextStyle.footnote.of(
+                                            context,
+                                          ),
+                                        ),
+                                      ),
+                                    if (state.pendingCount > 0 ||
+                                        state.gapCount > 0) ...[
+                                      const SizedBox(height: 8),
+                                      Text(
+                                        [
+                                          if (state.pendingCount > 0)
+                                            '待转写 ${state.pendingCount} 段',
+                                          if (state.gapCount > 0)
+                                            '缺失 ${state.gapCount} 段',
+                                        ].join(' · '),
                                         style: prism.AppTextStyle.footnote.of(
                                           context,
                                         ),
                                       ),
-                                    ),
-                                  if (state.pendingCount > 0 ||
-                                      state.gapCount > 0) ...[
-                                    const SizedBox(height: 8),
-                                    Text(
-                                      [
-                                        if (state.pendingCount > 0)
-                                          '待转写 ${state.pendingCount} 段',
-                                        if (state.gapCount > 0)
-                                          '缺失 ${state.gapCount} 段',
-                                      ].join(' · '),
-                                      style: prism.AppTextStyle.footnote.of(
-                                        context,
+                                    ],
+                                    if (!active &&
+                                        !intermediate &&
+                                        state.canStart &&
+                                        widget.onResumePending != null) ...[
+                                      const SizedBox(height: 7),
+                                      GlassChip(
+                                        key: const ValueKey(
+                                          'classroom-resume-pending',
+                                        ),
+                                        label: '补转已录音频',
+                                        glass: prism.LiquidGlassStyle.pill(
+                                          scheme,
+                                        ),
+                                        onTap: () => _perform(
+                                          widget.onResumePending!,
+                                          error: '暂时无法补转录音',
+                                        ),
                                       ),
-                                    ),
+                                    ],
+                                    if (error != null &&
+                                        error.trim().isNotEmpty) ...[
+                                      const SizedBox(height: 8),
+                                      Semantics(
+                                        liveRegion: true,
+                                        child: Text(
+                                          error,
+                                          style: prism.AppTextStyle.footnote
+                                              .of(context)
+                                              .copyWith(color: scheme.error),
+                                        ),
+                                      ),
+                                    ],
                                   ],
-                                  if (!active &&
-                                      !intermediate &&
-                                      state.canStart &&
-                                      widget.onResumePending != null) ...[
-                                    const SizedBox(height: 7),
-                                    GlassChip(
-                                      key: const ValueKey(
-                                        'classroom-resume-pending',
-                                      ),
-                                      label: '补转已录音频',
-                                      glass: prism.LiquidGlassStyle.pill(
-                                        scheme,
-                                      ),
-                                      onTap: () => _perform(
-                                        widget.onResumePending!,
-                                        error: '暂时无法补转录音',
-                                      ),
-                                    ),
-                                  ],
-                                  if (error != null &&
-                                      error.trim().isNotEmpty) ...[
-                                    const SizedBox(height: 8),
-                                    Semantics(
-                                      liveRegion: true,
-                                      child: Text(
-                                        error,
-                                        style: prism.AppTextStyle.footnote
-                                            .of(context)
-                                            .copyWith(color: scheme.error),
-                                      ),
-                                    ),
-                                  ],
-                                ],
+                                ),
+                              ),
+                            ),
+                          )
+                        else if (error != null && error.isNotEmpty)
+                          SliverToBoxAdapter(
+                            child: Semantics(
+                              liveRegion: true,
+                              child: Padding(
+                                padding: const EdgeInsets.all(12),
+                                child: Text(
+                                  error,
+                                  style: prism.AppTextStyle.footnote
+                                      .of(context)
+                                      .copyWith(color: scheme.error),
+                                ),
                               ),
                             ),
                           ),
-                        ),
-                        SliverPadding(
-                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
-                          sliver: SliverToBoxAdapter(
-                            child: GlassChoices<_ClassroomSection>(
-                              choices: const [
-                                (_ClassroomSection.transcript, '课堂转写'),
-                                (_ClassroomSection.files, '课堂资料'),
-                              ],
-                              value: _section,
-                              onChanged: (section) =>
-                                  setState(() => _section = section),
-                            ),
-                          ),
-                        ),
-                        if (_section == _ClassroomSection.transcript)
-                          ..._transcript(context, state)
-                        else
-                          ..._files(context, state),
+                        if (state.modeEnabled ||
+                            state.files.isNotEmpty ||
+                            state.snippets.isNotEmpty)
+                          if (_section == _ClassroomSection.transcript) ...[
+                            if (widget.onStudy != null && state.modeEnabled)
+                              SliverToBoxAdapter(
+                                child: Wrap(
+                                  alignment: WrapAlignment.center,
+                                  children: [
+                                    prism.TextButton(
+                                      onPressed: () =>
+                                          widget.onStudy!(null, null),
+                                      child: const Text('学习工作台'),
+                                    ),
+                                    if (state.snippets.isNotEmpty)
+                                      prism.TextButton(
+                                        onPressed: () => widget.onStudy!(
+                                          state.snippets.last,
+                                          null,
+                                        ),
+                                        child: const Text('刚才这段没听懂'),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ..._transcript(context, state),
+                          ] else
+                            ..._files(context, state),
                       ],
                       const SliverToBoxAdapter(child: SizedBox(height: 14)),
                     ],
                   ),
                 ),
+                if (state.modeEnabled && _quotes.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 10),
+                    child: prism.FilledButton(
+                      onPressed: _filesPending
+                          ? null
+                          : () => Navigator.of(context).pop(),
+                      child: Text(_filesPending ? '正在读取…' : '回到对话提问'),
+                    ),
+                  ),
                 if (_quotes.isNotEmpty)
                   Padding(
                     padding: const EdgeInsets.fromLTRB(16, 3, 16, 10),
@@ -872,7 +953,7 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
               glass: prism.LiquidGlassStyle.pill(
                 prism.Theme.of(context).colorScheme,
               ),
-              onTap: state.canEditFiles && !_filesPending
+              onTap: state.modeEnabled && state.canEditFiles && !_filesPending
                   ? () => _perform(
                       widget.onAddFiles,
                       error: '无法添加文件',
@@ -884,7 +965,9 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
         ),
       ),
       if (state.files.isEmpty)
-        const SliverToBoxAdapter(child: _EmptyCaption(text: '暂无文件'))
+        const SliverToBoxAdapter(
+          child: _EmptyCaption(text: '可添加网页、文档或代码，图片和扫描页不做文字识别'),
+        )
       else
         SliverPadding(
           padding: const EdgeInsets.symmetric(horizontal: 16),
@@ -928,12 +1011,19 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                                         maxLines: 2,
                                         overflow: TextOverflow.ellipsis,
                                       ),
+                                      if (file.snippets.isNotEmpty)
+                                        Text(
+                                          file.snippets.first.text,
+                                          maxLines: 2,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: prism.AppTextStyle.footnote.of(
+                                            context,
+                                          ),
+                                        ),
                                       if (file.detail case final detail?
                                           when detail.isNotEmpty)
                                         Text(
                                           detail,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
                                           style: prism.AppTextStyle.caption1.of(
                                             context,
                                           ),

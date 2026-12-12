@@ -217,11 +217,28 @@ extension _ClassroomRecordIo on ClassroomStore {
   }
 
   Future<ClassroomSnapshot> _commitIndex(
-    File target,
+    File? target,
     String room,
     _ClassroomRead previous,
     ClassroomSnapshot state,
   ) async {
+    // Web has no dart:io support directory. Store the same scoped model
+    // in the app's encrypted browser store, including monotonic IDs.
+    if (target == null) {
+      final data = jsonEncode({
+        'documents': [for (final doc in state.documents) doc.toJson()],
+        'segments': [for (final cue in state.segments) cue.toJson()],
+        'audioReceipts': [
+          for (final receipt in state.audioReceipts) receipt.toJson(),
+        ],
+        'nextSegment': state.nextSegment,
+        'nextDocument': state.nextDocument,
+      });
+      if (utf8.encode(data).length > ClassroomStore._maxRecordBytes)
+        throw const ClassroomException('浏览器课堂记录过大');
+      await _secure.write(key: _browserKey(room), value: data);
+      return state;
+    }
     final key = await _key(
       create: !await target.exists(),
       parent: target.parent,

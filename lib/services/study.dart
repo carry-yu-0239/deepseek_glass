@@ -41,7 +41,7 @@ class StudyCourse {
     required this.savedAnswers,
   });
   final ChatSession owner;
-  final ChatProject project;
+  final ChatProject? project;
   final ClassroomSnapshot frozen;
   final List<ChatSession> Function() sessions;
   final bool Function() allowed;
@@ -52,13 +52,14 @@ class StudyCourse {
 
   bool permits(ChatSession s) =>
       allowed() &&
-      owner.projectId == project.id &&
-      s.projectId == project.id &&
+      owner.projectId == project?.id &&
+      s.projectId == project?.id &&
+      (project != null || identical(s, owner)) &&
       sessions().contains(s) &&
       !sessions().any(
         (other) =>
             other.classroomResourceId == s.classroomResourceId &&
-            other.projectId != project.id,
+            other.projectId != project?.id,
       );
 
   Iterable<StudyHit> passages(ChatSession s, ClassroomSnapshot data) sync* {
@@ -106,6 +107,8 @@ class StudyCourse {
       return savedAnswers().where((h) => h.key == key).firstOrNull;
     final parts = jsonDecode(key) as List;
     if (parts.length == 2 && parts.first == 'file') {
+      final project = this.project;
+      if (project == null) return null;
       final c = ProjectCitation.fromJson(parts.last);
       bool valid() =>
           permits(owner) &&
@@ -157,12 +160,15 @@ class StudyCourse {
       for (int i = 0; i < corpus.length; i++)
         if (rank.score(i) > 0) i,
     ]..sort((a, b) => rank.score(b).compareTo(rank.score(a)));
-    final docs = await index.retrieve(
-      projectId: project.id,
-      candidates: files(),
-      query: query,
-      authorized: () => permits(owner),
-    );
+    final project = this.project;
+    final docs = project == null
+        ? <ProjectExcerpt>[]
+        : await index.retrieve(
+            projectId: project.id,
+            candidates: files(),
+            query: query,
+            authorized: () => permits(owner),
+          );
     final result = <StudyHit>[?focus];
     void add(StudyHit h) {
       if (result.length < 4 && !result.any((x) => x.raw == h.raw))

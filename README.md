@@ -47,11 +47,13 @@ The overlay adds Android share targets, selected-text actions, camera capture, a
 
 ## Classroom mode
 
-Open the chat’s **More → Classroom** menu. Add TXT/Markdown, subtitles, DOCX/PPTX, or a text-based PDF on Android. Classroom materials are parsed locally; scanned PDFs without a text layer are not indexed. Transcripts and excerpts are stored separately per conversation and encrypted on device.
+Choose **进入课堂** on a new chat or use **More → Classroom**. Choose **开启课堂并加课件** to enable the mode and select a file. Add HTML (static body text only), TXT/Markdown, subtitles, DOCX/PPTX, or a text-based PDF on Android. Classroom materials are parsed locally; scanned PDFs without a text layer are not indexed. Transcripts and excerpts are stored separately per conversation and encrypted on device.
 
 On Android, **Start transcription** keeps recording while using GlassSeek in the foreground, including when the classroom panel is closed. The explicitly enabled audio stream is split into short chunks and sent to DeepSeek speech recognition, then the app discards the corresponding cached audio. Pause from the panel, leave the classroom conversation, or background the app to stop capture. No mic permission is needed to read files or existing transcript text.
 
 To ask about a specific passage, quote the whole transcript row or select the text range and tap **Quote selection**. Direct questions rank relevant documents and transcript snippets and retain a small recent window. Only the current evidence bundle is sent alongside the question; assistant feedback uses classroom citation IDs. Everyday chats are unchanged.
+
+The answer action shows verified text sent with the question separately from current local results. **课后复习** next to the composer opens saved problems and the last five eligible questions. Standalone lessons use separate encrypted notes. Project classrooms keep their existing shared study map. [See the walkthrough](docs/lesson/README.md).
 
 The appearance palette supports neutral gray, stock presets, one custom seed, or the Android 12+ system accent. Both light and dark roles are derived from the same seed.
 

@@ -941,7 +941,9 @@ class MessageBubbleState extends State<MessageBubble> {
               Padding(
                 padding: const EdgeInsets.only(top: 10),
                 child: GlassChip(
-                  label: '对照课堂 · 存复习',
+                  label: (classroomMarkers?.isNotEmpty ?? false)
+                      ? '本轮资料 ${classroomMarkers!.length} 段 · 存复习'
+                      : '对照课堂 · 存复习',
                   onTap: widget.onStudy!,
                   glass: glass,
                 ),

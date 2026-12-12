@@ -1119,6 +1119,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         _restoringDraft = false;
         _restoring = false;
       });
+      _resumeLesson();
       _scheduleFollow();
       unawaited(_loadDailyBudget());
       unawaited(_reconcileProjectDeletions());
@@ -1335,20 +1336,26 @@ class _GlassSeekAppState extends State<GlassSeekApp>
 
   Future<void> _openStudy(
     ChatSession session, {
+    bool review = false,
     ClassroomSnippet? snippet,
     String? selected,
     ChatMessage? question,
     ChatMessage? reply,
   }) async {
     final project = _project;
-    if (project == null || !isCurrentSession(session)) return;
-    if (question != null) await _readClassroom(session.id);
-    if (!mounted || !isCurrentSession(session) || _project?.id != project.id)
+    if (!isCurrentSession(session) ||
+        (project == null &&
+            (session.projectId != null || !session.classroomMode)))
+      return;
+    await _readClassroom(session.id);
+    if (!mounted || !isCurrentSession(session) || _project?.id != project?.id)
       return;
     bool allowed() =>
         mounted &&
         isCurrentSession(session) &&
-        _project?.id == project.id &&
+        _project?.id == project?.id &&
+        session.projectId == project?.id &&
+        (project != null || session.classroomMode) &&
         _projectContextAvailable(session) &&
         !_storageReadOnly &&
         !_deletionPending(session) &&
@@ -1363,26 +1370,36 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       frozen: _visibleClassroom(session),
       sessions: () => _sessions.where((s) => !_deletionPending(s)).toList(),
       allowed: allowed,
-      files: () => _workspace
-          .filesFor(project.id, includeGlobal: false)
-          .where((f) => _policyFor(session).allowedWorkspaceIds.contains(f.id))
-          .toList(),
+      files: () => project == null
+          ? []
+          : _workspace
+                .filesFor(project.id, includeGlobal: false)
+                .where(
+                  (f) => _policyFor(session).allowedWorkspaceIds.contains(f.id),
+                )
+                .toList(),
       rooms: _classroomStore,
       index: _projectRetrieval,
-      savedAnswers: () => [
-        for (final entry in _knowledge.values)
-          if (_knowledgeAccess.reusable(
-                entry,
-                session,
-                allowedWorkspaceIds: _policyFor(
-                  session,
-                ).allowedWorkspaceIds.toSet(),
-              )
-              case final source?)
-            if (source.owner.projectId == project.id &&
-                !_deletionPending(source.owner))
-              StudyHit('answer/${entry.id}', entry.title, entry.quote.text),
-      ],
+      savedAnswers: () => project == null
+          ? []
+          : [
+              for (final entry in _knowledge.values)
+                if (_knowledgeAccess.reusable(
+                      entry,
+                      session,
+                      allowedWorkspaceIds: _policyFor(
+                        session,
+                      ).allowedWorkspaceIds.toSet(),
+                    )
+                    case final source?)
+                  if (source.owner.projectId == project.id &&
+                      !_deletionPending(source.owner))
+                    StudyHit(
+                      'answer/${entry.id}',
+                      entry.title,
+                      entry.quote.text,
+                    ),
+            ],
     );
     final focus = snippet == null
         ? null
@@ -1392,13 +1409,30 @@ class _GlassSeekAppState extends State<GlassSeekApp>
               .firstOrNull;
     final sheet = StudySheet(
       course: course,
+      startReview: review,
+      sent:
+          question != null &&
+              reply != null &&
+              _classroomReplyAvailable(session, question, reply)
+          ? reply.classroomManifest
+          : null,
+      recent: review
+          ? [
+              for (final m in session.messages.reversed)
+                if (m.isUser &&
+                    m.classroomManifest != null &&
+                    _policyFor(session).allowsQuestion(m) &&
+                    _classroomOriginalAvailable(session, m))
+                  m.content,
+            ].take(5).toList()
+          : const [],
       focus: focus,
       selection: selected ?? question?.content,
       reply: reply?.content,
       client: _client,
       credential: () => allowed() ? _apiKey : null,
     );
-    if (question == null) {
+    if (question == null && !review) {
       await prism.showFormSheet<void>(context: context, builder: (_) => sheet);
       return;
     }
@@ -1463,7 +1497,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       await showClassroom(
         context,
         state: _classroomView,
-        onStudy: _project == null || _storageReadOnly
+        onStudy: !_projectContextAvailable(session) || _storageReadOnly
             ? null
             : (snippet, selected) {
                 _openStudy(session, snippet: snippet, selected: selected);
@@ -1681,7 +1715,18 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             id: file.id,
             title: file.name,
             detail: [
-              '${file.chunks.length} 段',
+              '已读 ${file.chunks.length} 段',
+              if (file.location(0)?.kind == 'html-static')
+                '静态正文，未运行脚本或嵌入内容'
+              else if (file.location(0)?.kind == 'html')
+                '网页正文，不含图片'
+              else if (RegExp(
+                r'\.(py|dart|js|xml|json|yml|yaml)$',
+                caseSensitive: false,
+              ).hasMatch(file.name))
+                '代码文本，未执行'
+              else
+                '仅文字',
               if (file.unavailablePages.isNotEmpty)
                 '${file.unavailablePages.length} 页无可读文字',
               if (file.paginationPartial) '页码未核实',
@@ -4192,9 +4237,17 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         ..clear()
         ..addAll(references ?? const {});
     });
+    _resumeLesson();
     _refreshPredictions();
     _scheduleFollow();
     if (save && !_storageReadOnly) unawaited(_saveSafely());
+  }
+
+  void _resumeLesson() {
+    if (!_activeSession.classroomMode) return;
+    _publishClassroom(_activeSession.id);
+    if (_activeSession.hasClassroomRecord)
+      unawaited(_readClassroom(_activeSession.id));
   }
 
   void _showConversation() {
@@ -4451,6 +4504,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     } finally {
       _historyPersistence.endMutation(barrier);
       if (mounted) setState(() {});
+    }
+    try {
+      await StudyMap.lesson(session.id).clear();
+    } catch (_) {
+      if (mounted) setState(() => _error = '本节复习记录清理失败');
     }
     await _releaseDraftFiles(session.id, released);
     for (final reference in sent) {
@@ -5625,7 +5683,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                         message.status ==
                                             MessageStatus.completed &&
                                         message.content.isNotEmpty &&
-                                        _project != null &&
+                                        (_project != null ||
+                                            (ownerSession.classroomMode &&
+                                                ownerSession.projectId ==
+                                                    null)) &&
                                         !_storageReadOnly &&
                                         !message.workspaceSourceRevoked &&
                                         ownerSession.messages[i - 1].isUser &&
@@ -6076,7 +6137,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
               ),
             if (!compact) const SizedBox(height: 22),
             Text(
-              _project?.name ?? '新对话',
+              _activeSession.classroomMode
+                  ? (_project?.name ?? '本节课堂')
+                  : _project?.name ?? '新对话',
               maxLines: 2,
               textAlign: TextAlign.center,
               overflow: TextOverflow.ellipsis,
@@ -6087,7 +6150,51 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                       .of(context, emphasized: true),
             ),
             SizedBox(height: compact ? 8 : 20),
-            if (prompts.isNotEmpty)
+            if (!_activeSession.classroomMode) ...[
+              GlassChip(label: '进入课堂', onTap: _openClassroom, glass: glass),
+              const SizedBox(height: 12),
+            ],
+            if (_activeSession.classroomMode)
+              ValueListenableBuilder(
+                valueListenable: _classroomView,
+                builder: (context, state, _) => Column(
+                  children: [
+                    Text(
+                      state.files.isEmpty && state.snippets.isEmpty
+                          ? '可直接提问，也可以先加课件或开启分段转写'
+                          : '按问题选取相关片段，发送前可在本轮上下文中调整',
+                      textAlign: TextAlign.center,
+                      style: prism.AppTextStyle.footnote.of(context),
+                    ),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        if (state.files.isNotEmpty)
+                          GlassChip(
+                            label: '课件讲了什么？',
+                            onTap: () => _insertDraftText('这份课件讲了什么？'),
+                            glass: glass,
+                          ),
+                        if (state.snippets.isNotEmpty)
+                          GlassChip(
+                            label: '刚才没听懂',
+                            onTap: () => _insertDraftText('刚才老师讲的内容能举个例子吗？'),
+                            glass: glass,
+                          ),
+                        GlassChip(
+                          label: '课件与转写',
+                          onTap: _openClassroom,
+                          glass: glass,
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              )
+            else if (prompts.isNotEmpty)
               PromptSuggestionStack(
                 suggestions: prompts.keys.toList(growable: false),
                 onSelected: (item) {
@@ -6188,30 +6295,49 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             mainAxisSize: MainAxisSize.min,
             children: [
               if (_activeSession.classroomMode)
-                Row(
-                  children: [
-                    GlassChip(
-                      label:
-                          _classroomRecording.owner?.id == _activeSession.id &&
-                              _classroomRecording.phase ==
-                                  ClassroomPhase.recording
-                          ? '课堂 · 正在转录'
-                          : '课堂',
-                      glass: glass,
-                      onTap: _openClassroom,
-                    ),
-                    if (_classroomPreparing) ...[
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          '正在整理课堂片段',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: prism.AppTextStyle.caption1.of(context),
-                        ),
+                ValueListenableBuilder(
+                  valueListenable: _classroomView,
+                  builder: (context, state, _) => Wrap(
+                    spacing: 6,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      GlassChip(
+                        label:
+                            _classroomRecording.owner?.id ==
+                                    _activeSession.id &&
+                                _classroomRecording.phase ==
+                                    ClassroomPhase.recording
+                            ? '课堂 · 正在转录'
+                            : '课堂',
+                        glass: glass,
+                        onTap: _openClassroom,
+                      ),
+                      GlassChip(
+                        label: '课后复习',
+                        glass: glass,
+                        onTap: _storageReadOnly
+                            ? null
+                            : () => _openStudy(_activeSession, review: true),
+                      ),
+                      Text(
+                        _classroomPreparing
+                            ? '正在整理课堂片段'
+                            : state.error != null
+                            ? '查看课堂提示'
+                            : _nextContext[_activeSession.id]?.contains(
+                                    ContextSource.classroomFiles,
+                                  ) ==
+                                  true
+                            ? '本轮已排除课件'
+                            : state.files.isNotEmpty
+                            ? '已读 ${state.files.length} 份'
+                            : state.snippets.isNotEmpty
+                            ? '转写 ${state.snippets.length} 段'
+                            : '暂无资料',
+                        style: prism.AppTextStyle.caption1.of(context),
                       ),
                     ],
-                  ],
+                  ),
                 ),
               if (_activeMessageQuotes.isNotEmpty)
                 SingleChildScrollView(
@@ -6448,7 +6574,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                         decoration: prism.InputDecoration(
                           hintText: _recording
                               ? '正在录音…'
-                              : (_transcribing ? '正在识别…' : '向 DeepSeek 发送消息…'),
+                              : (_transcribing
+                                    ? '正在识别…'
+                                    : _activeSession.classroomMode
+                                    ? '问这节课，或继续追问…'
+                                    : '向 DeepSeek 发送消息…'),
                           border: const prism.NoInputBorder(),
                           isDense: true,
                           filled: false,
