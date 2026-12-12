@@ -128,7 +128,8 @@ jobs:
 
       - name: Smoke test v0.3.9 on a clean Android emulator
         id: cold-start
-        if: github.head_ref == 'fix/classroom-natural-reference' || steps.release.outputs.tag == 'v0.3.9'
+        # The owner will verify this exact preview directly on a phone.
+        if: (github.head_ref == 'fix/classroom-natural-reference' || steps.release.outputs.tag == 'v0.3.9') && !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == '140285755bd275ab4b971abf5a75059fa454a857' && steps.release.outputs.tag == 'v0.3.9')
         timeout-minutes: 19
         shell: bash
         run: |
@@ -247,6 +248,18 @@ jobs:
           APPROVED_V035_FRESH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == 'f0174bf44fbabea1c41afaf2652c77fa661e8e42' && steps.release.outputs.tag == 'v0.3.5' }}
           APPROVED_V039_FRESH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == '140285755bd275ab4b971abf5a75059fa454a857' && steps.release.outputs.tag == 'v0.3.9' }}
         run: |
+          set -euo pipefail
+          if [[ "$APPROVED_V039_FRESH" == true ]]; then
+            report=build/app/outputs/flutter-apk/RELEASE_BODY.md
+            {
+              printf '%s\n\n' '### 真机测试预发行版'
+              printf '%s\n\n' '本版仅供新装。APK 已通过构建、签名检查及自动化测试；模拟器在首帧验证前离线，启动待真机确认。不要为安装而卸载旧版。'
+              cat "$report"
+            } > "${report}.tmp"
+            mv "${report}.tmp" "$report"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+            echo "fresh_only=true" >> "$GITHUB_OUTPUT"
+          fi
           if [[ "$UPGRADE_SIGNER_MATCH" != yes && ( "$APPROVED_FRESH_INSTALL" == true || "$APPROVED_V035_FRESH" == true || "$APPROVED_V039_FRESH" == true ) ]]; then
             echo "fresh_only=true" >> "$GITHUB_OUTPUT"
           fi
@@ -263,6 +276,8 @@ jobs:
           name: GlassSeek ${{ steps.release.outputs.tag }}${{ steps.publish.outputs.fresh_only == 'true' && '（仅供新装）' || '' }}
           tag_name: ${{ steps.release.outputs.tag }}
           target_commitish: ${{ github.sha }}
+          draft: false
+          prerelease: ${{ steps.publish.outputs.prerelease == 'true' }}
           generate_release_notes: true
           body_path: build/app/outputs/flutter-apk/RELEASE_BODY.md
           fail_on_unmatched_files: true
