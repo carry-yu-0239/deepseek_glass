@@ -63,6 +63,8 @@ import 'services/classroom_audio.dart';
 import 'services/classroom_capture_handoff.dart';
 import 'storage/classroom_audio_job_store.dart';
 import 'storage/classroom_store.dart';
+import 'screens/study_sheet.dart';
+import 'services/study.dart';
 import 'screens/classroom_sheet.dart';
 import 'models/workspace.dart';
 import 'models/generation_settings.dart';
@@ -1341,6 +1343,55 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       await showClassroom(
         context,
         state: _classroomView,
+        onStudy: _project == null || _storageReadOnly
+            ? null
+            : (snippet, selected) {
+                final project = _project;
+                if (project == null || !isCurrentSession(session)) return;
+                bool allowed() =>
+                    mounted &&
+                    isCurrentSession(session) &&
+                    _project?.id == project.id &&
+                    _projectContextAvailable(session) &&
+                    !_storageReadOnly &&
+                    !_deletionPending(session);
+                final course = StudyCourse(
+                  owner: session,
+                  project: project,
+                  frozen: _visibleClassroom(session),
+                  sessions: () =>
+                      _sessions.where((s) => !_deletionPending(s)).toList(),
+                  allowed: allowed,
+                  files: () => _workspace
+                      .filesFor(project.id, includeGlobal: false)
+                      .where(
+                        (f) => _policyFor(
+                          session,
+                        ).allowedWorkspaceIds.contains(f.id),
+                      )
+                      .toList(),
+                  rooms: _classroomStore,
+                  index: _projectRetrieval,
+                );
+                final focus = snippet == null
+                    ? null
+                    : course
+                          .passages(session, course.frozen)
+                          .where(
+                            (h) => h.id == snippet.id && h.raw == snippet.text,
+                          )
+                          .firstOrNull;
+                prism.showFormSheet<void>(
+                  context: context,
+                  builder: (_) => StudySheet(
+                    course: course,
+                    focus: focus,
+                    selection: selected,
+                    client: _client,
+                    credential: () => allowed() ? _apiKey : null,
+                  ),
+                );
+              },
         onEnter: _storageReadOnly ? null : () => _enterClassroom(session),
         onStart: () => _startClassroom(session),
         onResumePending: () => _resumeClassroomAudio(session),
