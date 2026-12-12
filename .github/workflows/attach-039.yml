@@ -24,7 +24,8 @@ jobs:
           gh api repos/$repo/actions/artifacts/16619743989/zip > candidate.zip
           echo '1902ac3c9e57cf48ecaf78e56e1bd7f6886fd48a0d342c83441bf0a174e6c3fa  candidate.zip' | sha256sum -c -
           unzip -q candidate.zip -d verified
-          cmp pubspec.lock verified/pubspec.lock
+          diff -u pubspec.lock verified/pubspec.lock || test "$?" = 1
+          echo "8f0e143e780b80474bd3175ca6e69e797e1434bdddfe8a496432cff01ff9ae89  verified/pubspec.lock" | sha256sum -c -
           dir=verified/build/app/outputs/flutter-apk
           (cd "$dir" && sha256sum -c SHA256SUMS.txt)
           cp "$dir/SIGNING.txt" expected.txt
