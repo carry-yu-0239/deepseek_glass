@@ -1,0 +1,136 @@
+name: Finalize GlassSeek v0.3.9 device-test prerelease
+on:
+  push:
+    branches:
+      - release/v039-preview-finalize
+    paths:
+      - .github/workflows/finalize-v039-preview.yml
+permissions:
+  actions: read
+  contents: write
+jobs:
+  finalize:
+    if: github.repository == 'carry-yu-0239/deepseek_glass' && github.event.before == 'af84960b2eb34000d1db3509f33704c0dbbc3bd0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Verify artifact and finalize exact v0.3.9 draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import io
+          import json
+          import os
+          import subprocess
+          import zipfile
+
+          api = os.environ['GITHUB_API_URL']
+          repo = os.environ['GITHUB_REPOSITORY']
+          token = os.environ['GH_TOKEN']
+          commit = 'af84960b2eb34000d1db3509f33704c0dbbc3bd0'
+          tag = 'v0.3.9'
+          run_id, artifact_id = 49001643305, 16629320165
+          canonical_id, duplicate_id = 479520749, 479668426
+
+          def request(path, method='GET', data=None, binary=False, missing=False):
+              args = ['curl', '-sS', '-L', '--max-time', '150', '-X', method,
+                      '-H', f'Authorization: Bearer {token}',
+                      '-H', 'Accept: ' + ('application/octet-stream' if binary else 'application/vnd.github+json'),
+                      '-H', 'X-GitHub-Api-Version: 2022-11-28',
+                      '-w', '\n%{http_code}', f'{api}/repos/{repo}/{path}']
+              if data is not None:
+                  args += ['-H', 'Content-Type: application/json', '--data-binary', '@-']
+              out = subprocess.run(args, input=None if data is None else json.dumps(data).encode(),
+                                   stdout=subprocess.PIPE, check=True).stdout
+              payload, status = out.rsplit(b'\n', 1)
+              code = int(status)
+              if code == 404 and missing:
+                  return None
+              if not 200 <= code < 300:
+                  raise RuntimeError(f'{method} {path}: HTTP {code}: {payload[:1200].decode(errors="replace")}')
+              return payload if binary else json.loads(payload)
+
+          def verify_tag(required):
+              ref = request(f'git/ref/tags/{tag}', missing=not required)
+              if ref is None:
+                  return
+              obj = ref['object']
+              if obj['type'] == 'tag':
+                  obj = request(f'git/tags/{obj["sha"]}')['object']
+              assert obj['type'] == 'commit' and obj['sha'] == commit, 'Tag points outside reviewed commit'
+
+          assert repo == 'carry-yu-0239/deepseek_glass'
+          assert os.environ['GITHUB_EVENT_BEFORE'] == commit
+          assert request('git/ref/heads/main')['object']['sha'] == commit, 'Main changed since review'
+          verify_tag(False)
+          existing = request(f'releases/tags/{tag}', missing=True)
+          assert existing is not None and existing['id'] == duplicate_id
+          assert not existing['draft'] and existing['prerelease'] and not existing['immutable']
+          assert existing['target_commitish'] == commit and existing['tag_name'] == tag
+
+          artifact = request(f'actions/artifacts/{artifact_id}')
+          assert artifact['name'] == 'GlassSeek-Android-main' and not artifact['expired']
+          assert artifact['workflow_run']['id'] == run_id and artifact['workflow_run']['head_sha'] == commit
+          zip_bytes = request(f'actions/artifacts/{artifact_id}/zip', binary=True)
+          assert artifact['digest'] == 'sha256:' + hashlib.sha256(zip_bytes).hexdigest(), 'CI ZIP checksum mismatch'
+          names = ('app-release.apk', 'SHA256SUMS.txt', 'SIGNING.txt')
+          with zipfile.ZipFile(io.BytesIO(zip_bytes)) as z:
+              paths = {name: [path for path in z.namelist() if path.rsplit('/', 1)[-1] == name] for name in names}
+              assert all(len(matches) == 1 for matches in paths.values()), 'Missing or ambiguous CI archive entries'
+              raw = {name: z.read(paths[name][0]) for name in names}
+          assert len(raw['app-release.apk']) > 10_000_000
+          digests = {name: hashlib.sha256(data).hexdigest() for name, data in raw.items()}
+          assert raw['SHA256SUMS.txt'].decode().split() == [digests['app-release.apk'], 'app-release.apk']
+          signing = dict(line.split('=', 1) for line in raw['SIGNING.txt'].decode().splitlines())
+          assert signing['package'] == 'com.carryyu.glassseek.deepseek_glass' and signing['versionName'] == '0.3.9'
+          assert signing['versionCode'] == '23' and signing['upgrade_signer_match'] == 'no'
+
+          def verify_assets(release, complete=True):
+              found = {a['name'] for a in release['assets']}
+              assert found <= set(names) and (not complete or found == set(names)), 'Unexpected release attachments'
+              for asset in release['assets']:
+                  name = asset['name']
+                  assert asset['state'] == 'uploaded' and asset['size'] == len(raw[name])
+                  digest = asset.get('digest')
+                  if digest is None:
+                      downloaded = request(f'releases/assets/{asset["id"]}', binary=True)
+                      digest = 'sha256:' + hashlib.sha256(downloaded).hexdigest()
+                  assert digest == 'sha256:' + digests[name], f'{name} does not match reviewed build'
+
+          canonical = request(f'releases/{canonical_id}')
+          assert canonical['draft'] and canonical['tag_name'] == tag
+          verify_assets(canonical)
+          print('Verified all three release files against current CI artifact.')
+          published = request(f'releases/{duplicate_id}')
+          assert not published['draft'] and published['prerelease'] and not published['immutable']
+          assert published['tag_name'] == tag and published['target_commitish'] == commit
+          verify_assets(published, complete=False)
+          verify_tag(True)
+          found = {a['name'] for a in published['assets']}
+          upload_url = published['upload_url'].split('{', 1)[0]
+          assert upload_url == f'https://uploads.github.com/repos/{repo}/releases/{duplicate_id}/assets'
+          for name in names:
+              if name in found:
+                  continue
+              print('Uploading missing asset:', name, flush=True)
+              content_type = 'application/vnd.android.package-archive' if name.endswith('.apk') else 'text/plain'
+              args = ['curl', '-fsS', '--max-time', '150', '-X', 'POST',
+                      '-H', f'Authorization: Bearer {token}',
+                      '-H', 'Accept: application/vnd.github+json',
+                      '-H', 'X-GitHub-Api-Version: 2022-11-28',
+                      '-H', f'Content-Type: {content_type}',
+                      '--data-binary', '@-', f'{upload_url}?name={name}']
+              uploaded = json.loads(subprocess.run(args, input=raw[name], stdout=subprocess.PIPE, check=True).stdout)
+              assert uploaded['name'] == name and uploaded['size'] == len(raw[name]) and uploaded['state'] == 'uploaded'
+          visible = request(f'releases/tags/{tag}')
+          assert visible['id'] == duplicate_id and not visible['draft'] and visible['prerelease']
+          verify_assets(visible)
+          verify_tag(True)
+          print('Verified published prerelease:', visible['html_url'])
+          print('APK SHA-256:', digests['app-release.apk'])
+          PY
