@@ -47,6 +47,7 @@ void main() {
       await tester.pumpAndSettle();
       Future<void> tap(Finder target) async {
         await tester.ensureVisible(target);
+        await tester.pumpAndSettle();
         await tester.tap(target);
         await tester.pumpAndSettle();
       }
@@ -81,6 +82,19 @@ void main() {
       await tap(find.text('复习地图 · 查看'));
       expect(find.text('CALL 返回地址与栈帧'), findsOneWidget);
       expect(find.text('课堂答复'), findsOneWidget);
+      await tap(find.text('练习 · 返回地址'));
+      await tap(find.text('看提示'));
+      await tap(find.text('105'));
+      expect(find.textContaining('提示后答对'), findsOneWidget);
+      await tap(find.text('105'));
+      expect(find.textContaining('重做答对'), findsOneWidget);
+      expect(find.textContaining('独立答对 0/4'), findsOneWidget);
+      await tap(find.text('换一题'));
+      await tap(find.text('242'));
+      expect(find.textContaining('独立答对 1/4 · 待复习'), findsOneWidget);
+      await tap(find.text('换一题'));
+      await tap(find.text('516'));
+      expect(find.textContaining('独立答对 2/4'), findsOneWidget);
       rooms.changed = true;
       await tap(find.textContaining('第一课 · 约'));
       expect(find.text('来源已失效'), findsOneWidget);

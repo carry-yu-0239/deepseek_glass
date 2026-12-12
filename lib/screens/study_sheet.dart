@@ -3,6 +3,7 @@ import 'package:flutter/widgets.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 import '../api/deepseek_client.dart';
 import '../services/study.dart';
+import '../services/study_practice.dart';
 import '../services/study_map.dart';
 
 class StudySheet extends StatefulWidget {
@@ -34,6 +35,7 @@ class _StudySheetState extends State<StudySheet> {
   bool busy = false;
   late final store = StudyMap(course.project.id);
   List<StudyNote> notes = [];
+  (int, String)? expanded;
   bool reviewing = false;
   void review([StudyNote? add]) => run(() async {
     final current = await store.load();
@@ -59,6 +61,50 @@ class _StudySheetState extends State<StudySheet> {
     if (mounted && updated != null) change((list) => list[index] = updated);
   }
 
+  String? activeDrill;
+  Widget practice(int index, StudyNote note, String topic) {
+    final count = independent(note, topic);
+    final questions = drills.where((d) => d.topic == topic).toList();
+    final next = questions
+        .where((d) => !note.progress.containsKey(d.id))
+        .firstOrNull;
+    final selected = questions.where((q) => q.id == activeDrill).firstOrNull;
+    final d = selected ?? next ?? questions.first;
+    final history = note.progress[d.id] ?? '';
+    final hinted = history.endsWith('提示');
+    final done = history.isNotEmpty && !hinted;
+    void record([int? value]) => change((list) {
+      activeDrill = d.id;
+      list[index] = d.record(note, value);
+    });
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(
+          '$topic · 不同题独立答对 $count/4 · ${count < 2 ? "待复习" : "建议隔日再练"}',
+          style: prism.AppTextStyle.headline.of(context),
+        ),
+        Text(d.prompt),
+        if (hinted) Text(d.hint),
+        if (done) Text('$history · ${d.solution}'),
+        Wrap(
+          children: [
+            for (final option in d.choices)
+              button('$option', () => record(option)),
+            if (!done && !hinted) button('看提示', () => record()),
+            button(
+              '换一题',
+              () => setState(
+                () => activeDrill =
+                    questions[(questions.indexOf(d) + 1) % questions.length].id,
+              ),
+            ),
+          ],
+        ),
+      ],
+    );
+  }
+
   List<Widget> mapView(TextStyle title) {
     final saved = course.savedAnswers();
     return [
@@ -75,6 +121,14 @@ class _StudySheetState extends State<StudySheet> {
           ),
         Wrap(
           children: [
+            for (final topic in topics(n))
+              button(
+                '练习 · $topic',
+                () => setState(() {
+                  expanded = expanded == (i, topic) ? null : (i, topic);
+                  activeDrill = null;
+                }),
+              ),
             button('编辑', () => edit(i)),
             if (i > 0)
               button(
@@ -91,6 +145,8 @@ class _StudySheetState extends State<StudySheet> {
             button('移除', () => change((list) => list.removeAt(i))),
           ],
         ),
+        for (final topic in topics(n))
+          if (expanded == (i, topic)) practice(i, n, topic),
       ],
       if (saved.isNotEmpty) ...[
         Text('资料库 · 收藏的聊天答案', style: title),
