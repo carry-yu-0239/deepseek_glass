@@ -134,7 +134,10 @@ jobs:
           test -c /dev/kvm
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
           sdk="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          "$sdk/cmdline-tools/latest/bin/sdkmanager" 'system-images;android-30;default;x86_64'
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" 'platform-tools' 'emulator' 'system-images;android-30;default;x86_64'
+          export PATH="$sdk/platform-tools:$PATH"
+          test -x "$sdk/platform-tools/adb"
+          adb version
           echo no | "$sdk/cmdline-tools/latest/bin/avdmanager" create avd --force --name GlassSeekSmoke039 --package 'system-images;android-30;default;x86_64'
           export ANDROID_SERIAL=emulator-5554
           "$sdk/emulator/emulator" -avd GlassSeekSmoke039 -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -feature -Vulkan > "${RUNNER_TEMP}/glassseek-emulator.log" 2>&1 &
@@ -146,7 +149,7 @@ jobs:
           apk=build/app/outputs/flutter-apk/app-release.apk
           package=com.carryyu.glassseek.deepseek_glass
           adb install "$apk"
-          component="$(adb shell cmd package resolve-activity --brief "$package" | tr -d "\r" | tail -n 1)"
+          component="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$package" | tr -d "\r" | tail -n 1)"
           [[ "$component" == "$package/"* ]]
           adb shell am start -W -n "$component" | tee "${RUNNER_TEMP}/glassseek-launch.log"
           grep -q '^Status: ok' "${RUNNER_TEMP}/glassseek-launch.log"
