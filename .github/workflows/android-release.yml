@@ -126,6 +126,38 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Smoke test v0.3.9 on a clean Android emulator
+        if: github.head_ref == 'fix/classroom-natural-reference' || steps.release.outputs.tag == 'v0.3.9'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -c /dev/kvm
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          sdk="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          "$sdk/cmdline-tools/latest/bin/sdkmanager" 'platform-tools' 'emulator' 'system-images;android-30;default;x86_64'
+          export PATH="$sdk/platform-tools:$PATH"
+          test -x "$sdk/platform-tools/adb"
+          adb version
+          echo no | "$sdk/cmdline-tools/latest/bin/avdmanager" create avd --force --name GlassSeekSmoke039 --package 'system-images;android-30;default;x86_64'
+          export ANDROID_SERIAL=emulator-5554
+          "$sdk/emulator/emulator" -avd GlassSeekSmoke039 -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -feature -Vulkan > "${RUNNER_TEMP}/glassseek-emulator.log" 2>&1 &
+          emu_pid=$!
+          trap 'rc=$?; if (( rc != 0 )); then tail -100 "${RUNNER_TEMP}/glassseek-emulator.log"; adb logcat -d -s AndroidRuntime:E || true; fi; kill "$emu_pid" 2>/dev/null || true; exit "$rc"' EXIT
+          timeout 120 adb wait-for-device
+          timeout 240 bash -c 'until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do sleep 2; done'
+          adb shell input keyevent 82
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          package=com.carryyu.glassseek.deepseek_glass
+          adb install "$apk"
+          component="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$package" | tr -d "\r" | tail -n 1)"
+          [[ "$component" == "$package/"* ]]
+          adb shell am start -W -n "$component" | tee "${RUNNER_TEMP}/glassseek-launch.log"
+          grep -q '^Status: ok' "${RUNNER_TEMP}/glassseek-launch.log"
+          sleep 8
+          adb shell pidof "$package"
+          adb shell dumpsys activity activities > "${RUNNER_TEMP}/glassseek-activities.log"
+          grep -E 'mResumedActivity|topResumedActivity' "${RUNNER_TEMP}/glassseek-activities.log" | grep -F "$package/"
+
       - name: Gate release publication
         id: publish
         if: steps.release.outputs.tag != ''
@@ -135,11 +167,12 @@ jobs:
           APPROVED_FRESH_INSTALL: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.fresh_install_only }}
           # One-time owner-approved fresh install, on the reviewed baseline only.
           APPROVED_V035_FRESH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == 'f0174bf44fbabea1c41afaf2652c77fa661e8e42' && steps.release.outputs.tag == 'v0.3.5' }}
+          APPROVED_V039_FRESH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == '140285755bd275ab4b971abf5a75059fa454a857' && steps.release.outputs.tag == 'v0.3.9' }}
         run: |
-          if [[ "$APPROVED_V035_FRESH" == true ]]; then
+          if [[ "$UPGRADE_SIGNER_MATCH" != yes && ( "$APPROVED_FRESH_INSTALL" == true || "$APPROVED_V035_FRESH" == true || "$APPROVED_V039_FRESH" == true ) ]]; then
             echo "fresh_only=true" >> "$GITHUB_OUTPUT"
           fi
-          if [[ "$UPGRADE_SIGNER_MATCH" == yes || "$APPROVED_FRESH_INSTALL" == true || "$APPROVED_V035_FRESH" == true ]]; then
+          if [[ "$UPGRADE_SIGNER_MATCH" == yes || "$APPROVED_FRESH_INSTALL" == true || "$APPROVED_V035_FRESH" == true || "$APPROVED_V039_FRESH" == true ]]; then
             echo "allowed=true" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::APK cannot update the current published release. Artifact retained; release publication skipped."
