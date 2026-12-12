@@ -14,10 +14,11 @@ class StudySheet extends StatefulWidget {
     required this.credential,
     this.focus,
     this.selection,
+    this.reply,
   });
   final StudyCourse course;
   final StudyHit? focus;
-  final String? selection;
+  final String? selection, reply;
   final DeepSeekClient Function() client;
   final String? Function() credential;
   @override
@@ -37,13 +38,40 @@ class _StudySheetState extends State<StudySheet> {
   List<StudyNote> notes = [];
   (int, String)? expanded;
   bool reviewing = false;
+  final excluded = <String>{};
+  bool get fromChat => widget.reply != null;
+  bool showReply = false;
+  StudyNote? latest;
+  Future<void> resume() async {
+    try {
+      final saved = await store.load();
+      if (mounted && course.permits(course.owner))
+        setState(() => latest = saved.firstOrNull);
+    } catch (_) {
+      // Opening the map will surface a storage error.
+    }
+  }
+
+  Future<bool> verify(Iterable<String> keys) async {
+    for (final key in keys) {
+      if (await course.resolve(key) == null) {
+        notice = '来源已失效';
+        hits.removeWhere((h) => h.key == key);
+        return false;
+      }
+    }
+    return mounted && course.permits(course.owner);
+  }
+
   void review([StudyNote? add]) => run(() async {
     final current = await store.load();
     if (add != null) {
+      if (!await verify(add.sources.keys)) return;
       current.insert(0, add);
       await store.save(current);
     }
     notes = current;
+    latest = notes.firstOrNull;
     reviewing = true;
   });
   void change(void Function(List<StudyNote>) modify) => run(() async {
@@ -51,6 +79,7 @@ class _StudySheetState extends State<StudySheet> {
     modify(next);
     await store.save(next);
     notes = next;
+    latest = notes.firstOrNull;
   });
   Future<void> edit(int index) async {
     final n = notes[index];
@@ -115,9 +144,17 @@ class _StudySheetState extends State<StudySheet> {
         Text(n.title, style: title),
         if (n.body.isNotEmpty) Text(n.body),
         for (final e in n.sources.entries)
-          Align(
-            alignment: Alignment.centerLeft,
-            child: button(e.value, () => open(e.key)),
+          sourceRow(
+            e.value,
+            () => open(e.key),
+            () => change((list) {
+              list[i] = StudyNote(
+                n.title,
+                n.body,
+                Map.of(n.sources)..remove(e.key),
+                progress: n.progress,
+              );
+            }),
           ),
         Wrap(
           children: [
@@ -162,7 +199,11 @@ class _StudySheetState extends State<StudySheet> {
   @override
   void initState() {
     super.initState();
-    if (widget.focus != null) search();
+    if (widget.focus != null || fromChat) {
+      search();
+    } else {
+      resume();
+    }
   }
 
   @override
@@ -191,6 +232,7 @@ class _StudySheetState extends State<StudySheet> {
   void search() => run(() async {
     question = clipStudy(input.text.trim(), 240);
     answer = '';
+    excluded.clear();
     hits = [];
     if (question.isEmpty) {
       notice = '请输入问题';
@@ -225,6 +267,7 @@ class _StudySheetState extends State<StudySheet> {
     if (!mounted) return;
     if (h == null) {
       notice = '来源已失效';
+      hits.removeWhere((h) => h.key == key);
       return;
     }
     prism.showFormSheet<void>(
@@ -248,101 +291,228 @@ class _StudySheetState extends State<StudySheet> {
   });
   Widget button(String label, VoidCallback action) =>
       prism.TextButton(onPressed: busy ? null : action, child: Text(label));
+  Widget sourceRow(
+    String label,
+    VoidCallback preview,
+    VoidCallback remove, {
+    bool removed = false,
+  }) => Row(
+    children: [
+      Expanded(
+        child: Align(
+          alignment: Alignment.centerLeft,
+          child: button(label, preview),
+        ),
+      ),
+      button(removed ? '恢复' : '移除引用', remove),
+    ],
+  );
+
+  Widget desk(TextStyle title) {
+    final included = hits.where((h) => !excluded.contains(h.key)).toList();
+    final intro = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(question, style: title),
+        const SizedBox(height: 8),
+        Text(
+          widget.reply!,
+          style: prism.AppTextStyle.body
+              .of(context)
+              .copyWith(overflow: TextOverflow.clip),
+          maxLines: showReply || widget.reply!.runes.length <= 60 ? null : 3,
+          overflow: showReply || widget.reply!.runes.length <= 60
+              ? TextOverflow.clip
+              : TextOverflow.ellipsis,
+        ),
+        if (widget.reply!.runes.length > 60)
+          button(
+            showReply ? '收起回答' : '展开回答',
+            () => setState(() => showReply = !showReply),
+          ),
+        const SizedBox(height: 12),
+        if (included.isNotEmpty)
+          prism.FilledButton(
+            onPressed: busy
+                ? null
+                : () => review(
+                    StudyNote(
+                      clipStudy(question, 52),
+                      question.runes.length > 52 ? question : '',
+                      {for (final h in included) h.key: h.label},
+                    ),
+                  ),
+            child: Text('存到复习 · ${included.length} 条引用'),
+          )
+        else if (!busy && hits.isNotEmpty)
+          const Text('恢复至少一条引用后保存'),
+        if (!busy && hits.isEmpty) button('重新检索', search),
+      ],
+    );
+    final evidence = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text('课堂原文 · 本地匹配', style: title),
+        Text(
+          '点开查看原文。以下是按问题找到的相关内容。',
+          style: prism.AppTextStyle.footnote.of(context),
+        ),
+        for (final h in hits) ...[
+          const SizedBox(height: 12),
+          sourceRow(
+            h.label,
+            () => open(h.key),
+            () => setState(() {
+              if (!excluded.add(h.key)) excluded.remove(h.key);
+            }),
+            removed: excluded.contains(h.key),
+          ),
+          if (!excluded.contains(h.key)) Text(h.excerpt),
+        ],
+      ],
+    );
+    return LayoutBuilder(
+      builder: (_, box) {
+        if (box.maxWidth >= 680)
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(child: SingleChildScrollView(child: intro)),
+              const SizedBox(width: 28),
+              Expanded(flex: 2, child: SingleChildScrollView(child: evidence)),
+            ],
+          );
+        return SingleChildScrollView(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [intro, const SizedBox(height: 16), evidence],
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final title = prism.AppTextStyle.headline.of(context);
     return SizedBox(
-      height: MediaQuery.sizeOf(context).height * .78,
+      height: MediaQuery.sizeOf(context).height * .82,
       child: Padding(
-        padding: const EdgeInsets.fromLTRB(18, 12, 18, 8),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
         child: Column(
           children: [
             Row(
               children: [
                 Expanded(
+                  flex: 2,
                   child: Text(
-                    '${course.project.name} · 学习工作台',
+                    fromChat
+                        ? course.project.name
+                        : '${course.project.name} · 学习工作台',
                     style: title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
-                prism.TextButton(
-                  onPressed: () => Navigator.pop(context),
-                  child: const Text('返回课堂'),
+                Flexible(
+                  flex: 3,
+                  child: button(
+                    reviewing
+                        ? (fromChat ? '回到问题' : '课程提问')
+                        : (fromChat ? '复习地图' : '复习地图 · 查看'),
+                    () => reviewing
+                        ? setState(() => reviewing = false)
+                        : review(),
+                  ),
+                ),
+                Flexible(
+                  flex: 3,
+                  child: prism.TextButton(
+                    onPressed: () => Navigator.pop(context),
+                    child: Text(fromChat ? '返回聊天' : '返回课堂'),
+                  ),
                 ),
               ],
             ),
-            Wrap(
-              children: [
-                button('课程提问', () => setState(() => reviewing = false)),
-                button('复习地图 · 查看', () => review()),
-              ],
-            ),
             if (busy) const prism.ActivityIndicator(size: 16),
-            if (notice.isNotEmpty) Text(notice),
+            if (notice.isNotEmpty)
+              Semantics(liveRegion: true, child: Text(notice)),
             Expanded(
-              child: ListView(
-                key: ValueKey(reviewing),
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                children: reviewing
-                    ? mapView(title)
-                    : [
-                        prism.TextField(
-                          controller: input,
-                          minLines: 1,
-                          maxLines: 3,
-                          decoration: const prism.InputDecoration(
-                            hintText: '输入概念或疑问',
-                            border: prism.AppShape.input,
-                          ),
-                        ),
-                        Wrap(
-                          children: [
-                            button('本地检索', search),
-                            if (hits.isNotEmpty) button('用 Flash 解释并举例', ask),
-                          ],
-                        ),
-                        if (hits.isNotEmpty) ...[
-                          Text(
-                            '仅点击解释时发送下方问题和节选 · 无推理',
-                            style: prism.AppTextStyle.footnote.of(context),
-                          ),
-                          Text(question, style: title),
-                          if (answer.isNotEmpty)
-                            prism.SelectableText(
-                              answer,
-                              style: prism.AppTextStyle.body.of(context),
-                            ),
-                          button(
-                            '标记到复习地图',
-                            () => review(
-                              StudyNote(
-                                clipStudy(question, 52),
-                                [
-                                  if (question.runes.length > 52) question,
-                                  answer,
-                                ].join('\n'),
-                                {
-                                  for (final (i, h) in hits.indexed)
-                                    h.key: '[${i + 1}] ${h.label}',
-                                },
+              child: fromChat && !reviewing
+                  ? desk(title)
+                  : ListView(
+                      key: ValueKey(reviewing),
+                      padding: const EdgeInsets.symmetric(vertical: 12),
+                      children: reviewing
+                          ? mapView(title)
+                          : [
+                              if (latest case final note?)
+                                Align(
+                                  alignment: Alignment.centerLeft,
+                                  child: button(
+                                    '继续复习 · ${note.title}',
+                                    () => review(),
+                                  ),
+                                ),
+                              prism.TextField(
+                                controller: input,
+                                minLines: 1,
+                                maxLines: 3,
+                                decoration: const prism.InputDecoration(
+                                  hintText: '输入概念或疑问',
+                                  border: prism.AppShape.input,
+                                ),
                               ),
-                            ),
-                          ),
-                          for (final (i, h) in hits.indexed) ...[
-                            Align(
-                              alignment: Alignment.centerLeft,
-                              child: button(
-                                '[${i + 1}] ${h.label}',
-                                () => open(h.key),
+                              Wrap(
+                                children: [
+                                  button('本地检索', search),
+                                  if (hits.isNotEmpty)
+                                    button('用 Flash 解释并举例', ask),
+                                ],
                               ),
-                            ),
-                            Text(h.excerpt),
-                          ],
-                        ],
-                      ],
-              ),
+                              if (hits.isNotEmpty) ...[
+                                Text(
+                                  '仅点击解释时发送下方问题和节选 · 无推理',
+                                  style: prism.AppTextStyle.footnote.of(
+                                    context,
+                                  ),
+                                ),
+                                Text(question, style: title),
+                                if (answer.isNotEmpty)
+                                  prism.SelectableText(
+                                    answer,
+                                    style: prism.AppTextStyle.body.of(context),
+                                  ),
+                                button(
+                                  '标记到复习地图',
+                                  () => review(
+                                    StudyNote(
+                                      clipStudy(question, 52),
+                                      [
+                                        if (question.runes.length > 52)
+                                          question,
+                                        answer,
+                                      ].join('\n'),
+                                      {
+                                        for (final (i, h) in hits.indexed)
+                                          h.key: '[${i + 1}] ${h.label}',
+                                      },
+                                    ),
+                                  ),
+                                ),
+                                for (final (i, h) in hits.indexed) ...[
+                                  Align(
+                                    alignment: Alignment.centerLeft,
+                                    child: button(
+                                      '[${i + 1}] ${h.label}',
+                                      () => open(h.key),
+                                    ),
+                                  ),
+                                  Text(h.excerpt),
+                                ],
+                              ],
+                            ],
+                    ),
             ),
           ],
         ),

@@ -1333,6 +1333,122 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     );
   }
 
+  Future<void> _openStudy(
+    ChatSession session, {
+    ClassroomSnippet? snippet,
+    String? selected,
+    ChatMessage? question,
+    ChatMessage? reply,
+  }) async {
+    final project = _project;
+    if (project == null || !isCurrentSession(session)) return;
+    if (question != null) await _readClassroom(session.id);
+    if (!mounted || !isCurrentSession(session) || _project?.id != project.id)
+      return;
+    bool allowed() =>
+        mounted &&
+        isCurrentSession(session) &&
+        _project?.id == project.id &&
+        _projectContextAvailable(session) &&
+        !_storageReadOnly &&
+        !_deletionPending(session) &&
+        (question == null ||
+            (session.messages.contains(question) &&
+                session.messages.contains(reply) &&
+                _policyFor(session).allowsQuestion(question)));
+    if (!allowed()) return;
+    final course = StudyCourse(
+      owner: session,
+      project: project,
+      frozen: _visibleClassroom(session),
+      sessions: () => _sessions.where((s) => !_deletionPending(s)).toList(),
+      allowed: allowed,
+      files: () => _workspace
+          .filesFor(project.id, includeGlobal: false)
+          .where((f) => _policyFor(session).allowedWorkspaceIds.contains(f.id))
+          .toList(),
+      rooms: _classroomStore,
+      index: _projectRetrieval,
+      savedAnswers: () => [
+        for (final entry in _knowledge.values)
+          if (_knowledgeAccess.reusable(
+                entry,
+                session,
+                allowedWorkspaceIds: _policyFor(
+                  session,
+                ).allowedWorkspaceIds.toSet(),
+              )
+              case final source?)
+            if (source.owner.projectId == project.id &&
+                !_deletionPending(source.owner))
+              StudyHit('answer/${entry.id}', entry.title, entry.quote.text),
+      ],
+    );
+    final focus = snippet == null
+        ? null
+        : course
+              .passages(session, course.frozen)
+              .where((h) => h.id == snippet.id && h.raw == snippet.text)
+              .firstOrNull;
+    final sheet = StudySheet(
+      course: course,
+      focus: focus,
+      selection: selected ?? question?.content,
+      reply: reply?.content,
+      client: _client,
+      credential: () => allowed() ? _apiKey : null,
+    );
+    if (question == null) {
+      await prism.showFormSheet<void>(context: context, builder: (_) => sheet);
+      return;
+    }
+    // A project answer stays mounted under the desk, including its reading
+    // anchor and composer. Prism's standard form sheet is capped at 440px.
+    final offset = _scroll.hasClients ? _scroll.offset : null;
+    _endComposerEditing();
+    final route = RawDialogRoute<void>(
+      barrierDismissible: true,
+      barrierLabel: '返回聊天',
+      barrierColor: const Color(0x55000000),
+      pageBuilder: (ctx, _, _) => SafeArea(
+        child: Padding(
+          padding: EdgeInsets.fromLTRB(
+            10,
+            10,
+            10,
+            10 + MediaQuery.viewInsetsOf(ctx).bottom,
+          ),
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 1000),
+              child: prism.Surface(
+                color: prism.SurfaceLevel.page.colorOf(
+                  prism.Theme.of(ctx).colorScheme,
+                ),
+                shape: prism.formSheetShape,
+                clipBehavior: Clip.antiAlias,
+                child: MediaQuery.removeViewInsets(
+                  context: ctx,
+                  removeBottom: true,
+                  child: DefaultTextStyle(
+                    style: prism.AppTextStyle.body.of(ctx),
+                    child: sheet,
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await Navigator.of(context, rootNavigator: true).push(route);
+    await route.completed;
+    if (mounted && isCurrentSession(session) && offset != null) {
+      _pendingOffset = offset;
+      _scheduleFollow();
+    }
+  }
+
   Future<void> _openClassroom() async {
     if (!_canNavigate || _uploading) return;
     final session = _activeSession;
@@ -1350,69 +1466,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         onStudy: _project == null || _storageReadOnly
             ? null
             : (snippet, selected) {
-                final project = _project;
-                if (project == null || !isCurrentSession(session)) return;
-                bool allowed() =>
-                    mounted &&
-                    isCurrentSession(session) &&
-                    _project?.id == project.id &&
-                    _projectContextAvailable(session) &&
-                    !_storageReadOnly &&
-                    !_deletionPending(session);
-                final course = StudyCourse(
-                  owner: session,
-                  project: project,
-                  frozen: _visibleClassroom(session),
-                  sessions: () =>
-                      _sessions.where((s) => !_deletionPending(s)).toList(),
-                  allowed: allowed,
-                  files: () => _workspace
-                      .filesFor(project.id, includeGlobal: false)
-                      .where(
-                        (f) => _policyFor(
-                          session,
-                        ).allowedWorkspaceIds.contains(f.id),
-                      )
-                      .toList(),
-                  rooms: _classroomStore,
-                  index: _projectRetrieval,
-                  savedAnswers: () => [
-                    for (final entry in _knowledge.values)
-                      if (_knowledgeAccess.reusable(
-                            entry,
-                            session,
-                            allowedWorkspaceIds: _policyFor(
-                              session,
-                            ).allowedWorkspaceIds.toSet(),
-                          )
-                          case final source?)
-                        if (source.owner.projectId == project.id &&
-                            !_deletionPending(source.owner))
-                          StudyHit(
-                            'answer/${entry.id}',
-                            entry.title,
-                            entry.quote.text,
-                          ),
-                  ],
-                );
-                final focus = snippet == null
-                    ? null
-                    : course
-                          .passages(session, course.frozen)
-                          .where(
-                            (h) => h.id == snippet.id && h.raw == snippet.text,
-                          )
-                          .firstOrNull;
-                prism.showFormSheet<void>(
-                  context: context,
-                  builder: (_) => StudySheet(
-                    course: course,
-                    focus: focus,
-                    selection: selected,
-                    client: _client,
-                    credential: () => allowed() ? _apiKey : null,
-                  ),
-                );
+                _openStudy(session, snippet: snippet, selected: selected);
               },
         onEnter: _storageReadOnly ? null : () => _enterClassroom(session),
         onStart: () => _startClassroom(session),
@@ -5565,6 +5619,28 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                   run != null && identical(run.reply, message);
                               return MessageBubble(
                                 message: message,
+                                onStudy:
+                                    i > 0 &&
+                                        !message.isUser &&
+                                        message.status ==
+                                            MessageStatus.completed &&
+                                        message.content.isNotEmpty &&
+                                        _project != null &&
+                                        !_storageReadOnly &&
+                                        !message.workspaceSourceRevoked &&
+                                        ownerSession.messages[i - 1].isUser &&
+                                        ownerSession.messages[i - 1].content
+                                            .trim()
+                                            .isNotEmpty &&
+                                        _policyFor(ownerSession).allowsQuestion(
+                                          ownerSession.messages[i - 1],
+                                        )
+                                    ? () => _openStudy(
+                                        ownerSession,
+                                        question: ownerSession.messages[i - 1],
+                                        reply: message,
+                                      )
+                                    : null,
                                 historyHit: _searchHitFor(message),
                                 readingStart:
                                     switch (_readingAnchors[ownerSession.id]) {
