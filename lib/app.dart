@@ -65,6 +65,7 @@ import 'storage/classroom_audio_job_store.dart';
 import 'storage/classroom_store.dart';
 import 'screens/study_sheet.dart';
 import 'services/study.dart';
+import 'services/study_map.dart';
 import 'screens/classroom_sheet.dart';
 import 'models/workspace.dart';
 import 'models/generation_settings.dart';
@@ -920,6 +921,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         }
       }
       if (!mounted) return;
+      for (final id in journal.keys) {
+        await StudyMap(id).clear();
+      }
       final confirmed = await _workspaceStore.acknowledgeProjectDeletions(
         journal.keys.toSet(),
       );
@@ -1372,6 +1376,24 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                       .toList(),
                   rooms: _classroomStore,
                   index: _projectRetrieval,
+                  savedAnswers: () => [
+                    for (final entry in _knowledge.values)
+                      if (_knowledgeAccess.reusable(
+                            entry,
+                            session,
+                            allowedWorkspaceIds: _policyFor(
+                              session,
+                            ).allowedWorkspaceIds.toSet(),
+                          )
+                          case final source?)
+                        if (source.owner.projectId == project.id &&
+                            !_deletionPending(source.owner))
+                          StudyHit(
+                            'answer/${entry.id}',
+                            entry.title,
+                            entry.quote.text,
+                          ),
+                  ],
                 );
                 final focus = snippet == null
                     ? null

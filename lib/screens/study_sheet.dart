@@ -3,6 +3,7 @@ import 'package:flutter/widgets.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 import '../api/deepseek_client.dart';
 import '../services/study.dart';
+import '../services/study_map.dart';
 
 class StudySheet extends StatefulWidget {
   const StudySheet({
@@ -31,6 +32,77 @@ class _StudySheetState extends State<StudySheet> {
   List<StudyHit> hits = [];
   String question = '', answer = '', notice = '';
   bool busy = false;
+  late final store = StudyMap(course.project.id);
+  List<StudyNote> notes = [];
+  bool reviewing = false;
+  void review([StudyNote? add]) => run(() async {
+    final current = await store.load();
+    if (add != null) {
+      current.insert(0, add);
+      await store.save(current);
+    }
+    notes = current;
+    reviewing = true;
+  });
+  void change(void Function(List<StudyNote>) modify) => run(() async {
+    final next = notes.toList();
+    modify(next);
+    await store.save(next);
+    notes = next;
+  });
+  Future<void> edit(int index) async {
+    final n = notes[index];
+    final updated = await prism.showFormSheet<StudyNote>(
+      context: context,
+      builder: (_) => _EditNote(note: n),
+    );
+    if (mounted && updated != null) change((list) => list[index] = updated);
+  }
+
+  List<Widget> mapView(TextStyle title) {
+    final saved = course.savedAnswers();
+    return [
+      Text('复习地图', style: title),
+      if (notes.isEmpty) const Text('在检索结果中标记疑问，或从资料库加入收藏的聊天答案。'),
+      for (final (i, n) in notes.indexed) ...[
+        const SizedBox(height: 16),
+        Text(n.title, style: title),
+        if (n.body.isNotEmpty) Text(n.body),
+        for (final e in n.sources.entries)
+          Align(
+            alignment: Alignment.centerLeft,
+            child: button(e.value, () => open(e.key)),
+          ),
+        Wrap(
+          children: [
+            button('编辑', () => edit(i)),
+            if (i > 0)
+              button(
+                '上移',
+                () => change((list) => list.insert(i - 1, list.removeAt(i))),
+              ),
+            if (i > 0)
+              button(
+                '并入上一条',
+                () => change((list) {
+                  list[i - 1] = list[i - 1].merge(list.removeAt(i));
+                }),
+              ),
+            button('移除', () => change((list) => list.removeAt(i))),
+          ],
+        ),
+      ],
+      if (saved.isNotEmpty) ...[
+        Text('资料库 · 收藏的聊天答案', style: title),
+        for (final h in saved)
+          button(
+            '加入 · ${h.label}',
+            () => review(StudyNote(h.label, '', {h.key: '查看收藏原文'})),
+          ),
+      ],
+    ];
+  }
+
   @override
   void initState() {
     super.initState();
@@ -145,50 +217,75 @@ class _StudySheetState extends State<StudySheet> {
                 ),
               ],
             ),
+            Wrap(
+              children: [
+                button('课程提问', () => setState(() => reviewing = false)),
+                button('复习地图 · 查看', () => review()),
+              ],
+            ),
             if (busy) const prism.ActivityIndicator(size: 16),
             if (notice.isNotEmpty) Text(notice),
             Expanded(
               child: ListView(
+                key: ValueKey(reviewing),
                 padding: const EdgeInsets.symmetric(vertical: 12),
-                children: [
-                  prism.TextField(
-                    controller: input,
-                    minLines: 1,
-                    maxLines: 3,
-                    decoration: const prism.InputDecoration(
-                      hintText: '输入概念或疑问',
-                      border: prism.AppShape.input,
-                    ),
-                  ),
-                  Wrap(
-                    children: [
-                      button('本地检索', search),
-                      if (hits.isNotEmpty) button('用 Flash 解释并举例', ask),
-                    ],
-                  ),
-                  if (hits.isNotEmpty) ...[
-                    Text(
-                      '仅点击解释时发送下方问题和节选 · 无推理',
-                      style: prism.AppTextStyle.footnote.of(context),
-                    ),
-                    Text(question, style: title),
-                    if (answer.isNotEmpty)
-                      prism.SelectableText(
-                        answer,
-                        style: prism.AppTextStyle.body.of(context),
-                      ),
-                    for (final (i, h) in hits.indexed) ...[
-                      Align(
-                        alignment: Alignment.centerLeft,
-                        child: button(
-                          '[${i + 1}] ${h.label}',
-                          () => open(h.key),
+                children: reviewing
+                    ? mapView(title)
+                    : [
+                        prism.TextField(
+                          controller: input,
+                          minLines: 1,
+                          maxLines: 3,
+                          decoration: const prism.InputDecoration(
+                            hintText: '输入概念或疑问',
+                            border: prism.AppShape.input,
+                          ),
                         ),
-                      ),
-                      Text(h.excerpt),
-                    ],
-                  ],
-                ],
+                        Wrap(
+                          children: [
+                            button('本地检索', search),
+                            if (hits.isNotEmpty) button('用 Flash 解释并举例', ask),
+                          ],
+                        ),
+                        if (hits.isNotEmpty) ...[
+                          Text(
+                            '仅点击解释时发送下方问题和节选 · 无推理',
+                            style: prism.AppTextStyle.footnote.of(context),
+                          ),
+                          Text(question, style: title),
+                          if (answer.isNotEmpty)
+                            prism.SelectableText(
+                              answer,
+                              style: prism.AppTextStyle.body.of(context),
+                            ),
+                          button(
+                            '标记到复习地图',
+                            () => review(
+                              StudyNote(
+                                clipStudy(question, 52),
+                                [
+                                  if (question.runes.length > 52) question,
+                                  answer,
+                                ].join('\n'),
+                                {
+                                  for (final (i, h) in hits.indexed)
+                                    h.key: '[${i + 1}] ${h.label}',
+                                },
+                              ),
+                            ),
+                          ),
+                          for (final (i, h) in hits.indexed) ...[
+                            Align(
+                              alignment: Alignment.centerLeft,
+                              child: button(
+                                '[${i + 1}] ${h.label}',
+                                () => open(h.key),
+                              ),
+                            ),
+                            Text(h.excerpt),
+                          ],
+                        ],
+                      ],
               ),
             ),
           ],
@@ -196,4 +293,60 @@ class _StudySheetState extends State<StudySheet> {
       ),
     );
   }
+}
+
+class _EditNote extends StatefulWidget {
+  const _EditNote({required this.note});
+  final StudyNote note;
+  @override
+  State<_EditNote> createState() => _EditNoteState();
+}
+
+class _EditNoteState extends State<_EditNote> {
+  late final title = TextEditingController(text: widget.note.title);
+  late final body = TextEditingController(text: widget.note.body);
+  @override
+  void dispose() {
+    title.dispose();
+    body.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => SingleChildScrollView(
+    padding: const EdgeInsets.all(18),
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        prism.TextField(
+          key: const ValueKey('study-title'),
+          controller: title,
+          decoration: const prism.InputDecoration(
+            hintText: '概念或疑问',
+            border: prism.AppShape.input,
+          ),
+        ),
+        const SizedBox(height: 10),
+        prism.TextField(
+          controller: body,
+          minLines: 3,
+          maxLines: 8,
+          decoration: const prism.InputDecoration(
+            hintText: '写下自己的理解',
+            border: prism.AppShape.input,
+          ),
+        ),
+        prism.TextButton(
+          onPressed: () {
+            if (title.text.trim().isNotEmpty)
+              Navigator.pop(
+                context,
+                widget.note.edit(title.text.trim(), body.text),
+              );
+          },
+          child: const Text('保存笔记'),
+        ),
+      ],
+    ),
+  );
 }

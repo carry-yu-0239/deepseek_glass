@@ -38,6 +38,7 @@ class StudyCourse {
     required this.files,
     required this.rooms,
     required this.index,
+    required this.savedAnswers,
   });
   final ChatSession owner;
   final ChatProject project;
@@ -47,6 +48,7 @@ class StudyCourse {
   final List<WorkspaceFile> Function() files;
   final ClassroomStore rooms;
   final ProjectRetrieval index;
+  final List<StudyHit> Function() savedAnswers;
 
   bool permits(ChatSession s) =>
       allowed() &&
@@ -100,6 +102,8 @@ class StudyCourse {
 
   Future<StudyHit?> resolve(String key) async {
     if (!permits(owner)) return null;
+    if (key.startsWith('answer/'))
+      return savedAnswers().where((h) => h.key == key).firstOrNull;
     final parts = jsonDecode(key) as List;
     if (parts.length == 2 && parts.first == 'file') {
       final c = ProjectCitation.fromJson(parts.last);

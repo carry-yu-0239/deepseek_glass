@@ -69,6 +69,18 @@ void main() {
       expect(call.history.single.content, contains('栈帧'));
       expect(call.history.single.content, isNot(contains('课外')));
       expect(call.history.single.content, isNot(contains('新增')));
+      await tap(find.text('标记到复习地图'));
+      await tap(find.text('编辑'));
+      await tester.enterText(
+        find.byKey(const ValueKey('study-title')),
+        'CALL 返回地址与栈帧',
+      );
+      await tap(find.text('保存笔记'));
+      await tap(find.text('课程提问'));
+      await tap(find.text('本地检索'));
+      await tap(find.text('复习地图 · 查看'));
+      expect(find.text('CALL 返回地址与栈帧'), findsOneWidget);
+      expect(find.text('课堂答复'), findsOneWidget);
       rooms.changed = true;
       await tap(find.textContaining('第一课 · 约'));
       expect(find.text('来源已失效'), findsOneWidget);
