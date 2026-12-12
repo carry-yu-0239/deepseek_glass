@@ -284,6 +284,7 @@ class _ClassroomIndexSheetState extends State<_ClassroomIndexSheet> {
   );
 }
 
+typedef StudyOpen = void Function(ClassroomSnippet? snippet, String? selection);
 Future<void> showClassroom(
   BuildContext context, {
   required ValueListenable<ClassroomViewState> state,
@@ -294,6 +295,7 @@ Future<void> showClassroom(
   required Future<void> Function() onStop,
   required Future<void> Function() onAddFiles,
   required Future<void> Function(String id) onRemoveFile,
+  StudyOpen? onStudy,
   required void Function(ClassroomQuote) onQuote,
   List<ClassroomQuote> initialQuotes = const [],
 }) => prism.showFormSheet<void>(
@@ -307,6 +309,7 @@ Future<void> showClassroom(
     onStop: onStop,
     onAddFiles: onAddFiles,
     onRemoveFile: onRemoveFile,
+    onStudy: onStudy,
     onQuote: onQuote,
     initialQuotes: initialQuotes,
   ),
@@ -323,6 +326,7 @@ class ClassroomSheet extends StatefulWidget {
     required this.onStop,
     required this.onAddFiles,
     required this.onRemoveFile,
+    this.onStudy,
     required this.onQuote,
     this.initialQuotes = const [],
   });
@@ -331,6 +335,7 @@ class ClassroomSheet extends StatefulWidget {
   final Future<void> Function() onStart, onStop, onAddFiles;
   final Future<void> Function()? onResumePending, onEnter, onJoinLive;
   final Future<void> Function(String id) onRemoveFile;
+  final StudyOpen? onStudy;
   final void Function(ClassroomQuote) onQuote;
   final List<ClassroomQuote> initialQuotes;
 
@@ -542,6 +547,26 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                             canQuote: state.modeEnabled,
                           ),
                       ] else ...[
+                        if (widget.onStudy != null && state.modeEnabled)
+                          SliverToBoxAdapter(
+                            child: Wrap(
+                              alignment: WrapAlignment.center,
+                              children: [
+                                prism.TextButton(
+                                  onPressed: () => widget.onStudy!(null, null),
+                                  child: const Text('学习工作台'),
+                                ),
+                                if (state.snippets.isNotEmpty)
+                                  prism.TextButton(
+                                    onPressed: () => widget.onStudy!(
+                                      state.snippets.last,
+                                      null,
+                                    ),
+                                    child: const Text('刚才这段没听懂'),
+                                  ),
+                              ],
+                            ),
+                          ),
                         SliverPadding(
                           padding: const EdgeInsets.fromLTRB(16, 3, 16, 12),
                           sliver: SliverToBoxAdapter(
@@ -823,6 +848,7 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
             padding: const EdgeInsets.only(bottom: 8),
             child: _TranscriptRow(
               snippet: snippet,
+              study: canQuote ? widget.onStudy : null,
               onQuote: canQuote && _quotes.length < ClassroomQuote.limit
                   ? (range) => _quote(snippet, range)
                   : null,
@@ -948,7 +974,12 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
 }
 
 class _TranscriptRow extends StatelessWidget {
-  const _TranscriptRow({required this.snippet, required this.onQuote});
+  final StudyOpen? study;
+  const _TranscriptRow({
+    this.study,
+    required this.snippet,
+    required this.onQuote,
+  });
 
   final ClassroomSnippet snippet;
   final ValueChanged<TextRange>? onQuote;
@@ -990,10 +1021,15 @@ class _TranscriptRow extends StatelessWidget {
             style: prism.AppTextStyle.body
                 .of(context)
                 .copyWith(color: scheme.onSurface),
-            contextMenuBuilder: onQuote == null
+            contextMenuBuilder: onQuote == null && study == null
                 ? null
-                : (context, editable) =>
-                      _selectionMenu(context, editable, onQuote!),
+                : (context, editable) => _selectionMenu(
+                    context,
+                    editable,
+                    onQuote,
+                    study,
+                    snippet,
+                  ),
           ),
         ],
       ),
@@ -1010,7 +1046,9 @@ class _TranscriptRow extends StatelessWidget {
 Widget _selectionMenu(
   BuildContext context,
   EditableTextState editable,
-  ValueChanged<TextRange> quote,
+  ValueChanged<TextRange>? quote,
+  StudyOpen? study,
+  ClassroomSnippet snippet,
 ) {
   final value = editable.textEditingValue;
   final selection = value.selection;
@@ -1045,14 +1083,23 @@ Widget _selectionMenu(
                 editable.copySelection(SelectionChangedCause.toolbar),
             child: const Text('复制'),
           ),
-          prism.TextButton(
-            key: const ValueKey('classroom-quote-selection'),
-            onPressed: () {
-              editable.hideToolbar();
-              quote(selection);
-            },
-            child: const Text('引用所选文字'),
-          ),
+          if (study != null)
+            prism.TextButton(
+              onPressed: () {
+                editable.hideToolbar();
+                study(snippet, selected);
+              },
+              child: const Text('追问'),
+            ),
+          if (quote != null)
+            prism.TextButton(
+              key: const ValueKey('classroom-quote-selection'),
+              onPressed: () {
+                editable.hideToolbar();
+                quote(selection);
+              },
+              child: const Text('引用所选文字'),
+            ),
         ],
       ),
     ),

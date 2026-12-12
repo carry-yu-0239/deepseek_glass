@@ -62,13 +62,13 @@ class ProjectRetrieval {
     ];
     if (available.isEmpty) return const [];
     final exactIds = exact?.map((entry) => entry.fileId).toSet();
-    final queryTerms = _terms(query);
+    final queryTerms = evidenceTerms(query);
     final deck = exactIds == null
         ? available
         : available.where((file) => exactIds.contains(file.id)).toList();
     deck.sort((a, b) {
-      final scoreA = _terms(a.name).where(queryTerms.contains).length;
-      final scoreB = _terms(b.name).where(queryTerms.contains).length;
+      final scoreA = evidenceTerms(a.name).where(queryTerms.contains).length;
+      final scoreB = evidenceTerms(b.name).where(queryTerms.contains).length;
       return scoreA == scoreB
           ? b.addedAt.compareTo(a.addedAt)
           : scoreB.compareTo(scoreA);
@@ -168,7 +168,7 @@ const _stop = {
   'how',
 };
 
-Iterable<String> _terms(String source) sync* {
+Iterable<String> evidenceTerms(String source) sync* {
   for (final match in _tokens.allMatches(source.toLowerCase())) {
     final word = match.group(0)!;
     if (word.codeUnitAt(0) < 0x3400 || word.length == 1) {
@@ -184,14 +184,14 @@ Iterable<String> _terms(String source) sync* {
 
 List<_Passage> _rank((String, List<_Passage>) input) {
   final (query, corpus) = input;
-  final wanted = _terms(query).take(256).toSet();
+  final wanted = evidenceTerms(query).take(256).toSet();
   if (wanted.isEmpty || corpus.isEmpty) return const [];
   final texts = [
     for (final passage in corpus)
       [
-        ..._terms(passage.text),
-        ..._terms(passage.name),
-        ..._terms(passage.name),
+        ...evidenceTerms(passage.text),
+        ...evidenceTerms(passage.name),
+        ...evidenceTerms(passage.name),
       ],
   ];
   final ranking = EvidenceBm25(texts, wanted);

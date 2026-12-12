@@ -1,3 +1,6 @@
+import 'package:deepseek_glass/models/document_location.dart';
+import 'package:deepseek_glass/models/workspace.dart';
+import 'package:deepseek_glass/storage/workspace_store.dart';
 import 'dart:async';
 import 'dart:io';
 
@@ -20,6 +23,86 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 void main() {
+  testWidgets(
+    'study through classroom resolves two lessons and slide, revokes stale originals',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(390, 844);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final captured =
+          <({List<ChatMessage> history, GenerationSettings settings})>[];
+      final rooms = _Lessons();
+      await tester.pumpWidget(
+        buildGlassSeekApp(
+          liquidGlass: null,
+          store: _CourseMemory(),
+          workspaceStore: _CourseFiles(),
+          classroomStore: rooms,
+          clientFactory: () => _Client(captured),
+        ),
+      );
+      await tester.pumpAndSettle();
+      Future<void> tap(Finder target) async {
+        await tester.ensureVisible(target);
+        await tester.pumpAndSettle();
+        await tester.tap(target);
+        await tester.pumpAndSettle();
+      }
+
+      await tap(find.text('课堂'));
+      await tap(find.text('刚才这段没听懂'));
+      expect(find.text('计组 · 学习工作台'), findsOneWidget);
+      expect(captured, isEmpty);
+      for (final label in ['第一课 · 约', '第二课 · 约', '第 7 页']) {
+        await tap(find.textContaining(label));
+        expect(find.textContaining(label), findsWidgets);
+        await tap(find.text('返回工作台'));
+      }
+      rooms.append = true;
+      await tap(find.text('用 Flash 解释并举例'));
+      final call = captured.single;
+      expect(call.settings.thinking, isFalse);
+      expect(call.settings.maxTokens, 400);
+      expect(call.settings.model, 'deepseek-flash');
+      expect(call.history.single.content, contains('栈帧'));
+      expect(call.history.single.content, isNot(contains('课外')));
+      expect(call.history.single.content, isNot(contains('新增')));
+      await tap(find.text('标记到复习地图'));
+      await tap(find.text('编辑'));
+      await tester.enterText(
+        find.byKey(const ValueKey('study-title')),
+        'CALL 返回地址与栈帧',
+      );
+      await tap(find.text('保存笔记'));
+      await tap(find.text('课程提问'));
+      await tap(find.text('本地检索'));
+      await tap(find.text('复习地图 · 查看'));
+      expect(find.text('CALL 返回地址与栈帧'), findsOneWidget);
+      expect(find.text('课堂答复'), findsOneWidget);
+      await tap(find.text('练习 · 返回地址'));
+      await tap(find.text('看提示'));
+      await tap(find.text('105'));
+      expect(find.textContaining('提示后答对'), findsOneWidget);
+      await tap(find.text('105'));
+      expect(find.textContaining('重做答对'), findsOneWidget);
+      expect(find.textContaining('独立答对 0/4'), findsOneWidget);
+      await tap(find.text('换一题'));
+      await tap(find.text('242'));
+      expect(find.textContaining('独立答对 1/4 · 待复习'), findsOneWidget);
+      await tap(find.text('换一题'));
+      await tap(find.text('516'));
+      expect(find.textContaining('独立答对 2/4'), findsOneWidget);
+      rooms.changed = true;
+      await tap(find.textContaining('第一课 · 约'));
+      expect(find.text('来源已失效'), findsOneWidget);
+      rooms.deleted = true;
+      await tap(find.textContaining('第 7 页'));
+      expect(find.text('来源已失效'), findsOneWidget);
+    },
+  );
   testWidgets('classroom continuation keeps the verified context and prefix', (
     tester,
   ) async {
@@ -736,5 +819,72 @@ class _HeldClassroom extends ClassroomStore {
   Future<ClassroomSnapshot> read(String chatId) {
     calls++;
     return ready.future;
+  }
+}
+
+class _CourseMemory extends _Memory {
+  @override
+  Future<({List<ChatSession> sessions, String? activeId})>
+  readSessions() async => (
+    sessions: [
+      for (final (id, name) in [('two', '第二课'), ('one', '第一课'), ('out', '其他')])
+        ChatSession(
+          id: id,
+          name: name,
+          projectId: id == 'out' ? 'other' : 'cs',
+          classroomMode: true,
+          hasClassroomRecord: true,
+        ),
+    ],
+    activeId: 'two',
+  );
+}
+
+class _CourseFiles extends WorkspaceStore {
+  @override
+  Future<WorkspaceSnapshot> read() async => const WorkspaceSnapshot(
+    projects: [
+      ChatProject(id: 'cs', name: '计组'),
+      ChatProject(id: 'other', name: '其他'),
+    ],
+  );
+}
+
+class _Lessons extends ClassroomStore {
+  bool changed = false, deleted = false, append = false;
+  @override
+  Future<ClassroomSnapshot> read(String chatId) async {
+    final date = DateTime(2026, 1, chatId == 'two' ? 2 : 1);
+    return ClassroomSnapshot(
+      segments: [
+        ClassroomSegment(
+          id: 'C1',
+          startedAt: date,
+          endedAt: date,
+          text: switch (chatId) {
+            'two' => 'CALL 的返回地址是什么？',
+            'one' => changed ? '不同原文' : 'CALL 将返回地址保存在栈帧中。',
+            _ => 'CALL 课外',
+          },
+        ),
+        if (append)
+          ClassroomSegment(
+            id: 'C2',
+            startedAt: date,
+            endedAt: date,
+            text: 'CALL 新增',
+          ),
+      ],
+      documents: [
+        if (!deleted && chatId == 'two')
+          ClassroomDocument(
+            id: 'D1',
+            name: '计组.pdf',
+            addedAt: date,
+            chunks: const ['CALL 保存下一条指令地址。'],
+            locations: const [DocumentLocation(page: 7)],
+          ),
+      ],
+    );
   }
 }
