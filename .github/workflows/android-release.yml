@@ -128,34 +128,72 @@ jobs:
 
       - name: Smoke test v0.3.9 on a clean Android emulator
         if: github.head_ref == 'fix/classroom-natural-reference' || steps.release.outputs.tag == 'v0.3.9'
+        timeout-minutes: 17
         shell: bash
         run: |
           set -euo pipefail
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK not set}}"
+          image='system-images;android-30;default;x86_64'
+          log="${RUNNER_TEMP}/glassseek-emulator.log"
+          emu_pid=''
+          phase='KVM and SDK preflight'
+          cleanup() {
+            local rc=$?
+            trap - EXIT
+            if (( rc != 0 )); then
+              echo "::error::Android cold-start check failed in $phase ($rc)."
+              if [[ -s "$log" ]]; then tail -100 "$log"; fi
+              if [[ -n "$emu_pid" ]]; then timeout 10 adb logcat -d -s AndroidRuntime:E || true; fi
+            fi
+            if [[ -n "$emu_pid" ]]; then kill "$emu_pid" 2>/dev/null || true; fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
           test -c /dev/kvm
           sudo setfacl -m "u:$(id -un):rw" /dev/kvm
-          sdk="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          "$sdk/cmdline-tools/latest/bin/sdkmanager" 'platform-tools' 'emulator' 'system-images;android-30;default;x86_64'
           export PATH="$sdk/platform-tools:$PATH"
-          test -x "$sdk/platform-tools/adb"
-          adb version
-          echo no | "$sdk/cmdline-tools/latest/bin/avdmanager" create avd --force --name GlassSeekSmoke039 --package 'system-images;android-30;default;x86_64'
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          answers="$RUNNER_TEMP/glassseek-sdk-answers.txt"
+          printf 'y\n%.0s' {1..100} > "$answers"
+          phase='SDK tooling'
+          echo "[$(date -u +%T)] $phase"
+          if [[ ! -x "$sdk/platform-tools/adb" || ! -x "$sdk/emulator/emulator" ]]; then
+            timeout --kill-after=10s 180s "$sdkmanager" 'platform-tools' 'emulator' < "$answers"
+          fi
+          timeout 10 adb version
+          phase='Android 11 system image'
+          echo "[$(date -u +%T)] $phase"
+          if [[ ! -s "$sdk/system-images/android-30/default/x86_64/package.xml" ]]; then
+            timeout --kill-after=10s 360s "$sdkmanager" "$image" < "$answers"
+          fi
+          phase='AVD creation and boot'
+          echo "[$(date -u +%T)] $phase"
+          printf 'no\n' | timeout --kill-after=5s 45s "$sdk/cmdline-tools/latest/bin/avdmanager" create avd --force --name GlassSeekSmoke039 --package "$image"
           export ANDROID_SERIAL=emulator-5554
-          "$sdk/emulator/emulator" -avd GlassSeekSmoke039 -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -feature -Vulkan > "${RUNNER_TEMP}/glassseek-emulator.log" 2>&1 &
+          timeout 15 adb start-server
+          "$sdk/emulator/emulator" -avd GlassSeekSmoke039 -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -feature -Vulkan </dev/null > "$log" 2>&1 &
           emu_pid=$!
-          trap 'rc=$?; if (( rc != 0 )); then tail -100 "${RUNNER_TEMP}/glassseek-emulator.log"; adb logcat -d -s AndroidRuntime:E || true; fi; kill "$emu_pid" 2>/dev/null || true; exit "$rc"' EXIT
-          timeout 120 adb wait-for-device
-          timeout 240 bash -c 'until [[ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d "\r")" == 1 ]]; do sleep 2; done'
-          adb shell input keyevent 82
+          deadline=$((SECONDS + 240))
+          while [[ "$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" != 1 ]]; do
+            kill -0 "$emu_pid"
+            (( SECONDS < deadline )) || exit 124
+            sleep 2
+          done
+          timeout 15 adb shell input keyevent 82
+          phase='APK install'
+          echo "[$(date -u +%T)] $phase"
           apk=build/app/outputs/flutter-apk/app-release.apk
           package=com.carryyu.glassseek.deepseek_glass
-          adb install "$apk"
-          component="$(adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$package" | tr -d "\r" | tail -n 1)"
+          timeout 90 adb install "$apk"
+          phase='App launch and foreground verification'
+          echo "[$(date -u +%T)] $phase"
+          component="$(timeout 15 adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$package" | tr -d '\r' | tail -n 1)"
           [[ "$component" == "$package/"* ]]
-          adb shell am start -W -n "$component" | tee "${RUNNER_TEMP}/glassseek-launch.log"
+          timeout 30 adb shell am start -W -n "$component" | tee "${RUNNER_TEMP}/glassseek-launch.log"
           grep -q '^Status: ok' "${RUNNER_TEMP}/glassseek-launch.log"
           sleep 8
-          adb shell pidof "$package"
-          adb shell dumpsys activity activities > "${RUNNER_TEMP}/glassseek-activities.log"
+          timeout 15 adb shell pidof "$package"
+          timeout 15 adb shell dumpsys activity activities > "${RUNNER_TEMP}/glassseek-activities.log"
           grep -E 'mResumedActivity|topResumedActivity' "${RUNNER_TEMP}/glassseek-activities.log" | grep -F "$package/"
 
       - name: Gate release publication
