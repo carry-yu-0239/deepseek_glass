@@ -1,0 +1,27 @@
+name: Attach verified study APK to draft 479208893
+on:
+  push:
+    branches: [codex/upload-037-479208893]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  attach:
+    if: github.repository == 'carry-yu-0239/deepseek_glass'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify candidate digest and attach only to empty v0.3.7 draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=carry-yu-0239/deepseek_glass
+          gh api repos/$repo/releases/479208893 | jq -e '.draft and .tag_name=="v0.3.7" and .target_commitish=="206f47bc3906aa3739c70495830b0fee90cc31a4" and (.assets|length)==0' >/dev/null
+          gh api repos/$repo/actions/artifacts/16601082251/zip > candidate.zip
+          echo '5b8abab830b61c7b90c5a7407fc084b0352bb35e596d8cd62c195ab6740409e3  candidate.zip' | sha256sum -c -
+          unzip -j candidate.zip 'build/app/outputs/flutter-apk/*'
+          echo 'd1fdf8301c39ea46dc2a978a2520a28944b05a02b9c0739e41f3553be8d07095  app-release.apk' | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+          for asset in app-release.apk SIGNING.txt SHA256SUMS.txt; do
+            gh api -X POST "https://uploads.github.com/repos/$repo/releases/479208893/assets?name=$asset" -H 'Content-Type: application/octet-stream' --input "$asset" --jq '[.name,.size,.digest]'
+          done
