@@ -2,6 +2,7 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 import '../api/deepseek_client.dart';
+import '../ui/prism_motion.dart';
 import '../services/study.dart';
 import '../services/study_practice.dart';
 import '../services/study_map.dart';
@@ -108,7 +109,6 @@ class _StudySheetState extends State<StudySheet> {
   List<Widget> mapView(TextStyle title) {
     final saved = course.savedAnswers();
     return [
-      Text('复习地图', style: title),
       if (notes.isEmpty) const Text('在检索结果中标记疑问，或从资料库加入收藏的聊天答案。'),
       for (final (i, n) in notes.indexed) ...[
         const SizedBox(height: 16),
@@ -250,7 +250,8 @@ class _StudySheetState extends State<StudySheet> {
       prism.TextButton(onPressed: busy ? null : action, child: Text(label));
   @override
   Widget build(BuildContext context) {
-    final title = prism.AppTextStyle.headline.of(context);
+    final title = prism.AppTextStyle.headline.of(context, emphasized: true);
+    final scheme = prism.Theme.of(context).colorScheme;
     return SizedBox(
       height: MediaQuery.sizeOf(context).height * .78,
       child: Padding(
@@ -262,8 +263,11 @@ class _StudySheetState extends State<StudySheet> {
                 Expanded(
                   child: Text(
                     '${course.project.name} · 学习工作台',
-                    style: title,
-                    maxLines: 1,
+                    style: prism.AppTextStyle.title3.of(
+                      context,
+                      emphasized: true,
+                    ),
+                    maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
@@ -273,21 +277,74 @@ class _StudySheetState extends State<StudySheet> {
                 ),
               ],
             ),
-            Wrap(
-              children: [
-                button('课程提问', () => setState(() => reviewing = false)),
-                button('复习地图 · 查看', () => review()),
-              ],
-            ),
-            if (busy) const prism.ActivityIndicator(size: 16),
-            if (notice.isNotEmpty) Text(notice),
+            if (busy) const Center(child: prism.ActivityIndicator(size: 16)),
+            if (notice.isNotEmpty)
+              Semantics(
+                liveRegion: true,
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxHeight: MediaQuery.sizeOf(context).height * .15,
+                  ),
+                  child: SingleChildScrollView(
+                    child: Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: Text(
+                        notice,
+                        style: prism.AppTextStyle.footnote.of(context),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
             Expanded(
               child: ListView(
                 key: ValueKey(reviewing),
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                children: reviewing
-                    ? mapView(title)
-                    : [
+                keyboardDismissBehavior:
+                    ScrollViewKeyboardDismissBehavior.onDrag,
+                padding: const EdgeInsets.symmetric(vertical: 10),
+                children: [
+                  Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      LayoutBuilder(
+                        builder: (context, bounds) {
+                          if (bounds.maxWidth <
+                                  MediaQuery.textScalerOf(context).scale(14) *
+                                      20 ||
+                              MediaQuery.disableAnimationsOf(context)) {
+                            return Wrap(
+                              spacing: 6,
+                              children: [
+                                button(
+                                  '课程提问',
+                                  () => setState(() => reviewing = false),
+                                ),
+                                button('复习地图 · 查看', () => review()),
+                              ],
+                            );
+                          }
+                          return AbsorbPointer(
+                            absorbing: busy,
+                            child: prism.SegmentedControl<bool>(
+                              segments: const [
+                                (false, '课程提问'),
+                                (true, '复习地图 · 查看'),
+                              ],
+                              value: reviewing,
+                              onChanged: (next) {
+                                if (busy) return;
+                                if (next) {
+                                  review();
+                                } else {
+                                  setState(() => reviewing = false);
+                                }
+                              },
+                            ),
+                          );
+                        },
+                      ),
+                      const SizedBox(height: 16),
+                      if (!reviewing) ...[
                         prism.TextField(
                           controller: input,
                           minLines: 1,
@@ -297,51 +354,83 @@ class _StudySheetState extends State<StudySheet> {
                             border: prism.AppShape.input,
                           ),
                         ),
+                        const SizedBox(height: 10),
                         Wrap(
+                          spacing: 8,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
                           children: [
-                            button('本地检索', search),
+                            ElasticControl(
+                              enabled: !busy,
+                              child: prism.FilledButton(
+                                onPressed: busy ? null : search,
+                                child: const Text('本地检索'),
+                              ),
+                            ),
                             if (hits.isNotEmpty) button('用 Flash 解释并举例', ask),
                           ],
                         ),
-                        if (hits.isNotEmpty) ...[
-                          Text(
-                            '仅点击解释时发送下方问题和节选 · 无推理',
-                            style: prism.AppTextStyle.footnote.of(context),
+                      ],
+                      if (!reviewing && hits.isNotEmpty) ...[
+                        const SizedBox(height: 6),
+                        Text(
+                          '仅点击解释时发送下方问题和节选 · 无推理',
+                          style: prism.AppTextStyle.footnote.of(context),
+                        ),
+                        const SizedBox(height: 20),
+                        Text(question, style: title),
+                        const SizedBox(height: 8),
+                        if (answer.isNotEmpty)
+                          prism.SelectableText(
+                            answer,
+                            style: prism.AppTextStyle.body.of(context),
                           ),
-                          Text(question, style: title),
-                          if (answer.isNotEmpty)
-                            prism.SelectableText(
-                              answer,
-                              style: prism.AppTextStyle.body.of(context),
+                        button(
+                          '标记到复习地图',
+                          () => review(
+                            StudyNote(
+                              clipStudy(question, 52),
+                              [
+                                if (question.runes.length > 52) question,
+                                answer,
+                              ].join('\n'),
+                              {
+                                for (final (i, h) in hits.indexed)
+                                  h.key: '[${i + 1}] ${h.label}',
+                              },
                             ),
-                          button(
-                            '标记到复习地图',
-                            () => review(
-                              StudyNote(
-                                clipStudy(question, 52),
-                                [
-                                  if (question.runes.length > 52) question,
-                                  answer,
-                                ].join('\n'),
-                                {
-                                  for (final (i, h) in hits.indexed)
-                                    h.key: '[${i + 1}] ${h.label}',
-                                },
+                          ),
+                        ),
+                        for (final (i, h) in hits.indexed) ...[
+                          const SizedBox(height: 10),
+                          DecoratedBox(
+                            decoration: ShapeDecoration(
+                              shape: prism.AppShape.lg,
+                              color: scheme.primary.withValues(alpha: .06),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(12, 0, 12, 14),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Align(
+                                    alignment: Alignment.centerLeft,
+                                    child: button(
+                                      '[${i + 1}] ${h.label}',
+                                      () => open(h.key),
+                                    ),
+                                  ),
+                                  Text(h.excerpt),
+                                ],
                               ),
                             ),
                           ),
-                          for (final (i, h) in hits.indexed) ...[
-                            Align(
-                              alignment: Alignment.centerLeft,
-                              child: button(
-                                '[${i + 1}] ${h.label}',
-                                () => open(h.key),
-                              ),
-                            ),
-                            Text(h.excerpt),
-                          ],
                         ],
                       ],
+                    ],
+                  ),
+                  if (reviewing) ...mapView(title),
+                ],
               ),
             ),
           ],

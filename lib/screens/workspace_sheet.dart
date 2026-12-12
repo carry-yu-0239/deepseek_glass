@@ -9,6 +9,7 @@ import '../models/generation_overrides.dart';
 import '../models/generation_settings.dart';
 import '../storage/workspace_store.dart';
 import '../ui/glass_chip.dart';
+import '../ui/adaptive_pair.dart';
 import '../ui/glass_controls.dart';
 import '../ui/prism_motion.dart';
 import 'generation_preferences_sheet.dart';
@@ -303,10 +304,18 @@ class _WorkspacesSheetState extends State<WorkspacesSheet> {
       ),
       children: [
         Padding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 6),
-          child: _WorkspaceTabs(
-            value: _tab,
-            onChanged: _working ? null : _changeTab,
+          padding: const EdgeInsets.fromLTRB(16, 2, 16, 10),
+          child: AdaptivePair(
+            minWidth: 440,
+            first: _WorkspaceTabs(
+              value: _tab,
+              onChanged: _working ? null : _changeTab,
+            ),
+            second: prism.SearchField(
+              controller: _search,
+              hintText: isLibrary ? '搜索资料' : '搜索项目',
+              onChanged: (value) => setState(() => _query = value),
+            ),
           ),
         ),
         if (isLibrary)
@@ -361,11 +370,6 @@ class _WorkspacesSheetState extends State<WorkspacesSheet> {
               ],
             ),
           ),
-        _WorkspaceSearch(
-          controller: _search,
-          hintText: isLibrary ? '搜索资料' : '搜索项目',
-          onChanged: (value) => setState(() => _query = value),
-        ),
         if (_notice case final notice?)
           Padding(
             padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
@@ -401,6 +405,7 @@ class _WorkspacesSheetState extends State<WorkspacesSheet> {
                   icon: _fileGlyph,
                   trailing: GlassActionMenu(
                     tooltip: '管理文件',
+                    quiet: true,
                     enabled: !_working,
                     items: [
                       prism.PopupMenuItem(
@@ -456,6 +461,7 @@ class _WorkspacesSheetState extends State<WorkspacesSheet> {
           : () => Navigator.pop(context, WorkspaceSelection(project.id)),
       trailing: GlassActionMenu(
         tooltip: '管理项目',
+        quiet: true,
         enabled: !_working,
         items: [
           prism.PopupMenuItem(
@@ -598,7 +604,12 @@ class _WorkspaceChrome extends StatelessWidget {
         child: Row(
           children: [
             Expanded(
-              child: Text(title, style: prism.AppTextStyle.title2.of(context)),
+              child: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: prism.AppTextStyle.title2.of(context, emphasized: true),
+              ),
             ),
             if (action != null) ...[action!, const SizedBox(width: 5)],
             GlassIconAction(
@@ -777,11 +788,13 @@ class _WorkspaceTile extends StatelessWidget {
       ),
     );
 
-    Widget glass(Widget child) => prism.LiquidGlass(
-      style: prism.LiquidGlassStyle.regular(scheme),
-      borderRadius: prism.AppRadius.lg,
-      child: child,
-    );
+    Widget glass(Widget child) => !selected
+        ? child
+        : prism.LiquidGlass(
+            style: prism.LiquidGlassStyle.regular(scheme),
+            borderRadius: prism.AppRadius.lg,
+            child: child,
+          );
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 5),

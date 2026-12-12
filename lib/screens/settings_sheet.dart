@@ -6,6 +6,7 @@ import 'package:prism_ui/prism_ui.dart' as prism;
 
 import '../api/deepseek_client.dart';
 import '../models/generation_settings.dart';
+import '../ui/adaptive_pair.dart';
 import '../ui/glass_controls.dart';
 import '../ui/glass_segments.dart';
 import '../ui/glass_chip.dart';
@@ -437,27 +438,39 @@ class _SettingsSheetState extends State<SettingsSheet> {
                         ]),
                         const SizedBox(height: 12),
                         _group(context, style, '生成', [
-                          _label(context, '模型'),
-                          GlassChoices<String>(
-                            choices: const [
-                              ('deepseek-flash', 'Flash'),
-                              ('deepseek-v4-pro', 'V4 Pro'),
-                            ],
-                            value: _draft.model,
-                            onChanged: (value) => _change('model', value),
+                          AdaptivePair(
+                            first: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                _label(context, '模型'),
+                                GlassChoices<String>(
+                                  choices: const [
+                                    ('deepseek-flash', 'Flash'),
+                                    ('deepseek-v4-pro', 'V4 Pro'),
+                                  ],
+                                  value: _draft.model,
+                                  onChanged: (value) => _change('model', value),
+                                ),
+                              ],
+                            ),
+                            second: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                _label(context, '推理强度'),
+                                GlassChoices<String>(
+                                  choices: const [
+                                    ('low', '低'),
+                                    ('high', '高'),
+                                    ('max', '最高'),
+                                  ],
+                                  value: _draft.effort,
+                                  onChanged: (value) =>
+                                      _change('effort', value),
+                                ),
+                              ],
+                            ),
                           ),
-                          const SizedBox(height: 8),
-                          _label(context, '推理强度'),
-                          GlassChoices<String>(
-                            choices: const [
-                              ('low', '低'),
-                              ('high', '高'),
-                              ('max', '最高'),
-                            ],
-                            value: _draft.effort,
-                            onChanged: (value) => _change('effort', value),
-                          ),
-                          const SizedBox(height: 12),
+                          const SizedBox(height: 16),
                           _label(context, '输出上限（Token）'),
                           prism.TextField(
                             key: const ValueKey('max-tokens'),
@@ -632,38 +645,42 @@ class _SettingsSheetState extends State<SettingsSheet> {
           borderRadius: prism.AppRadius.lg,
           child: Padding(
             padding: const EdgeInsets.all(4),
-            child: Wrap(
-              spacing: 3,
-              runSpacing: 3,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                if (widget.onAppearance case final open?)
+            child: SizedBox(
+              width: double.infinity,
+              child: Wrap(
+                alignment: WrapAlignment.spaceBetween,
+                spacing: 3,
+                runSpacing: 3,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  if (widget.onAppearance case final open?)
+                    ElasticControl(
+                      enabled: !_busy,
+                      child: prism.TextButton(
+                        key: const ValueKey('settings-appearance'),
+                        onPressed: _busy ? null : () => _openShortcut(open),
+                        child: const Text('外观'),
+                      ),
+                    ),
+                  if (widget.onUsage case final open?)
+                    ElasticControl(
+                      enabled: !_busy,
+                      child: prism.TextButton(
+                        key: const ValueKey('settings-usage'),
+                        onPressed: _busy ? null : () => _openShortcut(open),
+                        child: const Text('余额与用量'),
+                      ),
+                    ),
                   ElasticControl(
-                    enabled: !_busy,
-                    child: prism.TextButton(
-                      key: const ValueKey('settings-appearance'),
-                      onPressed: _busy ? null : () => _openShortcut(open),
-                      child: const Text('外观'),
+                    enabled: !_busy && _isDirty,
+                    child: prism.FilledButton(
+                      key: const ValueKey('settings-save'),
+                      onPressed: _busy || !_isDirty ? null : _save,
+                      child: Text(_busy ? '保存中…' : '保存'),
                     ),
                   ),
-                if (widget.onUsage case final open?)
-                  ElasticControl(
-                    enabled: !_busy,
-                    child: prism.TextButton(
-                      key: const ValueKey('settings-usage'),
-                      onPressed: _busy ? null : () => _openShortcut(open),
-                      child: const Text('余额与用量'),
-                    ),
-                  ),
-                ElasticControl(
-                  enabled: !_busy && _isDirty,
-                  child: prism.FilledButton(
-                    key: const ValueKey('settings-save'),
-                    onPressed: _busy || !_isDirty ? null : _save,
-                    child: Text(_busy ? '保存中…' : '保存'),
-                  ),
-                ),
-              ],
+                ],
+              ),
             ),
           ),
         ),
@@ -681,23 +698,31 @@ class _SettingsSheetState extends State<SettingsSheet> {
     prism.LiquidGlassStyle style,
     String title,
     List<Widget> items,
-  ) => prism.LiquidGlass(
-    style: style,
-    borderRadius: prism.AppRadius.xl,
-    child: Padding(
-      padding: const EdgeInsets.all(14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Text(
+  ) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      Padding(
+        padding: const EdgeInsets.fromLTRB(4, 6, 4, 8),
+        child: Semantics(
+          header: true,
+          child: Text(
             title,
             style: prism.AppTextStyle.headline.of(context, emphasized: true),
           ),
-          const SizedBox(height: 12),
-          ...items,
-        ],
+        ),
       ),
-    ),
+      prism.LiquidGlass(
+        style: style,
+        borderRadius: prism.AppRadius.xl,
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: items,
+          ),
+        ),
+      ),
+    ],
   );
 
   Widget _toggle(

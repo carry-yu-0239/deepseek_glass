@@ -16,6 +16,7 @@ import '../models/request_evidence.dart';
 import '../models/project_citation.dart';
 import 'appearance_scope.dart';
 import 'attachment_preview.dart';
+import 'appearance_workspace.dart';
 import 'glass_chip.dart';
 import 'glass_controls.dart';
 import 'prism_motion.dart';
@@ -645,36 +646,61 @@ class MessageBubbleState extends State<MessageBubble> {
       if (message.content.isEmpty && names.isEmpty) {
         return const SizedBox.shrink();
       }
+      final inlineEdit =
+          names.isEmpty &&
+          message.messageQuotes.isEmpty &&
+          message.classroomQuotes.isEmpty &&
+          widget.onEdit != null;
+      final edit = prism.IconButton(
+        tooltip: '编辑提问',
+        onPressed: widget.onEdit,
+        icon: GlyphIcon(
+          ChatGlyphs.edit,
+          size: 17,
+          color: scheme.onSurfaceVariant,
+        ),
+      );
+      final question = Semantics(
+        onLongPress: () => _userActions(message),
+        child: GestureDetector(
+          excludeFromSemantics: true,
+          onLongPress: () => _userActions(message),
+          child: prism.LiquidGlass(
+            style: prism.LiquidGlassStyle.lerp(
+              prism.LiquidGlassStyle.regular(scheme),
+              prism.LiquidGlassStyle.tinted(scheme, scheme.primary),
+              .24,
+            ),
+            borderRadius: prism.AppRadius.lg,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 15, vertical: 11),
+              child: _questionText(context, message),
+            ),
+          ),
+        ),
+      );
       return Align(
         alignment: AlignmentDirectional.centerEnd,
         child: Padding(
-          padding: const EdgeInsetsDirectional.only(bottom: 12, start: 36),
+          padding: EdgeInsetsDirectional.only(
+            bottom: 16,
+            start: inlineEdit ? 0 : 36,
+          ),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.end,
             children: [
               if (message.content.isNotEmpty)
-                Semantics(
-                  onLongPress: () => _userActions(message),
-                  child: GestureDetector(
-                    excludeFromSemantics: true,
-                    onLongPress: () => _userActions(message),
-                    child: prism.LiquidGlass(
-                      style: prism.LiquidGlassStyle.lerp(
-                        prism.LiquidGlassStyle.regular(scheme),
-                        prism.LiquidGlassStyle.tinted(scheme, scheme.primary),
-                        .24,
-                      ),
-                      borderRadius: prism.AppRadius.lg,
-                      child: Padding(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 15,
-                          vertical: 11,
-                        ),
-                        child: _questionText(context, message),
-                      ),
-                    ),
-                  ),
-                ),
+                if (inlineEdit)
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    crossAxisAlignment: CrossAxisAlignment.end,
+                    children: [
+                      edit,
+                      Flexible(child: question),
+                    ],
+                  )
+                else
+                  question,
               if (names.isNotEmpty)
                 AttachmentStrip(
                   alignEnd: true,
@@ -731,16 +757,7 @@ class MessageBubbleState extends State<MessageBubble> {
                   ],
                 ),
               if (_copied) Text('已复制', style: caption),
-              if (widget.onEdit != null)
-                prism.IconButton(
-                  tooltip: '编辑提问',
-                  onPressed: widget.onEdit,
-                  icon: GlyphIcon(
-                    ChatGlyphs.edit,
-                    size: 17,
-                    color: scheme.onSurfaceVariant,
-                  ),
-                ),
+              if (!inlineEdit && widget.onEdit != null) edit,
             ],
           ),
         ),
@@ -774,7 +791,7 @@ class MessageBubbleState extends State<MessageBubble> {
           };
     final sources = _sources;
     return Padding(
-      padding: const EdgeInsets.only(bottom: 23),
+      padding: EdgeInsets.only(bottom: useCompactGlassHeight(context) ? 4 : 18),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -821,7 +838,7 @@ class MessageBubbleState extends State<MessageBubble> {
                   flex: 2,
                   child: DefaultTextStyle.merge(
                     style: caption,
-                    maxLines: 1,
+                    maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     child:
                         widget.liveStatus ??

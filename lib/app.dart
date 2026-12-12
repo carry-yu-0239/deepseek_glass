@@ -5508,6 +5508,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     required bool compact,
   }) {
     final composerInset = _readingFocus ? 0.0 : _composerHeight;
+    final gap = compact ? 4.0 : 10.0;
     return Stack(
       children: [
         Positioned.fill(
@@ -5549,7 +5550,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                             18,
                             12,
                             18,
-                            composerInset + 24,
+                            composerInset + gap + (compact ? 2 : 10),
                           ),
                           itemCount: _messages.length,
                           itemBuilder: (_, i) {
@@ -5722,57 +5723,85 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           ),
         ),
         if (!_readingFocus)
-          Positioned(
-            bottom: 8,
-            left: 0,
-            right: 0,
-            child: NotificationListener<SizeChangedLayoutNotification>(
-              onNotification: (_) {
-                _measureComposer();
-                return false;
-              },
-              child: SizeChangedLayoutNotifier(
-                child: Column(
-                  key: _composerKey,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    prism.AnimatedEntries(
-                      children: [
-                        if (_budgetState == BudgetState.reached ||
-                            _budgetState == BudgetState.possiblyReached)
-                          Align(
-                            key: const ValueKey('daily-budget-reminder'),
-                            alignment: AlignmentDirectional.centerEnd,
-                            child: GlassChip(
-                              label: _budgetState == BudgetState.reached
-                                  ? '今日用量已达提醒金额'
-                                  : '今日用量可能达提醒金额',
-                              glass: glass,
-                              onTap: _showUsage,
-                            ),
+          Positioned.fill(
+            bottom: gap,
+            child: LayoutBuilder(
+              builder: (context, bounds) {
+                // Measure only the visible composer. Extra quotes and notices
+                // scroll above the field when the keyboard leaves little room.
+                final room = bounds.maxHeight;
+                final limit = (room * .55).clamp(
+                  room < 112 ? room : 112.0,
+                  room,
+                );
+                return Align(
+                  alignment: Alignment.bottomCenter,
+                  child: NotificationListener<SizeChangedLayoutNotification>(
+                    onNotification: (_) {
+                      _measureComposer();
+                      return false;
+                    },
+                    child: SizeChangedLayoutNotifier(
+                      child: ConstrainedBox(
+                        key: _composerKey,
+                        constraints: BoxConstraints(maxHeight: limit),
+                        child: SingleChildScrollView(
+                          primary: false,
+                          reverse: true,
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              prism.AnimatedEntries(
+                                children: [
+                                  if (_budgetState == BudgetState.reached ||
+                                      _budgetState ==
+                                          BudgetState.possiblyReached)
+                                    Align(
+                                      key: const ValueKey(
+                                        'daily-budget-reminder',
+                                      ),
+                                      alignment: AlignmentDirectional.centerEnd,
+                                      child: GlassChip(
+                                        label:
+                                            _budgetState == BudgetState.reached
+                                            ? '今日用量已达提醒金额'
+                                            : '今日用量可能达提醒金额',
+                                        glass: glass,
+                                        onTap: _showUsage,
+                                      ),
+                                    ),
+                                  if (_error != null)
+                                    Padding(
+                                      key: const ValueKey('chat-error'),
+                                      padding: const EdgeInsets.fromLTRB(
+                                        18,
+                                        0,
+                                        18,
+                                        8,
+                                      ),
+                                      child: Text(
+                                        _error!,
+                                        style: prism.AppTextStyle.footnote
+                                            .of(context)
+                                            .copyWith(color: scheme.error),
+                                      ),
+                                    ),
+                                ],
+                              ),
+                              if (_storageReadOnly || _storageUnavailable)
+                                _historyRecoveryNotice(context, glass)
+                              else
+                                TextFieldTapRegion(
+                                  child: _composer(context, glass, scheme),
+                                ),
+                            ],
                           ),
-                        if (_error != null)
-                          Padding(
-                            key: const ValueKey('chat-error'),
-                            padding: const EdgeInsets.fromLTRB(18, 0, 18, 8),
-                            child: Text(
-                              _error!,
-                              style: prism.AppTextStyle.footnote
-                                  .of(context)
-                                  .copyWith(color: scheme.error),
-                            ),
-                          ),
-                      ],
-                    ),
-                    if (_storageReadOnly || _storageUnavailable)
-                      _historyRecoveryNotice(context, glass)
-                    else
-                      TextFieldTapRegion(
-                        child: _composer(context, glass, scheme),
+                        ),
                       ),
-                  ],
-                ),
-              ),
+                    ),
+                  ),
+                );
+              },
             ),
           ),
       ],
@@ -5971,89 +6000,123 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     return Center(
       child: SingleChildScrollView(
         padding: EdgeInsets.symmetric(
-          horizontal: 28,
-          vertical: compact ? 4 : 12,
+          horizontal: 24,
+          vertical: compact ? 2 : 12,
         ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            if (!compact)
-              Container(
-                width: 76,
-                height: 76,
-                decoration: ShapeDecoration(
-                  shape: prism.AppShape.xxl,
-                  gradient: LinearGradient(
-                    colors: [
-                      scheme.primary.withValues(alpha: .22),
-                      scheme.secondary.withValues(alpha: .12),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 480),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (!compact || _project != null) ...[
+                Row(
+                  children: [
+                    GlyphIcon(
+                      ChatGlyphs.sparkle,
+                      size: 30,
+                      color: scheme.primary,
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Semantics(
+                        header: true,
+                        child: Text(
+                          _project?.name ?? '新对话',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: prism.AppTextStyle.title1.of(
+                            context,
+                            emphasized: true,
+                          ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 20),
+              ],
+              if (prompts.isNotEmpty)
+                PromptSuggestionStack(
+                  suggestions: prompts.keys.toList(growable: false),
+                  onSelected: (item) {
+                    if (!_canNavigate) return;
+                    final route = prompts[item];
+                    if (route == null) return;
+                    if (route.chat case final id?) {
+                      final target = _sessions
+                          .where((s) => s.id == id && !s.archived)
+                          .firstOrNull;
+                      if (target == null) return;
+                      _activate(target);
+                    } else {
+                      _selectWorkspace(route.project);
+                    }
+                    _insertDraftText(item.prompt);
+                  },
+                )
+              else
+                prism.LiquidGlass(
+                  style: glass,
+                  borderRadius: prism.AppRadius.xl,
+                  child: Flex(
+                    direction:
+                        compact &&
+                            MediaQuery.sizeOf(context).width >= 520 &&
+                            MediaQuery.textScalerOf(context).scale(14) <= 15
+                        ? Axis.horizontal
+                        : Axis.vertical,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      for (final (icon, label, prompt) in const [
+                        (ChatGlyphs.thinking, '解释一个复杂概念', '请用通俗易懂的方式解释一个复杂概念。'),
+                        (ChatGlyphs.context, '帮我分析代码', '帮我分析下面的代码：'),
+                        (ChatGlyphs.reference, '制定学习计划', '帮我制定一个可执行的学习计划。'),
+                      ])
+                        Flexible(
+                          fit: FlexFit.loose,
+                          child: ElasticControl(
+                            child: prism.PressSurface(
+                              fill: prism.Colors.transparent,
+                              shape: prism.AppShape.md,
+                              onPressed: () => _insertDraftText(prompt),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 14,
+                                ),
+                                child: Row(
+                                  children: [
+                                    GlyphIcon(
+                                      icon,
+                                      size: 18,
+                                      color: scheme.onSurfaceVariant,
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: Text(
+                                        label,
+                                        style: prism.AppTextStyle.subheadline
+                                            .of(context),
+                                      ),
+                                    ),
+                                    if (!compact)
+                                      GlyphIcon(
+                                        Glyphs.chevronForward,
+                                        size: 14,
+                                        color: scheme.onSurfaceVariant,
+                                      ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
                     ],
                   ),
                 ),
-                child: Center(
-                  child: GlyphIcon(
-                    ChatGlyphs.sparkle,
-                    size: 38,
-                    color: scheme.primary,
-                  ),
-                ),
-              ),
-            if (!compact) const SizedBox(height: 22),
-            Text(
-              _project?.name ?? '新对话',
-              maxLines: 2,
-              textAlign: TextAlign.center,
-              overflow: TextOverflow.ellipsis,
-              style:
-                  (compact
-                          ? prism.AppTextStyle.title3
-                          : prism.AppTextStyle.title1)
-                      .of(context, emphasized: true),
-            ),
-            SizedBox(height: compact ? 8 : 20),
-            if (prompts.isNotEmpty)
-              PromptSuggestionStack(
-                suggestions: prompts.keys.toList(growable: false),
-                onSelected: (item) {
-                  if (!_canNavigate) return;
-                  final route = prompts[item];
-                  if (route == null) return;
-                  if (route.chat case final id?) {
-                    final target = _sessions
-                        .where((s) => s.id == id && !s.archived)
-                        .firstOrNull;
-                    if (target == null) return;
-                    _activate(target);
-                  } else {
-                    _selectWorkspace(route.project);
-                  }
-                  _insertDraftText(item.prompt);
-                },
-              )
-            else
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                alignment: WrapAlignment.center,
-                children: [
-                  GlassChip(
-                    label: '解释一个复杂概念',
-                    onTap: () => _insertDraftText('请用通俗易懂的方式解释一个复杂概念。'),
-                    glass: glass,
-                  ),
-                  GlassChip(
-                    label: '帮我分析代码',
-                    onTap: () => _insertDraftText('帮我分析下面的代码：'),
-                    glass: glass,
-                  ),
-                  GlassChip(
-                    label: '制定学习计划',
-                    onTap: () => _insertDraftText('帮我制定一个可执行的学习计划。'),
-                    glass: glass,
-                  ),
-                ],
-              ),
-          ],
+            ],
+          ),
         ),
       ),
     );
@@ -6107,7 +6170,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       child: prism.SurfaceScope(
         level: prism.SurfaceLevel.floatingOf(scheme),
         child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 10, 10, 9),
+          padding: useCompactGlassHeight(context)
+              ? const EdgeInsets.symmetric(horizontal: 10, vertical: 4)
+              : const EdgeInsets.fromLTRB(12, 10, 10, 9),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
@@ -6364,7 +6429,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                         enableInteractiveSelection:
                             hasInput || !_speech.available,
                         minLines: 1,
-                        maxLines: compact ? 2 : 6,
+                        maxLines: compact
+                            ? 2
+                            : MediaQuery.viewInsetsOf(context).bottom > 0
+                            ? 3
+                            : 6,
                         textCapitalization: TextCapitalization.sentences,
                         onSubmitted: (_) {
                           if (hasInput) unawaited(_send());
@@ -6446,7 +6515,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                       ),
                     ],
                   );
-                  _considerSendHint(hasInput);
+                  if (!compact) _considerSendHint(hasInput);
                   final send = ComposerSendControl(
                     key: const ValueKey('send-stop'),
                     hasContent: hasInput,
@@ -6513,7 +6582,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                             onTap: _openDraftEditor,
                           ),
                         ),
-                      if (_showSendHint &&
+                      if (!compact &&
+                          _showSendHint &&
                           hasInput &&
                           _focus.hasFocus &&
                           _ready)
