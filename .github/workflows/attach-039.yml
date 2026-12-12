@@ -1,0 +1,35 @@
+name: Verify and attach classroom APK to draft 479520749
+on:
+  push:
+    branches: [codex/upload-039-479520749]
+permissions:
+  contents: write
+  actions: read
+jobs:
+  attach:
+    if: github.repository == 'carry-yu-0239/deepseek_glass'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 140285755bd275ab4b971abf5a75059fa454a857
+          persist-credentials: false
+      - name: Verify immutable PR 19 build and attach to empty v0.3.9 draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo=carry-yu-0239/deepseek_glass
+          gh api repos/$repo/releases/479520749 | jq -e '.draft and .tag_name=="v0.3.9" and .target_commitish=="140285755bd275ab4b971abf5a75059fa454a857" and (.assets|length)==0' >/dev/null
+          gh api repos/$repo/actions/artifacts/16619743989/zip > candidate.zip
+          echo '1902ac3c9e57cf48ecaf78e56e1bd7f6886fd48a0d342c83441bf0a174e6c3fa  candidate.zip' | sha256sum -c -
+          unzip -q candidate.zip -d verified
+          cmp pubspec.lock verified/pubspec.lock
+          dir=verified/build/app/outputs/flutter-apk
+          (cd "$dir" && sha256sum -c SHA256SUMS.txt)
+          cp "$dir/SIGNING.txt" expected.txt
+          bash tool/verify_android_artifact.sh "$dir/app-release.apk"
+          cmp expected.txt "$dir/SIGNING.txt"
+          for asset in app-release.apk SIGNING.txt SHA256SUMS.txt; do
+            gh api -X POST "https://uploads.github.com/repos/$repo/releases/479520749/assets?name=$asset" -H 'Content-Type: application/octet-stream' --input "$dir/$asset" --jq '[.name,.size,.digest]'
+          done
