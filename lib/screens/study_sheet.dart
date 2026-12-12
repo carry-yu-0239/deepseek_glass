@@ -147,8 +147,8 @@ class _StudySheetState extends State<StudySheet> {
   List<Widget> mapView(TextStyle title) {
     final saved = course.savedAnswers();
     return [
-      Text('复习地图', style: title),
-      if (notes.isEmpty) const Text('还没有保存的问题。可从回答下方存入复习。'),
+      Text('复习清单', style: title),
+      if (notes.isEmpty) const Text('在回答下打开资料对照，点「保存问题」加入复习清单。'),
       if (widget.recent.isNotEmpty) ...[
         const SizedBox(height: 12),
         Text('本节提问 · 点选回顾相关原文', style: title),
@@ -323,7 +323,7 @@ class _StudySheetState extends State<StudySheet> {
             prism.SelectableText(h.raw, style: prism.AppTextStyle.body.of(ctx)),
             prism.TextButton(
               onPressed: () => Navigator.pop(ctx),
-              child: const Text('返回工作台'),
+              child: const Text('返回资料对照'),
             ),
           ],
         ),
@@ -383,7 +383,7 @@ class _StudySheetState extends State<StudySheet> {
                       {for (final h in included) h.key: h.label},
                     ),
                   ),
-            child: Text('存到复习 · ${included.length} 条引用'),
+            child: Text('保存问题 · ${included.length} 条引用'),
           )
         else if (!busy && hits.isNotEmpty)
           const Text('恢复至少一条引用后保存'),
@@ -461,7 +461,7 @@ class _StudySheetState extends State<StudySheet> {
                   child: Text(
                     fromChat
                         ? (course.project?.name ?? '本节课')
-                        : '${(course.project?.name ?? '本节课')} · 学习工作台',
+                        : '${(course.project?.name ?? '本节课')} · 资料对照',
                     style: title,
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
@@ -472,7 +472,7 @@ class _StudySheetState extends State<StudySheet> {
                   child: button(
                     reviewing
                         ? (fromChat ? '回到问题' : '课程提问')
-                        : (fromChat ? '复习地图' : '复习地图 · 查看'),
+                        : (fromChat ? '复习清单' : '复习清单 · 查看'),
                     () => reviewing
                         ? setState(() => reviewing = false)
                         : review(),
@@ -539,7 +539,7 @@ class _StudySheetState extends State<StudySheet> {
                                     style: prism.AppTextStyle.body.of(context),
                                   ),
                                 button(
-                                  '标记到复习地图',
+                                  '标记到复习清单',
                                   () => review(
                                     StudyNote(
                                       clipStudy(question, 52),

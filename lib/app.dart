@@ -32,6 +32,7 @@ import 'api/context_compiler.dart';
 import 'api/request_history.dart';
 import 'api/request_policy.dart';
 import 'models/chat_message.dart';
+import 'models/lesson_note.dart';
 import 'models/message_quote.dart';
 import 'models/knowledge_entry.dart';
 import 'models/message_location_link.dart';
@@ -863,6 +864,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             favorite: session.favorite,
             archived: session.archived,
             classroomMode: session.classroomMode,
+            lessonAt: session.lessonAt,
+            lessonEnded: session.lessonEnded,
+            course: session.course,
+            notes: session.notes,
             hasClassroomRecord: session.hasClassroomRecord,
             classroomBinding: session.classroomBinding,
             overrides: session.overrides,
@@ -1502,6 +1507,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             : (snippet, selected) {
                 _openStudy(session, snippet: snippet, selected: selected);
               },
+        onRecent: _askRecent,
         onEnter: _storageReadOnly ? null : () => _enterClassroom(session),
         onStart: () => _startClassroom(session),
         onResumePending: () => _resumeClassroomAudio(session),
@@ -1558,6 +1564,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       return;
     setState(() {
       session.classroomMode = true;
+      final now = DateTime.now();
+      session.lessonAt = now;
+      if (session.messages.isEmpty)
+        session.name ??=
+            '${now.month}月${now.day}日 ${now.toString().substring(11, 16)} 课堂';
       session.classroomBinding ??= ClassroomBinding.live(session.id);
     });
     _historyPersistence.markDirty(session.id);
@@ -1566,19 +1577,232 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     await _saveSafely();
   }
 
-  void _leaveClassroom() {
-    if (_storageReadOnly) return;
+  Future<void> _finishLesson() async {
+    final owner = _activeSession;
+    if (_storageReadOnly || !_canNavigate || owner.lessonEnded) return;
     _classroomWait?.useExisting();
-    if (_classroomRecording.owner?.id == _activeSession.id) {
-      unawaited(_classroomRecording.pause());
-    }
+    if (_classroomRecording.owner == owner) await _classroomRecording.pause();
+    _classroomRecording.cancelPending(owner.id);
+    if (!mounted || !_sessions.contains(owner) || owner.lessonEnded) return;
     setState(() {
-      _activeSession.classroomMode = false;
-      _classroomQuotes.remove(_activeSession.id);
+      owner.lessonEnded = true;
+      owner.lessonAt = DateTime.now();
     });
-    _historyPersistence.markDirty(_activeSession.id);
-    unawaited(_saveSafely());
-    _refreshPredictions();
+    _historyPersistence.markDirty(owner.id);
+    _publishClassroom(owner.id);
+    await _saveSafely();
+    if (mounted && isCurrentSession(owner)) await _lessonNotes();
+  }
+
+  void _askRecent(ClassroomSnippet snippet) {
+    if (snippet.text.trim().isEmpty) return;
+    final quote = ClassroomQuote.capture(
+      snippetId: snippet.id,
+      source: snippet.text,
+      codeUnitStart: 0,
+      codeUnitEnd: snippet.text.length,
+      at: snippet.at,
+    );
+    final current = _activeClassroomQuotes;
+    if (!current.any((q) => q.sameSelection(quote))) {
+      if (current.length + _activeMessageQuotes.length >=
+          ClassroomQuote.limit) {
+        setState(() => _error = '引用已满，请先移除一段');
+        return;
+      }
+      setState(() => _classroomQuotes[_activeSession.id] = [...current, quote]);
+      _persistDraftChange();
+    }
+    if (_input.text.trim().isEmpty) _insertDraftText('请解释引用的这段话，再举个例子。');
+  }
+
+  Future<void> _saveLessonNote(
+    ChatSession owner,
+    ChatMessage question,
+    ChatMessage reply,
+  ) async {
+    if (!isCurrentSession(owner) ||
+        _storageReadOnly ||
+        !_canNavigate ||
+        !_policyFor(owner).allowsQuestion(question) ||
+        !_policyFor(owner).allowedWorkspaceIds.containsAll(
+          reply.requestEvidence?.workspaceIds ?? const {},
+        ))
+      return;
+    if (owner.notes.any((n) => n.version == reply.versionId)) {
+      await _lessonNotes();
+      return;
+    }
+    final note = LessonNote(
+      version: reply.versionId,
+      question: question.content.isEmpty
+          ? question.attachments.join('、')
+          : question.content,
+      answer: reply.content,
+      savedAt: DateTime.now(),
+      sent: reply.classroomManifest,
+    );
+    setState(() => owner.notes = [note, ...owner.notes]);
+    _historyPersistence.markDirty(owner.id);
+    if (!await _saveSafely() && mounted) {
+      setState(
+        () => owner.notes = owner.notes
+            .where((n) => n.version != note.version)
+            .toList(),
+      );
+      _historyPersistence.markDirty(owner.id);
+    }
+  }
+
+  Future<void> _lessonNotes() async {
+    final owner = _activeSession;
+    _endComposerEditing();
+    bool laterOnly = false;
+    final action = await prism.showFormSheet<String>(
+      context: context,
+      props: const prism.SheetProps(detents: [.85]),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, update) {
+          final state = _classroomView.value;
+          final title = prism.AppTextStyle.headline.of(ctx);
+          final glass = prism.LiquidGlassStyle.pill(
+            prism.Theme.of(ctx).colorScheme,
+          );
+          Widget button(String label, String key) => GlassChip(
+            label: label,
+            glass: glass,
+            onTap: () => Navigator.pop(ctx, key),
+          );
+          final notes = owner.notes
+              .where((n) => !laterOnly || n.later)
+              .toList();
+          return ListView(
+            padding: const EdgeInsets.fromLTRB(18, 14, 18, 28),
+            children: [
+              Text(owner.lessonLabel, style: prism.AppTextStyle.title2.of(ctx)),
+              const SizedBox(height: 8),
+              Text(
+                '课件 ${state.files.length} 份 · 转写 ${state.snippets.length} 段 · 笔记 ${owner.notes.length} 条${state.pendingCount > 0 ? ' · 待转写 ${state.pendingCount} 段' : ''}',
+              ),
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  button('继续提问', 'ask'),
+                  button('课件与转写', 'files'),
+                  if (!_storageReadOnly) ...[
+                    button('重命名', 'name'),
+                    button('归入课程', 'course'),
+                    button('复习与练习', 'review'),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 20),
+              Wrap(
+                spacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(laterOnly ? '稍后再看' : '本课笔记', style: title),
+                  prism.TextButton(
+                    onPressed: () => update(() => laterOnly = !laterOnly),
+                    child: Text(laterOnly ? '查看全部' : '只看稍后再看'),
+                  ),
+                ],
+              ),
+              if (notes.isEmpty)
+                Text(laterOnly ? '还没有标记的笔记' : '在回答下方点「记到本课笔记」，保存问题、回答和出处。'),
+              for (final n in notes)
+                Padding(
+                  padding: const EdgeInsets.only(top: 16),
+                  child: prism.Surface(
+                    color: prism.SurfaceLevel.floatingOf(
+                      prism.Theme.of(ctx).colorScheme,
+                    ).colorOf(prism.Theme.of(ctx).colorScheme),
+                    shape: prism.AppShape.xxl,
+                    child: Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(n.question, style: title),
+                          const SizedBox(height: 8),
+                          prism.SelectableText(
+                            n.answer,
+                            style: prism.AppTextStyle.body.of(ctx),
+                          ),
+                          if (n.sent?.excerpts.isNotEmpty == true) ...[
+                            const SizedBox(height: 12),
+                            Text('本轮发送的原文', style: title),
+                            for (final item in n.sent!.excerpts)
+                              prism.TextButton(
+                                onPressed: () => _openClassroomSource(
+                                  owner,
+                                  item.range.snippetId,
+                                  quote: item.range,
+                                  classroomId: n.sent!.roomId,
+                                ),
+                                child: Text(
+                                  '[${item.range.snippetId}] ${item.label}',
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                          ],
+                          if (!_storageReadOnly)
+                            prism.TextButton(
+                              onPressed: () async {
+                                if (!mounted ||
+                                    !isCurrentSession(owner) ||
+                                    _storageReadOnly)
+                                  return;
+                                final next = n.toggle();
+                                setState(
+                                  () => owner.notes = [
+                                    for (final item in owner.notes)
+                                      if (item == n) next else item,
+                                  ],
+                                );
+                                update(() {});
+                                _historyPersistence.markDirty(owner.id);
+                                if (!await _saveSafely() && mounted) {
+                                  setState(
+                                    () => owner.notes = [
+                                      for (final item in owner.notes)
+                                        if (item == next) n else item,
+                                    ],
+                                  );
+                                  _historyPersistence.markDirty(owner.id);
+                                  if (ctx.mounted) update(() {});
+                                }
+                              },
+                              child: Text(n.later ? '取消稍后再看' : '稍后再看'),
+                            ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
+          );
+        },
+      ),
+    );
+    if (!mounted || !isCurrentSession(owner)) return;
+    if (action == 'files') await _openClassroom();
+    if (action == 'review') await _openStudy(owner, review: true);
+    if (action == 'name') await _renameSession(owner);
+    if (action == 'course') {
+      final name = await _askText('课程名称（仅用于归类）', owner.course ?? '');
+      if (!mounted ||
+          name == null ||
+          !isCurrentSession(owner) ||
+          _storageReadOnly)
+        return;
+      setState(() => owner.course = name.trim().isEmpty ? null : name.trim());
+      _historyPersistence.markDirty(owner.id);
+      await _saveSafely();
+    }
   }
 
   ChatSession? _classroomOwner(String id) =>
@@ -1692,6 +1916,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     }
     final hasCapture = _classroomRecording.owner?.id == id;
     _classroomView.value = ClassroomViewState(
+      title: _activeSession.classroomMode ? _activeSession.title : null,
+      ended: _activeSession.lessonEnded,
       storageBytes: data.storageBytes,
       storageCapBytes: data.storageCapBytes,
       phase: hasCapture
@@ -1756,6 +1982,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           .where((item) => item.gapReason != null)
           .length,
       canStart:
+          !_activeSession.lessonEnded &&
           _activeSession.classroomMode &&
           _activeSession.classroomBinding?.isPinned != true &&
           !_storageReadOnly &&
@@ -1768,7 +1995,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     );
   }
 
-  Future<void> _addClassroomFiles(ChatSession session) async {
+  Future<void> _addClassroomFiles(
+    ChatSession session, {
+    PlatformFile? draft,
+  }) async {
     if (_classroomPicking ||
         _storageReadOnly ||
         !isCurrentSession(session) ||
@@ -1777,16 +2007,18 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     _classroomPicking = true;
     _setClassroomError(session.id, null);
     try {
-      final result = await FilePicker.platform.pickFiles(
-        type: FileType.custom,
-        allowMultiple: true,
-        withData: kIsWeb,
-        allowedExtensions: [
-          ...ClassroomStore.supportedExtensions.where(
-            (ext) => ext != 'pdf' || AndroidBridge.available,
-          ),
-        ],
-      );
+      final result = draft != null
+          ? FilePickerResult([draft])
+          : await FilePicker.platform.pickFiles(
+              type: FileType.custom,
+              allowMultiple: true,
+              withData: kIsWeb,
+              allowedExtensions: [
+                ...ClassroomStore.supportedExtensions.where(
+                  (ext) => ext != 'pdf' || AndroidBridge.available,
+                ),
+              ],
+            );
       if (!mounted || result == null || !isCurrentSession(session)) return;
       var rejected = 0;
       String? singleError;
@@ -1797,6 +2029,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             file,
           );
           _setClassroomSnapshot(session.id, updated);
+          if (draft != null && mounted && isCurrentSession(session)) {
+            setState(() => _files.remove(draft));
+            _draftUpdatedAt[session.id] = DateTime.now();
+          }
           if (!session.hasClassroomRecord && _hasClassroomOwner(session.id)) {
             session.hasClassroomRecord = true;
             session.classroomBinding ??= ClassroomBinding.live(session.id);
@@ -1810,6 +2046,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           if (error is FormatException) singleError = error.message;
         }
       }
+      if (draft != null && rejected == 0 && await _saveSafely())
+        await _releaseDraftFiles(session.id, [draft]);
       rejected += result.files.length > 12 ? result.files.length - 12 : 0;
       if (rejected > 0) {
         _setClassroomError(
@@ -1832,6 +2070,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     if (!mounted ||
         !isCurrentSession(session) ||
         !session.classroomMode ||
+        session.lessonEnded ||
         session.classroomBinding?.isPinned == true ||
         _storageReadOnly ||
         _historyPersistence.hasMutation ||
@@ -3596,6 +3835,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       classroomBinding: binding,
       hasClassroomRecord: binding != null && origin.hasClassroomRecord,
       classroomMode: origin.classroomMode,
+      lessonAt: origin.lessonAt,
+      course: origin.course,
+      lessonEnded: origin.lessonEnded,
       overrides: origin.overrides,
       projectId: origin.projectId,
       messages: _messages
@@ -4246,6 +4488,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   void _resumeLesson() {
     if (!_activeSession.classroomMode) return;
     _publishClassroom(_activeSession.id);
+    if (AndroidBridge.available)
+      unawaited(_classroomRecording.refreshPending(_activeSession.id));
     if (_activeSession.hasClassroomRecord)
       unawaited(_readClassroom(_activeSession.id));
   }
@@ -5008,7 +5252,8 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       HistorySheet(
         // Older versions may have saved several untouched placeholders.
         // Don't let them fill History, and don't delete records to tidy the UI.
-        sessions: _workspaceSessions
+        sessions: _sessions
+            .where((s) => !_deletionPending(s))
             .where(
               (session) =>
                   isCurrentSession(session) || !_isPristineChat(session),
@@ -5580,15 +5825,15 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         onPressed: _searchConversation,
       ),
     prism.PopupMenuItem(
-      label: '课堂模式',
+      label: _activeSession.classroomMode ? '课件与转写' : '将对话转为课堂',
       glyph: _ChatMenuGlyphs.classroom,
       onPressed: _openClassroom,
     ),
     if (_activeSession.classroomMode && !_storageReadOnly)
       prism.PopupMenuItem(
-        label: '退出课堂模式',
+        label: '本课笔记与课程',
         glyph: ChatGlyphs.stop,
-        onPressed: _leaveClassroom,
+        onPressed: _lessonNotes,
       ),
     prism.PopupMenuItem(
       label: '资料库',
@@ -5677,6 +5922,20 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                   run != null && identical(run.reply, message);
                               return MessageBubble(
                                 message: message,
+                                savedVersions: {
+                                  for (final n in ownerSession.notes) n.version,
+                                },
+                                onLessonNote:
+                                    ownerSession.classroomMode &&
+                                        !_storageReadOnly &&
+                                        i > 0 &&
+                                        ownerSession.messages[i - 1].isUser
+                                    ? (shown) => _saveLessonNote(
+                                        ownerSession,
+                                        ownerSession.messages[i - 1],
+                                        shown,
+                                      )
+                                    : null,
                                 onStudy:
                                     i > 0 &&
                                         !message.isUser &&
@@ -5696,10 +5955,10 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                         _policyFor(ownerSession).allowsQuestion(
                                           ownerSession.messages[i - 1],
                                         )
-                                    ? () => _openStudy(
+                                    ? (shown) => _openStudy(
                                         ownerSession,
                                         question: ownerSession.messages[i - 1],
-                                        reply: message,
+                                        reply: shown,
                                       )
                                     : null,
                                 historyHit: _searchHitFor(message),
@@ -5948,7 +6207,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
       (true, 0) => '对话历史',
       (true, 2) => '设置',
       _ =>
-        _messages.isEmpty ? 'GlassSeek' : _shortLine(_activeSession.title, 52),
+        _activeSession.classroomMode
+            ? _shortLine(_activeSession.title, 52)
+            : _messages.isEmpty
+            ? 'GlassSeek'
+            : _shortLine(_activeSession.title, 52),
     };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -5960,6 +6223,25 @@ class _GlassSeekAppState extends State<GlassSeekApp>
           overflow: TextOverflow.ellipsis,
           style: prism.AppTextStyle.headline.of(context, emphasized: true),
         ),
+        if (!isChat && _activeSession.classroomMode)
+          ValueListenableBuilder(
+            valueListenable: _classroomView,
+            builder: (context, state, _) => GestureDetector(
+              onTap: _showConversation,
+              child: Text(
+                '${switch (state.phase) {
+                  ClassroomPhase.recording => "录音中",
+                  ClassroomPhase.starting => "正在启动",
+                  ClassroomPhase.stopping => "正在停止",
+                  ClassroomPhase.paused => state.ended ? "已下课" : "已暂停",
+                  ClassroomPhase.idle => state.ended ? "已下课" : "未录音",
+                }} · ${_activeSession.title}',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: prism.AppTextStyle.caption1.of(context),
+              ),
+            ),
+          ),
         if (isChat)
           ElasticControl(
             enabled: _canNavigate && !_storageReadOnly,
@@ -5984,10 +6266,11 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                       },
                     if (nextSettings.search) '联网',
                     if (!nextSettings.thinking && !nextSettings.search) '节省',
-                    if (_activeSession.classroomMode) '课堂',
+                    if (_activeSession.classroomMode)
+                      _activeSession.lessonEnded ? '已下课' : '课堂',
                     if (_classroomRecording.owner?.id == _activeSession.id &&
                         _classroomRecording.phase == ClassroomPhase.recording)
-                      '正在转录',
+                      '录音中',
                     if (branch) '分支',
                   ].join(' · '),
                   maxLines: 1,
@@ -6104,6 +6387,16 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     prism.LiquidGlassStyle glass,
   ) {
     final prompts = _homePrompts();
+    DateTime stamp(ChatSession s) =>
+        s.lastActivity ?? DateTime.fromMillisecondsSinceEpoch(0);
+    final lessons =
+        _sessions
+            .where(
+              (s) => s.classroomMode && !s.archived && !_deletionPending(s),
+            )
+            .toList()
+          ..sort((a, b) => stamp(b).compareTo(stamp(a)));
+    final recent = lessons.firstOrNull;
     final compact = useCompactGlassHeight(context);
     return Center(
       child: SingleChildScrollView(
@@ -6138,7 +6431,7 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             if (!compact) const SizedBox(height: 22),
             Text(
               _activeSession.classroomMode
-                  ? (_project?.name ?? '本节课堂')
+                  ? _activeSession.title
                   : _project?.name ?? '新对话',
               maxLines: 2,
               textAlign: TextAlign.center,
@@ -6151,7 +6444,16 @@ class _GlassSeekAppState extends State<GlassSeekApp>
             ),
             SizedBox(height: compact ? 8 : 20),
             if (!_activeSession.classroomMode) ...[
-              GlassChip(label: '进入课堂', onTap: _openClassroom, glass: glass),
+              GlassChip(label: '开始一节课', onTap: _openClassroom, glass: glass),
+              if (recent != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: GlassChip(
+                    label: '回到 · ${_shortLine(recent.title, 14)}',
+                    onTap: () => _activate(recent),
+                    glass: glass,
+                  ),
+                ),
               const SizedBox(height: 12),
             ],
             if (_activeSession.classroomMode)
@@ -6176,12 +6478,6 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                           GlassChip(
                             label: '课件讲了什么？',
                             onTap: () => _insertDraftText('这份课件讲了什么？'),
-                            glass: glass,
-                          ),
-                        if (state.snippets.isNotEmpty)
-                          GlassChip(
-                            label: '刚才没听懂',
-                            onTap: () => _insertDraftText('刚才老师讲的内容能举个例子吗？'),
                             glass: glass,
                           ),
                         GlassChip(
@@ -6307,18 +6603,28 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                     _activeSession.id &&
                                 _classroomRecording.phase ==
                                     ClassroomPhase.recording
-                            ? '课堂 · 正在转录'
+                            ? '课堂 · 录音中'
                             : '课堂',
                         glass: glass,
                         onTap: _openClassroom,
                       ),
                       GlassChip(
-                        label: '课后复习',
+                        label: '笔记 ${_activeSession.notes.length}',
                         glass: glass,
-                        onTap: _storageReadOnly
-                            ? null
-                            : () => _openStudy(_activeSession, review: true),
+                        onTap: _lessonNotes,
                       ),
+                      if (!state.ended && !_storageReadOnly)
+                        GlassChip(
+                          label: '下课',
+                          glass: glass,
+                          onTap: _finishLesson,
+                        ),
+                      if (state.snippets.isNotEmpty && !_storageReadOnly)
+                        GlassChip(
+                          label: '刚才没听懂',
+                          glass: glass,
+                          onTap: () => _askRecent(state.snippets.last),
+                        ),
                       Text(
                         _classroomPreparing
                             ? '正在整理课堂片段'
@@ -6329,11 +6635,22 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                                   ) ==
                                   true
                             ? '本轮已排除课件'
-                            : state.files.isNotEmpty
-                            ? '已读 ${state.files.length} 份'
-                            : state.snippets.isNotEmpty
-                            ? '转写 ${state.snippets.length} 段'
-                            : '暂无资料',
+                            : [
+                                if (state.ended)
+                                  '已下课'
+                                else
+                                  switch (state.phase) {
+                                    ClassroomPhase.idle => '未录音',
+                                    ClassroomPhase.starting => '启动中',
+                                    ClassroomPhase.stopping => '停止中',
+                                    ClassroomPhase.paused => '已暂停录音',
+                                    ClassroomPhase.recording => '分段转写',
+                                  },
+                                '课件 ${state.files.length}',
+                                '转写 ${state.snippets.length}',
+                                if (state.pendingCount > 0)
+                                  '待转写 ${state.pendingCount}',
+                              ].join(' · '),
                         style: prism.AppTextStyle.caption1.of(context),
                       ),
                     ],
@@ -6440,6 +6757,36 @@ class _GlassSeekAppState extends State<GlassSeekApp>
                       );
                       _persistDraftChange();
                     },
+                  ),
+                ),
+              if (_activeSession.classroomMode &&
+                  _files.isNotEmpty &&
+                  _activeSession.classroomBinding?.isPinned != true)
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: [
+                      const Text('本轮附件'),
+                      for (final file in _files)
+                        if (ClassroomStore.supportsDocumentExtraction(
+                          file.extension?.toLowerCase() ?? '',
+                          file.size,
+                        ))
+                          GlassChip(
+                            label: '将 ${_shortLine(file.name, 12)} 转为课件',
+                            glass: glass,
+                            onTap:
+                                _ready &&
+                                    _canNavigate &&
+                                    !_uploading &&
+                                    _activeDeferredSend == null
+                                ? () => _addClassroomFiles(
+                                    _activeSession,
+                                    draft: file,
+                                  )
+                                : null,
+                          ),
+                    ],
                   ),
                 ),
               if (_attachmentCount != 0)

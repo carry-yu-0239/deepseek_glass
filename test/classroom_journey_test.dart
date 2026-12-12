@@ -151,7 +151,7 @@ void main() {
     }
 
     await shot('home');
-    await tap(find.text('进入课堂'));
+    await tap(find.text('开始一节课'));
     await shot('start');
     await tester.tap(find.text('开启课堂并加课件'));
     await tester.pump();
@@ -187,11 +187,27 @@ void main() {
     await tap(find.textContaining('本轮资料 1 段'));
     expect(find.text('本轮发送的原文'), findsOneWidget);
     await shot('proof');
-    await tap(find.text('存到复习 · 1 条引用'));
+    await tap(find.text('保存问题 · 1 条引用'));
     await tap(find.text('返回聊天'));
+    await tap(find.text('记到本课笔记'));
+    expect(store.session.notes.single.answer, contains('七米'));
+    expect(store.session.notes.single.sent!.citations, contains('D1.1'));
+    await tap(find.text('下课'));
+    expect(store.session.lessonEnded, isTrue);
+    await tap(find.text('稍后再看'));
+    final restored = ChatSession.fromJson(
+      jsonDecode(jsonEncode(store.session)),
+    );
+    expect(restored.lessonEnded, isTrue);
+    expect(restored.notes.single.later, isTrue);
+    expect(restored.notes.single.question, '这是啥');
+    await tap(find.text('取消稍后再看'));
+    expect(store.session.notes.single.later, isFalse);
+    await tap(find.text('继续提问'));
     await ask('再举个例子');
-    await tap(find.text('课后复习'));
-    expect(find.text('复习地图'), findsOneWidget);
+    await tap(find.text('笔记 1'));
+    await tap(find.text('复习与练习'));
+    expect(find.text('复习清单'), findsOneWidget);
     expect(find.text('这是啥'), findsWidgets);
     await shot('notes');
     await tap(find.text('返回聊天'));

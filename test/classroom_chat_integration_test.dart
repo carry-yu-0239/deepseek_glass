@@ -99,7 +99,7 @@ void main() {
         final input = find.byKey(const ValueKey('composer-input'));
         await tester.enterText(input, '下一问草稿');
         await tester.pumpAndSettle();
-        final entry = find.text('对照课堂 · 存复习');
+        final entry = find.text('查找相关资料');
         await tester.ensureVisible(entry);
         await tester.pumpAndSettle();
         // Scroll back from the live edge to a reading position.
@@ -120,17 +120,17 @@ void main() {
         }
         for (final label in ['第一课 · 约', '第 7 页']) {
           await tap(find.textContaining(label));
-          await tap(find.text('返回工作台'));
+          await tap(find.text('返回资料对照'));
         }
         if (size.width > 400) {
           rooms.changed = true;
-          await tap(find.text('存到复习 · 3 条引用'));
+          await tap(find.text('保存问题 · 3 条引用'));
           expect(find.text('来源已失效'), findsOneWidget);
           expect(await StudyMap('cs').load(), isEmpty);
         } else {
           await tap(find.text('移除引用').last);
         }
-        await tap(find.text('存到复习 · 2 条引用'));
+        await tap(find.text('保存问题 · 2 条引用'));
         final map = StudyMap('cs');
         expect((await map.load()).single.sources, hasLength(2));
         await tap(find.text('移除引用').first);
@@ -147,7 +147,7 @@ void main() {
         expect(captured, isEmpty);
         if (size.width < 400) {
           expect(events, isNot(contains('classroomStop')));
-          await tap(find.text('课堂 · 正在转录'));
+          await tap(find.text('课堂 · 录音中'));
           await tap(find.byKey(const ValueKey('classroom-stop')));
           expect(events, contains('classroomStop'));
         }
@@ -185,13 +185,13 @@ void main() {
       }
 
       await tap(find.text('课堂'));
-      await tap(find.text('刚才这段没听懂'));
-      expect(find.text('计组 · 学习工作台'), findsOneWidget);
+      await tap(find.text('查找这段的相关资料'));
+      expect(find.text('计组 · 资料对照'), findsOneWidget);
       expect(captured, isEmpty);
       for (final label in ['第一课 · 约', '第二课 · 约', '第 7 页']) {
         await tap(find.textContaining(label));
         expect(find.textContaining(label), findsWidgets);
-        await tap(find.text('返回工作台'));
+        await tap(find.text('返回资料对照'));
       }
       rooms.append = true;
       await tap(find.text('用 Flash 解释并举例'));
@@ -202,7 +202,7 @@ void main() {
       expect(call.history.single.content, contains('栈帧'));
       expect(call.history.single.content, isNot(contains('课外')));
       expect(call.history.single.content, isNot(contains('新增')));
-      await tap(find.text('标记到复习地图'));
+      await tap(find.text('标记到复习清单'));
       await tap(find.text('编辑'));
       await tester.enterText(
         find.byKey(const ValueKey('study-title')),
@@ -211,7 +211,7 @@ void main() {
       await tap(find.text('保存笔记'));
       await tap(find.text('课程提问'));
       await tap(find.text('本地检索'));
-      await tap(find.text('复习地图 · 查看'));
+      await tap(find.text('复习清单 · 查看'));
       expect(find.text('CALL 返回地址与栈帧'), findsOneWidget);
       expect(find.text('课堂答复'), findsOneWidget);
       await tap(find.text('练习 · 返回地址'));
@@ -347,6 +347,40 @@ void main() {
       expect(find.text('原课堂来源不可用，请重新提问'), findsOneWidget);
     },
   );
+
+  testWidgets('recent locks a quote before another transcript arrives', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
+    final store = _Memory();
+    store.session.hasClassroomRecord = true;
+    final room = _AppendingRoom();
+    final captured =
+        <({List<ChatMessage> history, GenerationSettings settings})>[];
+    await tester.pumpWidget(
+      buildGlassSeekApp(
+        liquidGlass: null,
+        store: store,
+        classroomStore: room,
+        clientFactory: () => _Client(captured),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('刚才没听懂'));
+    await tester.pumpAndSettle();
+    expect(captured, isEmpty);
+    room.append = true;
+    await tester.tap(find.byKey(const ValueKey('send-stop')));
+    await tester.pumpAndSettle();
+    expect(captured, hasLength(1));
+    final q = store.session.messages.first;
+    expect(q.classroomQuotes.single.snippetId, 'C1');
+    expect(
+      q.classroomManifest!.excerpts.where((e) => e.explicit).single.range.text,
+      contains('公共时钟'),
+    );
+  });
 
   testWidgets('collects multiple scoped quotes and sends without typing', (
     tester,
@@ -669,7 +703,7 @@ void main() {
       Future<void> open() async {
         await tester.tap(find.byKey(const ValueKey('chat-more')));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('课堂模式'));
+        await tester.tap(find.text('将对话转为课堂'));
         await tester.pumpAndSettle();
       }
 
@@ -833,6 +867,26 @@ class _Classroom extends ClassroomStore {
       ),
     ],
   );
+}
+
+class _AppendingRoom extends _Classroom {
+  bool append = false;
+  @override
+  Future<ClassroomSnapshot> read(String chatId) async {
+    final first = await super.read(chatId);
+    return ClassroomSnapshot(
+      segments: [
+        ...first.segments,
+        if (append)
+          ClassroomSegment(
+            id: 'C2',
+            text: '后来老师说的另一段',
+            startedAt: DateTime(2026, 12, 5, 9, 1),
+            endedAt: DateTime(2026, 12, 5, 9, 2),
+          ),
+      ],
+    );
+  }
 }
 
 class _ChangedClassroom extends _Classroom {

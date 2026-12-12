@@ -52,6 +52,11 @@ class HistoryIndex {
           session.pinned,
           session.favorite,
           session.archived,
+          session.classroomMode,
+          session.lessonEnded,
+          session.lessonAt,
+          session.course,
+          session.notes,
           session.messages.length,
           session.messages.firstOrNull,
           session.messages.lastOrNull,
@@ -87,6 +92,13 @@ class HistoryIndex {
       if (!visible) return false;
       return query.isEmpty ||
           session.title.toLowerCase().contains(query) ||
+          (session.classroomMode &&
+              (session.lessonLabel.toLowerCase().contains(query) ||
+                  session.notes.any(
+                    (n) =>
+                        n.question.toLowerCase().contains(query) ||
+                        n.answer.toLowerCase().contains(query),
+                  ))) ||
           session.messages.any(
             (message) =>
                 _normalized(message).contains(query) ||
@@ -147,7 +159,7 @@ class HistoryIndex {
     if (_sectionKey == key) return _sections;
     final buckets = <HistoryDateGroup, List<ChatSession>>{};
     for (final session in matches(filter, query)) {
-      final date = session.messages.lastOrNull?.createdAt;
+      final date = session.lastActivity;
       final elapsed = date == null ? 0 : _daysBetween(now, date);
       final group = session.pinned
           ? HistoryDateGroup.pinned
@@ -162,8 +174,8 @@ class HistoryIndex {
     List<ChatSession> newestFirst(List<ChatSession> chats) {
       final ordered = chats.indexed.toList();
       ordered.sort((a, b) {
-        final aTime = a.$2.messages.lastOrNull?.createdAt;
-        final bTime = b.$2.messages.lastOrNull?.createdAt;
+        final aTime = a.$2.lastActivity;
+        final bTime = b.$2.lastActivity;
         final order = switch ((aTime, bTime)) {
           (null, null) => 0,
           (null, _) => -1,
@@ -432,7 +444,10 @@ class HistorySheetState extends State<HistorySheet> {
           const SizedBox(height: 8),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: prism.SearchField(hintText: '搜索对话', onChanged: _search),
+          child: prism.SearchField(
+            hintText: '搜索全部课堂、笔记和对话',
+            onChanged: _search,
+          ),
         ),
         const SizedBox(height: 8),
         Padding(
@@ -494,7 +509,7 @@ class HistorySheetState extends State<HistorySheet> {
               }
               final preview = pattern == null ? _index.preview(session) : '';
               final matched = hit;
-              final timestamp = session.messages.lastOrNull?.createdAt;
+              final timestamp = session.lastActivity;
               final generating = widget.generatingSessionIds.contains(
                 session.id,
               );
@@ -544,7 +559,9 @@ class HistorySheetState extends State<HistorySheet> {
                       ],
                       Expanded(
                         child: Text(
-                          session.title,
+                          session.classroomMode
+                              ? session.lessonLabel
+                              : session.title,
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),

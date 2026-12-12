@@ -38,6 +38,8 @@ class MessageBubble extends StatefulWidget {
     this.onQuote,
     this.onSaveKnowledge,
     this.onStudy,
+    this.onLessonNote,
+    this.savedVersions = const {},
     this.onOpenQuote,
     this.onCopyLocation,
     this.quoteAvailable,
@@ -59,7 +61,9 @@ class MessageBubble extends StatefulWidget {
   final HistoryHit? historyHit;
   final int? readingStart;
   final ValueChanged<int>? onReadingAnchor;
-  final VoidCallback? onQuote, onSaveKnowledge, onStudy;
+  final VoidCallback? onQuote, onSaveKnowledge;
+  final ValueChanged<ChatMessage>? onStudy, onLessonNote;
+  final Set<String> savedVersions;
   final Future<void> Function()? onCopyLocation;
   final ValueChanged<MessageQuote>? onOpenQuote;
   final bool Function(MessageQuote)? quoteAvailable;
@@ -937,14 +941,31 @@ class MessageBubbleState extends State<MessageBubble> {
                   style: caption,
                 ),
               ),
-            if (!widget.sourceRestricted && widget.onStudy != null)
+            if (!widget.sourceRestricted &&
+                !message.workspaceSourceRevoked &&
+                message.status == MessageStatus.completed &&
+                message.content.isNotEmpty &&
+                widget.onLessonNote != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: GlassChip(
+                  label: widget.savedVersions.contains(message.versionId)
+                      ? '已记入本课笔记'
+                      : '记到本课笔记',
+                  onTap: () => widget.onLessonNote!(message),
+                  glass: glass,
+                ),
+              ),
+            if (!widget.sourceRestricted &&
+                !message.workspaceSourceRevoked &&
+                widget.onStudy != null)
               Padding(
                 padding: const EdgeInsets.only(top: 10),
                 child: GlassChip(
                   label: (classroomMarkers?.isNotEmpty ?? false)
-                      ? '本轮资料 ${classroomMarkers!.length} 段 · 存复习'
-                      : '对照课堂 · 存复习',
-                  onTap: widget.onStudy!,
+                      ? '本轮资料 ${classroomMarkers!.length} 段 · 查看原文'
+                      : '查找相关资料',
+                  onTap: () => widget.onStudy!(message),
                   glass: glass,
                 ),
               ),

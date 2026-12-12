@@ -16,6 +16,7 @@ Widget _host({
   double width = 320,
   bool reduceMotion = false,
   bool dark = false,
+  ValueChanged<ChatMessage>? save,
 }) {
   final palette = prism.ColorScheme.fromSeed(
     seedColor: const Color(0xff4469e8),
@@ -62,6 +63,7 @@ Widget _host({
                   previousReplies: [ReplyVersion.freeze(prior)],
                 ),
                 scheme: palette,
+                onLessonNote: save,
                 onQuote: () => actions.add('quote'),
                 onSaveKnowledge: () => actions.add('save'),
                 onCopyLocation: () async => actions.add('location'),
@@ -79,6 +81,28 @@ Widget _host({
 }
 
 void main() {
+  testWidgets(
+    'lesson note receives the displayed version without promoting it',
+    (tester) async {
+      ChatMessage? saved;
+      await tester.pumpWidget(
+        _host(actions: [], width: 540, save: (m) => saved = m),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('版本 2/2'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('记到本课笔记'));
+      expect(saved?.versionId, 'previous');
+      expect(saved?.content, '上一版回答。');
+      expect(
+        tester
+            .widget<MessageBubble>(find.byType(MessageBubble))
+            .message
+            .versionId,
+        'current',
+      );
+    },
+  );
   testWidgets('reply puts metadata above one quiet accessible action row', (
     tester,
   ) async {

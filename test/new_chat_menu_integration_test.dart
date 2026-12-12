@@ -141,11 +141,11 @@ void main() {
       expect(_composer, findsOneWidget);
       await tester.tap(find.text('历史'));
       await tester.pumpAndSettle();
-      expect(find.text('搜索对话'), findsOneWidget);
+      expect(find.text('搜索全部课堂、笔记和对话'), findsOneWidget);
       await tester.tap(_newChat);
       await tester.pumpAndSettle();
       expect(_composer, findsOneWidget);
-      expect(find.text('搜索对话'), findsNothing);
+      expect(find.text('搜索全部课堂、笔记和对话'), findsNothing);
       expect(tester.takeException(), isNull);
     },
   );
@@ -170,7 +170,7 @@ void main() {
     expect(symbols.values.toSet().length, symbols.length);
     expect(symbols['在对话中搜索'], same(Glyphs.search));
     expect(symbols['打开定位链接'], isNot(same(symbols['专注阅读'])));
-    expect(symbols['专注阅读'], isNot(same(symbols['课堂模式'])));
+    expect(symbols['专注阅读'], isNot(same(symbols['将对话转为课堂'])));
     await tester.tap(trigger);
     await tester.pumpAndSettle();
     expect(find.text('打开定位链接'), findsOneWidget);

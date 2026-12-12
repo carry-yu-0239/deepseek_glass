@@ -52,6 +52,8 @@ class ClassroomViewState {
     this.error,
     this.pendingCount = 0,
     this.modeEnabled = true,
+    this.ended = false,
+    this.title,
     this.gapCount = 0,
     this.canStart = true,
     this.canEditFiles = true,
@@ -69,7 +71,13 @@ class ClassroomViewState {
   final int pendingCount, gapCount;
   final DateTime? latestReadyAt;
   final int? storageBytes, storageCapBytes;
-  final bool canStart, canEditFiles, modeEnabled, pinnedEvidence, canJoinLive;
+  final String? title;
+  final bool ended,
+      canStart,
+      canEditFiles,
+      modeEnabled,
+      pinnedEvidence,
+      canJoinLive;
 }
 
 typedef ClassroomIndexEntry = ({String label, ClassroomSnippet source});
@@ -218,7 +226,10 @@ class _ClassroomIndexSheetState extends State<_ClassroomIndexSheet> {
           const Center(child: prism.SheetDragHandle()),
         Padding(
           padding: const EdgeInsets.fromLTRB(16, 7, 16, 10),
-          child: Text('课堂索引', style: prism.AppTextStyle.title2.of(context)),
+          child: Text(
+            '搜索本课课件与转写',
+            style: prism.AppTextStyle.title2.of(context),
+          ),
         ),
         Padding(
           padding: const EdgeInsets.symmetric(horizontal: 15),
@@ -296,6 +307,7 @@ Future<void> showClassroom(
   required Future<void> Function() onAddFiles,
   required Future<void> Function(String id) onRemoveFile,
   StudyOpen? onStudy,
+  ValueChanged<ClassroomSnippet>? onRecent,
   required void Function(ClassroomQuote) onQuote,
   List<ClassroomQuote> initialQuotes = const [],
 }) => prism.showFormSheet<void>(
@@ -311,6 +323,7 @@ Future<void> showClassroom(
     onAddFiles: onAddFiles,
     onRemoveFile: onRemoveFile,
     onStudy: onStudy,
+    onRecent: onRecent,
     onQuote: onQuote,
     initialQuotes: initialQuotes,
   ),
@@ -328,6 +341,7 @@ class ClassroomSheet extends StatefulWidget {
     required this.onAddFiles,
     required this.onRemoveFile,
     this.onStudy,
+    this.onRecent,
     required this.onQuote,
     this.initialQuotes = const [],
   });
@@ -337,6 +351,7 @@ class ClassroomSheet extends StatefulWidget {
   final Future<void> Function()? onResumePending, onEnter, onJoinLive;
   final Future<void> Function(String id) onRemoveFile;
   final StudyOpen? onStudy;
+  final ValueChanged<ClassroomSnippet>? onRecent;
   final void Function(ClassroomQuote) onQuote;
   final List<ClassroomQuote> initialQuotes;
 
@@ -446,13 +461,15 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
               state.phase == ClassroomPhase.starting ||
               state.phase == ClassroomPhase.stopping;
           final resumable = state.phase == ClassroomPhase.paused;
-          final phaseLabel = switch (state.phase) {
-            ClassroomPhase.idle => state.modeEnabled ? '分段转写' : '准备上课',
-            ClassroomPhase.starting => '正在启动',
-            ClassroomPhase.recording => '正在转写',
-            ClassroomPhase.paused => '已暂停',
-            ClassroomPhase.stopping => '正在停止',
-          };
+          final phaseLabel = state.ended
+              ? "已下课 · 可补充课件"
+              : switch (state.phase) {
+                  ClassroomPhase.idle => state.modeEnabled ? '未录音' : '准备上课',
+                  ClassroomPhase.starting => '正在启动',
+                  ClassroomPhase.recording => '正在转写',
+                  ClassroomPhase.paused => '已暂停',
+                  ClassroomPhase.stopping => '正在停止',
+                };
           final error = _actionError ?? state.error;
           return SafeArea(
             top: false,
@@ -484,7 +501,7 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                         child: Text(
                           focusId != null
                               ? '原文 · $focusId'
-                              : inspected?.title ?? '课堂',
+                              : inspected?.title ?? state.title ?? '课堂',
                           maxLines: 2,
                           overflow: TextOverflow.ellipsis,
                           style: prism.AppTextStyle.title2.of(context),
@@ -711,6 +728,7 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                                       ),
                                     ],
                                     if (state.modeEnabled &&
+                                        !state.ended &&
                                         !state.pinnedEvidence &&
                                         (state.phase == ClassroomPhase.idle ||
                                             resumable)) ...[
@@ -824,7 +842,7 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                                     prism.TextButton(
                                       onPressed: () =>
                                           widget.onStudy!(null, null),
-                                      child: const Text('学习工作台'),
+                                      child: const Text('查找相关资料'),
                                     ),
                                     if (state.snippets.isNotEmpty)
                                       prism.TextButton(
@@ -832,7 +850,16 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                                           state.snippets.last,
                                           null,
                                         ),
-                                        child: const Text('刚才这段没听懂'),
+                                        child: const Text('查找这段的相关资料'),
+                                      ),
+                                    if (widget.onRecent != null &&
+                                        state.snippets.isNotEmpty)
+                                      prism.TextButton(
+                                        onPressed: () {
+                                          widget.onRecent!(state.snippets.last);
+                                          Navigator.pop(context);
+                                        },
+                                        child: const Text('刚才没听懂'),
                                       ),
                                   ],
                                 ),
@@ -1173,11 +1200,12 @@ Widget _selectionMenu(
                 editable.copySelection(SelectionChangedCause.toolbar),
             child: const Text('复制'),
           ),
-          if (study != null)
+          if (quote != null)
             prism.TextButton(
               onPressed: () {
                 editable.hideToolbar();
-                study(snippet, selected);
+                quote(selection);
+                Navigator.of(editable.context).pop();
               },
               child: const Text('追问'),
             ),

@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:uuid/uuid.dart';
 
 import 'classroom.dart';
+import 'lesson_note.dart';
 import 'classroom_coverage.dart';
 import 'classroom_turn_manifest.dart';
 import 'context_manifest.dart';
@@ -330,6 +331,10 @@ class ChatSession {
     this.favorite = false,
     this.archived = false,
     this.classroomMode = false,
+    this.lessonEnded = false,
+    this.lessonAt,
+    this.course,
+    this.notes = const [],
     this.hasClassroomRecord = false,
     this.classroomBinding,
     this.overrides = const GenerationOverrides(),
@@ -342,6 +347,23 @@ class ChatSession {
   String? projectId;
   bool pinned, favorite, archived, classroomMode, hasClassroomRecord;
   ClassroomBinding? classroomBinding;
+  DateTime? lessonAt;
+  bool lessonEnded;
+  String? course;
+  List<LessonNote> notes;
+  DateTime? get lastActivity {
+    final last = messages.lastOrNull?.createdAt;
+    final lesson = lessonAt;
+    return lesson != null && (last == null || lesson.isAfter(last))
+        ? lesson
+        : last;
+  }
+
+  String get lessonLabel => [
+    if (course != null) course!,
+    lessonEnded ? '已下课' : '课堂',
+    title,
+  ].join(' · ');
   GenerationOverrides overrides;
   // Legacy recordings keep their existing encrypted resource key.
   String get classroomResourceId => classroomBinding?.classroomId ?? id;
@@ -358,6 +380,10 @@ class ChatSession {
     favorite: favorite,
     archived: archived,
     classroomMode: classroomMode,
+    lessonEnded: lessonEnded,
+    lessonAt: lessonAt,
+    course: course,
+    notes: notes,
     hasClassroomRecord: hasClassroomRecord,
     classroomBinding: classroomBinding,
     overrides: overrides ?? this.overrides,
@@ -381,6 +407,10 @@ class ChatSession {
     if (favorite) 'favorite': true,
     if (archived) 'archived': true,
     if (classroomMode) 'classroomMode': true,
+    if (lessonEnded) 'lessonEnded': true,
+    if (course != null) 'course': course,
+    if (lessonAt != null) 'lessonAt': lessonAt!.toUtc().toIso8601String(),
+    if (notes.isNotEmpty) 'notes': [for (final n in notes) n.toJson()],
     if (hasClassroomRecord) 'hasClassroomRecord': true,
     if (classroomBinding case final binding?)
       'classroomBinding': binding.toJson(),
@@ -396,6 +426,13 @@ class ChatSession {
     favorite: json['favorite'] == true,
     archived: json['archived'] == true,
     classroomMode: json['classroomMode'] == true,
+    lessonEnded: json['lessonEnded'] == true,
+    course: json['course'] as String?,
+    lessonAt: DateTime.tryParse(json['lessonAt'] as String? ?? ''),
+    notes: [
+      for (final n in (json['notes'] as List? ?? const []))
+        LessonNote.fromJson(n as Map),
+    ],
     hasClassroomRecord: json['hasClassroomRecord'] == true,
     classroomBinding: switch (json['classroomBinding']) {
       final Map binding => ClassroomBinding.fromJson(binding),

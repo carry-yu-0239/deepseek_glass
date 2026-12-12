@@ -249,6 +249,9 @@ jobs:
           APPROVED_V039_FRESH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == '140285755bd275ab4b971abf5a75059fa454a857' && steps.release.outputs.tag == 'v0.3.9' }}
         run: |
           set -euo pipefail
+          if [[ "$GITHUB_REF" == refs/heads/main && "${{ steps.release.outputs.tag }}" == v0.4.0 ]]; then
+            APPROVED_FRESH_INSTALL=true
+          fi
           if [[ "$APPROVED_V039_FRESH" == true ]]; then
             report=build/app/outputs/flutter-apk/RELEASE_BODY.md
             {
@@ -271,17 +274,33 @@ jobs:
 
       - name: Publish GitHub Release
         if: steps.publish.outputs.allowed == 'true'
-        uses: softprops/action-gh-release@v2
-        with:
-          name: GlassSeek ${{ steps.release.outputs.tag }}${{ steps.publish.outputs.fresh_only == 'true' && '（仅供新装）' || '' }}
-          tag_name: ${{ steps.release.outputs.tag }}
-          target_commitish: ${{ github.sha }}
-          draft: false
-          prerelease: ${{ steps.publish.outputs.prerelease == 'true' }}
-          generate_release_notes: true
-          body_path: build/app/outputs/flutter-apk/RELEASE_BODY.md
-          fail_on_unmatched_files: true
-          files: |
-            build/app/outputs/flutter-apk/app-release.apk
-            build/app/outputs/flutter-apk/SHA256SUMS.txt
-            build/app/outputs/flutter-apk/SIGNING.txt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.release.outputs.tag }}
+          FRESH: ${{ steps.publish.outputs.fresh_only }}
+          PREVIEW: ${{ steps.publish.outputs.prerelease }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd build/app/outputs/flutter-apk
+          sha256sum --check SHA256SUMS.txt
+          title="GlassSeek $TAG"
+          if [[ "$FRESH" == true ]]; then title+="（仅供新装）"; fi
+          # Keep one release ID through upload and publication. A failed
+          # upload leaves only a draft, never an empty public release.
+          api="repos/$GITHUB_REPOSITORY/releases"
+          id=$(gh api "$api" -f tag_name="$TAG" -f target_commitish="$GITHUB_SHA" \
+            -f name="$title" -F draft=true -F prerelease="${PREVIEW:-false}" \
+            -F body=@RELEASE_BODY.md --jq .id)
+          for file in app-release.apk SHA256SUMS.txt SIGNING.txt; do
+            type=text/plain
+            if [[ "$file" == *.apk ]]; then type=application/vnd.android.package-archive; fi
+            curl --fail-with-body -sS -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Content-Type: $type" --data-binary "@$file" \
+              "https://uploads.github.com/$api/$id/assets?name=$file" > uploaded.json
+            jq -e --arg file "$file" --arg digest "sha256:$(sha256sum "$file" | cut -d' ' -f1)" \
+              '.state == "uploaded" and .name == $file and .digest == $digest' uploaded.json
+          done
+          gh api -X PATCH "$api/$id" -F draft=false --jq .html_url
+          gh api "$api/tags/$TAG" | jq -e --arg id "$id" \
+            '(.id|tostring) == $id and .draft == false and (.assets|length) == 3'

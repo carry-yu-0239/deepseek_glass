@@ -192,7 +192,7 @@ void main() {
       Future<void> openClassroom() async {
         await tester.tap(find.byKey(const ValueKey('chat-more')));
         await tester.pumpAndSettle();
-        await tester.tap(find.text('课堂模式'));
+        await tester.tap(find.text('将对话转为课堂'));
         await tester.pumpAndSettle();
       }
 

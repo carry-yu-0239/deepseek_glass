@@ -53,7 +53,8 @@ declared="$(awk '/^version:[[:space:]]/ {print $2}' pubspec.yaml | tr -d '\r')"
 [[ "$version" == "${declared%+*}" && "$code" == "${declared##*+}" ]] ||
   fail "APK version $version+$code differs from pubspec version $declared"
 
-# Release v0.3.8 SIGNING.txt. Older comparisons are informational.
+# Release v0.3.9 SIGNING.txt. Older comparisons are informational.
+baseline_039=8eac5c741ec4579c9691c10d2404ae1d44e315e588cf47e9d45c341462bfca41
 baseline_038=0ef310b88ab8a892b0856eaf90df8164634cfda2d73e6db65dcc23249ae7bed1
 baseline_037=ed8763a7109da84e6ecfd79ad7bbdf9952f33c598424382fa09155d1331cbd55
 baseline_035=d16324f869042ed9b2babaca08ae459cfa4a9b7b2fe001af3830ba007a93aff5
@@ -73,9 +74,11 @@ match_037=no
 if [[ "$fingerprints" == "$baseline_037" ]]; then match_037=yes; fi
 match_038=no
 if [[ "$fingerprints" == "$baseline_038" ]]; then match_038=yes; fi
-if [[ "$match_038" == yes && "$code" -gt 22 ]]; then
+match_039=no
+if [[ "$fingerprints" == "$baseline_039" ]]; then match_039=yes; fi
+if [[ "$match_039" == yes && "$code" -gt 23 ]]; then
   upgrade_match=yes
-  review='与 v0.3.8 签名一致且版本号递增，尚未进行真机覆盖安装与数据迁移验证。'
+  review='与 v0.3.9 签名一致且版本号递增，尚未进行真机覆盖安装与数据迁移验证。'
 else
   review='仅供新装、不能覆盖升级、不要为安装而卸载旧版。'
 fi
@@ -87,6 +90,7 @@ report="$(dirname "$apk")/SIGNING.txt"
 {
   printf 'package=%s\nversionCode=%s\nversionName=%s\n' "$name" "$code" "$version"
   printf 'certificate_sha256=%s\n' "$fingerprints"
+  printf 'v0.3.9_certificate_sha256=%s\ncertificate_matches_v0.3.9=%s\n' "$baseline_039" "$match_039"
   printf 'v0.3.8_certificate_sha256=%s\ncertificate_matches_v0.3.8=%s\n' "$baseline_038" "$match_038"
   printf 'v0.3.7_certificate_sha256=%s\ncertificate_matches_v0.3.7=%s\n' "$baseline_037" "$match_037"
   printf 'v0.3.5_certificate_sha256=%s\ncertificate_matches_v0.3.5=%s\n' "$baseline_035" "$match_035"
@@ -108,9 +112,8 @@ fi
   printf '### 安装\n\n%s\n\n' "$review"
   printf '### 本版更新\n\n'
   printf '%s\n' \
-    '- 从新对话进入课堂，本地读取 HTML 正文、预览课件，直接提问。' \
-    '- 从回答查看本轮资料并保存问题，在输入框旁点「课后复习」。无需创建项目。'
-  if [[ "$version" == 0.3.9 ]]; then
-    printf '%s\n' '- 只有一份可读课件时，直接问「这是啥」也会按需选取正文；没有明确来源或明确排除附件时，不自动选入。'
-  fi
+    '- 无需创建项目即可开始一节课，也能将已有对话转为课堂。下课后仍可补课件、继续提问。' \
+    '- 「刚才没听懂」固定已转写片段，选中课件文字可回到原对话追问。' \
+    '- 本课笔记保留当时的回答、问题与课堂出处，支持稍后再看和跨课程搜索。' \
+    '- 录音、启动及安装体验待真机验证。'
 } > "$(dirname "$apk")/RELEASE_BODY.md"
