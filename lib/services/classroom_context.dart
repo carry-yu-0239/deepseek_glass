@@ -77,6 +77,14 @@ class ClassroomContext {
     r'帮我|请问|请你|讲一下|说一下|讲讲|解释一下|一下|哪些|以及|'
     r'我们|你们|他们|今天|明天|昨天|现在|这个|那个|这些|那些',
   );
+  static final _pointingAtMaterial = RegExp(
+    r'^(?:请问[，,\s]*)?(?:这(?:个|份|篇)?\s*(?:是\s*(?:什么|啥)(?:情况|东西)?|(?:讲|说|写)\s*(?:了)?\s*(?:什么|啥))|what is this|what does this (?:say|mean))[。！？?!\s]*$',
+    caseSensitive: false,
+  );
+  static final _excludeFiles = RegExp(
+    r'(?:不要(?:用|看|参考)|不用|不看|不参考|别(?:用|看|参考)|忽略)\s*(?:(?:这个|这份|课堂|上传的|刚才的)\s*)?(?:附件|课件|讲义|资料|文件|网页|文档|幻灯片|html)',
+    caseSensitive: false,
+  );
   static final _commonSingleHan = RegExp(
     r'^[的一是在有个我你他她它们了和也就都不没这那吗呢吧啊把着与或什么怎要可为]$',
   );
@@ -221,12 +229,15 @@ class ClassroomContext {
         ? ClassroomReviewPlan.parse(query)?.scan(snapshot, askedAt: askedAt)
         : null;
     final page = quotes.isEmpty && review == null ? search.documentPage : null;
+    final omitFiles = quotes.isEmpty && _excludeFiles.hasMatch(query);
     final documents = [
-      for (final doc in snapshot.documents)
-        if (page == null ||
-            ((!search.slidesOnly || doc.name.toLowerCase().endsWith('.pptx')) &&
-                (!search.pdfOnly || doc.name.toLowerCase().endsWith('.pdf'))))
-          doc,
+      if (!omitFiles)
+        for (final doc in snapshot.documents)
+          if (page == null ||
+              ((!search.slidesOnly ||
+                      doc.name.toLowerCase().endsWith('.pptx')) &&
+                  (!search.pdfOnly || doc.name.toLowerCase().endsWith('.pdf'))))
+            doc,
     ];
     final candidates = <_Candidate>[
       for (final item in snapshot.segments)
@@ -539,7 +550,17 @@ class ClassroomContext {
       r'附件|课件|讲义|资料|文件|网页|文档|幻灯片|这(?:个|份|篇|里面).{0,6}(?:讲|写|说|内容|重点)|^(?:请|帮我)?(?:总结|概括|梳理)(?:一下)?[。！？?]*$|\b(?:html|pptx?|pdf|attachment|document|slides?)\b',
       caseSensitive: false,
     ).hasMatch(query);
-    if (asksAboutFile &&
+    // Only resolve a bare "what is this?" when the current authorized
+    // classroom contains exactly one readable document.
+    final pointingAtMaterial = _pointingAtMaterial.hasMatch(query);
+    final readableDocuments = pointingAtMaterial
+        ? documents
+              .where((doc) => doc.chunks.any((part) => part.trim().isNotEmpty))
+              .toList()
+        : const <ClassroomDocument>[];
+    final hasSingleReferent =
+        pointingAtMaterial && readableDocuments.length == 1;
+    if ((asksAboutFile || hasSingleReferent) &&
         exact.isEmpty &&
         search.clockSeconds == null &&
         search.intent == ClassroomQueryIntent.concept &&
@@ -549,7 +570,11 @@ class ClassroomContext {
       final named = documents.where(
         (d) => query.toLowerCase().contains(d.name.toLowerCase()),
       );
-      final targets = named.isNotEmpty ? named : documents.reversed;
+      final targets = hasSingleReferent
+          ? readableDocuments
+          : named.isNotEmpty
+          ? named
+          : documents.reversed;
       final selected = targets.take(3).toList();
       for (final doc in selected) {
         final n = doc.chunks.length;

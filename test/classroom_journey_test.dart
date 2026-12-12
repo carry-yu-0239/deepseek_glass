@@ -182,7 +182,7 @@ void main() {
       expect(wire.last.body['system'].toString(), isNot(contains('七米')));
     }
 
-    await ask('这个附件讲了什么？');
+    await ask('这是啥');
     await shot('reply');
     await tap(find.textContaining('本轮资料 1 段'));
     expect(find.text('本轮发送的原文'), findsOneWidget);
@@ -192,7 +192,7 @@ void main() {
     await ask('再举个例子');
     await tap(find.text('课后复习'));
     expect(find.text('复习地图'), findsOneWidget);
-    expect(find.text('这个附件讲了什么？'), findsWidgets);
+    expect(find.text('这是啥'), findsWidgets);
     await shot('notes');
     await tap(find.text('返回聊天'));
     expect(wire, hasLength(2));

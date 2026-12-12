@@ -126,6 +126,117 @@ jobs:
           if-no-files-found: error
           retention-days: 30
 
+      - name: Smoke test v0.3.9 on a clean Android emulator
+        id: cold-start
+        # The owner will verify this exact preview directly on a phone.
+        if: (github.head_ref == 'fix/classroom-natural-reference' || steps.release.outputs.tag == 'v0.3.9') && !(github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == '140285755bd275ab4b971abf5a75059fa454a857' && steps.release.outputs.tag == 'v0.3.9')
+        timeout-minutes: 19
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK not set}}"
+          image='system-images;android-35;google_apis;x86_64'
+          diagnostics="$RUNNER_TEMP/glassseek-startup-diagnostics"
+          mkdir -p "$diagnostics"
+          log="$diagnostics/emulator.log"
+          emu_pid=''
+          logcat_pid=''
+          phase='KVM and SDK preflight'
+          cleanup() {
+            local rc=$?
+            trap - EXIT
+            if (( rc != 0 )); then
+              echo "::error::Android cold-start check failed in $phase ($rc)."
+              if [[ -s "$log" ]]; then tail -100 "$log"; fi
+              timeout 5 adb devices -l | tee "$diagnostics/adb-devices.txt" || true
+              if [[ -n "$emu_pid" ]] && kill -0 "$emu_pid" 2>/dev/null; then
+                echo "Emulator process still running"
+                timeout 8 adb logcat -b crash -d > "$diagnostics/android-crash.log" 2>&1 || true
+                timeout 8 adb shell dumpsys activity activities > "$diagnostics/activities.log" 2>&1 || true
+              fi
+              if [[ -s "$diagnostics/launch-logcat.log" ]]; then tail -120 "$diagnostics/launch-logcat.log"; fi
+            fi
+            if [[ -n "$logcat_pid" ]]; then kill "$logcat_pid" 2>/dev/null || true; fi
+            if [[ -n "$emu_pid" ]]; then kill "$emu_pid" 2>/dev/null || true; fi
+            exit "$rc"
+          }
+          trap cleanup EXIT
+          test -c /dev/kvm
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          export PATH="$sdk/platform-tools:$PATH"
+          sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+          answers="$RUNNER_TEMP/glassseek-sdk-answers.txt"
+          printf 'y\n%.0s' {1..100} > "$answers"
+          phase='SDK tooling'
+          echo "[$(date -u +%T)] $phase"
+          if [[ ! -x "$sdk/platform-tools/adb" || ! -x "$sdk/emulator/emulator" ]]; then
+            timeout --kill-after=10s 180s "$sdkmanager" 'platform-tools' 'emulator' < "$answers"
+          fi
+          timeout 10 adb version
+          phase='Android 11 system image'
+          echo "[$(date -u +%T)] $phase"
+          if [[ ! -s "$sdk/system-images/android-35/google_apis/x86_64/package.xml" ]]; then
+            timeout --kill-after=10s 360s "$sdkmanager" "$image" < "$answers"
+          fi
+          export ANDROID_USER_HOME="$RUNNER_TEMP/glassseek-android-home"
+          export ANDROID_EMULATOR_HOME="$ANDROID_USER_HOME"
+          export ANDROID_AVD_HOME="$ANDROID_USER_HOME/avd"
+          mkdir -p "$ANDROID_AVD_HOME"
+          avd=glassseek_smoke_039
+          phase='AVD creation'
+          echo "[$(date -u +%T)] $phase"
+          printf 'no\n' | timeout --kill-after=5s 45s "$sdk/cmdline-tools/latest/bin/avdmanager" create avd --force --name "$avd" --package "$image" --path "$ANDROID_AVD_HOME/$avd.avd"
+          test -s "$ANDROID_AVD_HOME/$avd.ini"
+          timeout 15 "$sdk/emulator/emulator" -list-avds | grep -Fx "$avd"
+          phase='Emulator boot'
+          echo "[$(date -u +%T)] $phase"
+          export ANDROID_SERIAL=emulator-5554
+          timeout 15 adb start-server
+          "$sdk/emulator/emulator" -avd "$avd" -port 5554 -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader -memory 4096 -cores 2 </dev/null > "$log" 2>&1 &
+          emu_pid=$!
+          deadline=$((SECONDS + 240))
+          while [[ "$(timeout 5 adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)" != 1 ]]; do
+            kill -0 "$emu_pid"
+            (( SECONDS < deadline )) || exit 124
+            sleep 2
+          done
+          timeout 15 adb shell input keyevent 82
+          timeout 15 adb shell settings put global window_animation_scale 0
+          timeout 15 adb shell settings put global transition_animation_scale 0
+          timeout 15 adb shell settings put global animator_duration_scale 0
+          timeout 5 adb devices -l
+          phase='APK install'
+          echo "[$(date -u +%T)] $phase"
+          apk=build/app/outputs/flutter-apk/app-release.apk
+          package=com.carryyu.glassseek.deepseek_glass
+          timeout 90 adb install "$apk"
+          phase='App launch and foreground verification'
+          echo "[$(date -u +%T)] $phase"
+          component="$(timeout 15 adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "$package" | tr -d '\r' | tail -n 1)"
+          [[ "$component" == "$package/"* ]]
+          timeout 120 adb logcat -T 1 -b main -b system -b crash -v brief ActivityManager:I ActivityTaskManager:I AndroidRuntime:V FlutterJNI:I flutter:I '*:S' > "$diagnostics/launch-logcat.log" 2>&1 &
+          logcat_pid=$!
+          timeout 80 adb shell am start -W -n "$component" | tee "$diagnostics/launch.log"
+          grep -q '^Status: ok' "$diagnostics/launch.log"
+          sleep 8
+          kill -0 "$emu_pid"
+          timeout 10 adb shell pidof "$package"
+          timeout 10 adb shell dumpsys activity activities > "$diagnostics/activities.log"
+          grep -E 'mResumedActivity|topResumedActivity' "$diagnostics/activities.log" | grep -F "$package/"
+          timeout 10 adb shell dumpsys SurfaceFlinger --list > "$diagnostics/surfaces.log"
+          grep -F 'SurfaceView' "$diagnostics/surfaces.log" | grep -F "$package/"
+          timeout 10 adb exec-out screencap -p > "$diagnostics/first-frame.png"
+          python3 -c 'from pathlib import Path; import sys; p=Path(sys.argv[1]); assert p.stat().st_size > 1000 and p.open("rb").read(8) == b"\x89PNG\r\n\x1a\n"' "$diagnostics/first-frame.png"
+
+      - name: Upload Android startup diagnostics
+        if: failure() && steps.cold-start.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: GlassSeek-Android-startup-diagnostics
+          path: ${{ runner.temp }}/glassseek-startup-diagnostics/
+          if-no-files-found: warn
+          retention-days: 7
+
       - name: Gate release publication
         id: publish
         if: steps.release.outputs.tag != ''
@@ -135,11 +246,24 @@ jobs:
           APPROVED_FRESH_INSTALL: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.fresh_install_only }}
           # One-time owner-approved fresh install, on the reviewed baseline only.
           APPROVED_V035_FRESH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == 'f0174bf44fbabea1c41afaf2652c77fa661e8e42' && steps.release.outputs.tag == 'v0.3.5' }}
+          APPROVED_V039_FRESH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == '140285755bd275ab4b971abf5a75059fa454a857' && steps.release.outputs.tag == 'v0.3.9' }}
         run: |
-          if [[ "$APPROVED_V035_FRESH" == true ]]; then
+          set -euo pipefail
+          if [[ "$APPROVED_V039_FRESH" == true ]]; then
+            report=build/app/outputs/flutter-apk/RELEASE_BODY.md
+            {
+              printf '%s\n\n' '### 真机测试预发行版'
+              printf '%s\n\n' '本版仅供新装。APK 已通过构建、签名检查及自动化测试；模拟器在首帧验证前离线，启动待真机确认。不要为安装而卸载旧版。'
+              cat "$report"
+            } > "${report}.tmp"
+            mv "${report}.tmp" "$report"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
             echo "fresh_only=true" >> "$GITHUB_OUTPUT"
           fi
-          if [[ "$UPGRADE_SIGNER_MATCH" == yes || "$APPROVED_FRESH_INSTALL" == true || "$APPROVED_V035_FRESH" == true ]]; then
+          if [[ "$UPGRADE_SIGNER_MATCH" != yes && ( "$APPROVED_FRESH_INSTALL" == true || "$APPROVED_V035_FRESH" == true || "$APPROVED_V039_FRESH" == true ) ]]; then
+            echo "fresh_only=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [[ "$UPGRADE_SIGNER_MATCH" == yes || "$APPROVED_FRESH_INSTALL" == true || "$APPROVED_V035_FRESH" == true || "$APPROVED_V039_FRESH" == true ]]; then
             echo "allowed=true" >> "$GITHUB_OUTPUT"
           else
             echo "::warning::APK cannot update the current published release. Artifact retained; release publication skipped."
@@ -152,6 +276,8 @@ jobs:
           name: GlassSeek ${{ steps.release.outputs.tag }}${{ steps.publish.outputs.fresh_only == 'true' && '（仅供新装）' || '' }}
           tag_name: ${{ steps.release.outputs.tag }}
           target_commitish: ${{ github.sha }}
+          draft: false
+          prerelease: ${{ steps.publish.outputs.prerelease == 'true' }}
           generate_release_notes: true
           body_path: build/app/outputs/flutter-apk/RELEASE_BODY.md
           fail_on_unmatched_files: true

@@ -126,6 +126,28 @@ void main() {
     },
   );
 
+  test('pointing questions use only a single available classroom document', () {
+    ClassroomDocument handout(String id, String body) => ClassroomDocument(
+      id: id,
+      name: '$id.html',
+      addedAt: now,
+      chunks: [body],
+    );
+    final one = ClassroomSnapshot(documents: [handout('D1', '蓝色浮标高度为七米。')]);
+    for (final question in ['这是啥', '这是什么？', '这是什么情况']) {
+      expect(ClassroomContext.build(one, question).userContent, contains('七米'));
+    }
+    expect(
+      ClassroomContext.build(const ClassroomSnapshot(), '这是啥').snippets,
+      isEmpty,
+    );
+    final several = ClassroomSnapshot(
+      documents: [...one.documents, handout('D2', '红色浮标高度为三米。')],
+    );
+    expect(ClassroomContext.build(several, '这是啥').snippets, isEmpty);
+    expect(ClassroomContext.build(one, '不要用附件，蓝色浮标高度是多少？').snippets, isEmpty);
+  });
+
   test('unrelated direct questions never receive transcript fallbacks', () {
     final snapshot = ClassroomSnapshot(
       segments: [cue(1, '数据库事务的隔离级别如何选择。', 0), cue(2, '我们今天解释了候选键的最小性。', 2)],
