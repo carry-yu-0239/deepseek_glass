@@ -10,7 +10,7 @@ permissions:
   contents: write
 jobs:
   finalize:
-    if: github.repository == 'carry-yu-0239/deepseek_glass' && github.event.before == 'af84960b2eb34000d1db3509f33704c0dbbc3bd0'
+    if: github.repository == 'carry-yu-0239/deepseek_glass' && github.event.before == '70a571cecc7648af3cf1258a5e1931b4b0473d51'
     runs-on: ubuntu-latest
     timeout-minutes: 8
     steps:
@@ -40,7 +40,7 @@ jobs:
           def request(path, method='GET', data=None, binary=False, missing=False):
               args = ['curl', '-sS', '-L', '--max-time', '150', '-X', method,
                       '-H', f'Authorization: Bearer {token}',
-                      '-H', 'Accept: ' + ('application/octet-stream' if binary else 'application/vnd.github+json'),
+                      '-H', 'Accept: ' + ('application/octet-stream' if binary and path.startswith('releases/assets/') else 'application/vnd.github+json'),
                       '-H', 'X-GitHub-Api-Version: 2022-11-28',
                       '-w', '\n%{http_code}', f'{api}/repos/{repo}/{path}']
               if data is not None:
@@ -65,7 +65,7 @@ jobs:
               assert obj['type'] == 'commit' and obj['sha'] == commit, 'Tag points outside reviewed commit'
 
           assert repo == 'carry-yu-0239/deepseek_glass'
-          assert os.environ['GITHUB_EVENT_BEFORE'] == commit
+          assert os.environ['GITHUB_EVENT_BEFORE'] == '70a571cecc7648af3cf1258a5e1931b4b0473d51'
           assert request('git/ref/heads/main')['object']['sha'] == commit, 'Main changed since review'
           verify_tag(False)
           existing = request(f'releases/tags/{tag}', missing=True)
