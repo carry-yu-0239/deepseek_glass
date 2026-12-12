@@ -1,4 +1,7 @@
 import 'package:deepseek_glass/models/document_location.dart';
+import 'package:deepseek_glass/services/study_map.dart';
+import 'package:deepseek_glass/services/study.dart';
+import 'package:deepseek_glass/services/project_retrieval.dart';
 import 'package:deepseek_glass/models/workspace.dart';
 import 'package:deepseek_glass/storage/workspace_store.dart';
 import 'dart:async';
@@ -23,6 +26,135 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:prism_ui/prism_ui.dart' as prism;
 
 void main() {
+  test('moving a source lesson revokes an existing desk reference', () async {
+    final sessions = (await _CourseMemory().readSessions()).sessions;
+    final rooms = _Lessons();
+    final files = _CourseFiles();
+    final course = StudyCourse(
+      owner: sessions.first,
+      project: (await files.read()).projects.first,
+      frozen: await rooms.read('two'),
+      sessions: () => sessions,
+      allowed: () => true,
+      files: () => [],
+      rooms: rooms,
+      index: ProjectRetrieval(files, rooms),
+      savedAnswers: () => [],
+    );
+    final previous = sessions[1];
+    final ref = course.passages(previous, await rooms.read('one')).first.key;
+    expect((await course.resolve(ref))?.raw, contains('栈帧'));
+    previous.projectId = 'other';
+    expect(await course.resolve(ref), isNull);
+  });
+
+  for (final size in [const Size(340, 740), const Size(1024, 520)]) {
+    testWidgets(
+      'answer desk $size retains draft, position and verified references',
+      (tester) async {
+        SharedPreferences.setMockInitialValues({});
+        FlutterSecureStorage.setMockInitialValues({});
+        tester.view.devicePixelRatio = 1;
+        tester.view.physicalSize = size;
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetViewInsets);
+        final rooms = _Lessons();
+        final captured =
+            <({List<ChatMessage> history, GenerationSettings settings})>[];
+        await tester.pumpWidget(
+          buildGlassSeekApp(
+            liquidGlass: null,
+            store: _CourseMemory(withAnswer: true),
+            workspaceStore: _CourseFiles(),
+            classroomStore: rooms,
+            clientFactory: () => _Client(captured),
+          ),
+        );
+        await tester.pumpAndSettle();
+        Future<void> tap(Finder target) async {
+          await tester.ensureVisible(target);
+          await tester.pumpAndSettle();
+          await tester.tap(target);
+          await tester.pumpAndSettle();
+        }
+
+        const channel = MethodChannel('glassseek/android');
+        final messenger =
+            TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+        final events = <String>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          if (call.method.startsWith('classroom')) events.add(call.method);
+          if (call.method == 'classroomTake' || call.method == 'classroomStop')
+            return {'chunks': [], 'ended': call.method == 'classroomStop'};
+          return null;
+        });
+        addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+        if (size.width < 400) {
+          await tap(find.text('课堂'));
+          await tap(find.byKey(const ValueKey('classroom-start')));
+          expect(events, contains('classroomStart'));
+          await tap(find.byTooltip('关闭'));
+        }
+        final input = find.byKey(const ValueKey('composer-input'));
+        await tester.enterText(input, '下一问草稿');
+        await tester.pumpAndSettle();
+        final entry = find.text('对照课堂 · 存复习');
+        await tester.ensureVisible(entry);
+        await tester.pumpAndSettle();
+        // Scroll back from the live edge to a reading position.
+        await tester.dragFrom(
+          Offset(size.width * .6, 140),
+          const Offset(0, 65),
+        );
+        await tester.pumpAndSettle();
+        final before = tester.getTopLeft(entry);
+        await tester.tap(entry);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('课外'), findsNothing);
+        if (size.width < 400) {
+          tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+          addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+          tester.view.viewInsets = const FakeViewPadding(bottom: 240);
+          await tester.pumpAndSettle();
+        }
+        for (final label in ['第一课 · 约', '第 7 页']) {
+          await tap(find.textContaining(label));
+          await tap(find.text('返回工作台'));
+        }
+        if (size.width > 400) {
+          rooms.changed = true;
+          await tap(find.text('存到复习 · 3 条引用'));
+          expect(find.text('来源已失效'), findsOneWidget);
+          expect(await StudyMap('cs').load(), isEmpty);
+        } else {
+          await tap(find.text('移除引用').last);
+        }
+        await tap(find.text('存到复习 · 2 条引用'));
+        final map = StudyMap('cs');
+        expect((await map.load()).single.sources, hasLength(2));
+        await tap(find.text('移除引用').first);
+        expect((await map.load()).single.sources, hasLength(1));
+        expect(await StudyMap('other').load(), isEmpty);
+        if (size.width < 400) {
+          tester.view.resetViewInsets();
+          tester.platformDispatcher.clearTextScaleFactorTestValue();
+          await tester.pumpAndSettle();
+        }
+        await tap(find.text('返回聊天'));
+        expect(tester.getTopLeft(entry).dy, closeTo(before.dy, 1));
+        expect(tester.widget<prism.TextField>(input).controller!.text, '下一问草稿');
+        expect(captured, isEmpty);
+        if (size.width < 400) {
+          expect(events, isNot(contains('classroomStop')));
+          await tap(find.text('课堂 · 正在转录'));
+          await tap(find.byKey(const ValueKey('classroom-stop')));
+          expect(events, contains('classroomStop'));
+        }
+      },
+    );
+  }
+
   testWidgets(
     'study through classroom resolves two lessons and slide, revokes stale originals',
     (tester) async {
@@ -823,6 +955,8 @@ class _HeldClassroom extends ClassroomStore {
 }
 
 class _CourseMemory extends _Memory {
+  _CourseMemory({this.withAnswer = false});
+  final bool withAnswer;
   @override
   Future<({List<ChatSession> sessions, String? activeId})>
   readSessions() async => (
@@ -831,6 +965,15 @@ class _CourseMemory extends _Memory {
         ChatSession(
           id: id,
           name: name,
+          messages: [
+            if (withAnswer && id == 'two') ...[
+              ChatMessage(role: 'user', content: 'CALL 的返回地址为什么放进栈帧？'),
+              ChatMessage(
+                role: 'assistant',
+                content: 'CALL 保存下一条指令的地址。函数返回时，处理器取回这个地址，继续执行调用者的代码。\n\n' * 8,
+              ),
+            ],
+          ],
           projectId: id == 'out' ? 'other' : 'cs',
           classroomMode: true,
           hasClassroomRecord: true,

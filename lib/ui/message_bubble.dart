@@ -37,6 +37,7 @@ class MessageBubble extends StatefulWidget {
     this.onReadingAnchor,
     this.onQuote,
     this.onSaveKnowledge,
+    this.onStudy,
     this.onOpenQuote,
     this.onCopyLocation,
     this.quoteAvailable,
@@ -58,7 +59,7 @@ class MessageBubble extends StatefulWidget {
   final HistoryHit? historyHit;
   final int? readingStart;
   final ValueChanged<int>? onReadingAnchor;
-  final VoidCallback? onQuote, onSaveKnowledge;
+  final VoidCallback? onQuote, onSaveKnowledge, onStudy;
   final Future<void> Function()? onCopyLocation;
   final ValueChanged<MessageQuote>? onOpenQuote;
   final bool Function(MessageQuote)? quoteAvailable;
@@ -934,6 +935,15 @@ class MessageBubbleState extends State<MessageBubble> {
                               : '生成失败',
                       },
                   style: caption,
+                ),
+              ),
+            if (!widget.sourceRestricted && widget.onStudy != null)
+              Padding(
+                padding: const EdgeInsets.only(top: 10),
+                child: GlassChip(
+                  label: '对照课堂 · 存复习',
+                  onTap: widget.onStudy!,
+                  glass: glass,
                 ),
               ),
             _replyFooter(context, message, current),
