@@ -12,6 +12,7 @@ import '../models/history_mutation.dart';
 import 'chat_export_sheet.dart';
 import '../services/chat_export.dart';
 import '../ui/prism_motion.dart';
+import '../ui/adaptive_pair.dart';
 import '../ui/glass_controls.dart';
 
 enum HistoryFilter { chats, favorites, archive }
@@ -431,22 +432,20 @@ class HistorySheetState extends State<HistorySheet> {
         else
           const SizedBox(height: 8),
         Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12),
-          child: prism.SearchField(hintText: '搜索对话', onChanged: _search),
-        ),
-        const SizedBox(height: 8),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-          child: prism.SegmentedControl<HistoryFilter>(
-            segments: const [
-              (HistoryFilter.chats, '全部'),
-              (HistoryFilter.favorites, '收藏'),
-              (HistoryFilter.archive, '归档'),
-            ],
-            value: _filter,
-            onChanged: (filter) => setState(() {
-              _filter = filter;
-            }),
+          padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+          child: AdaptivePair(
+            first: prism.SearchField(hintText: '搜索对话', onChanged: _search),
+            second: prism.SegmentedControl<HistoryFilter>(
+              segments: const [
+                (HistoryFilter.chats, '全部'),
+                (HistoryFilter.favorites, '收藏'),
+                (HistoryFilter.archive, '归档'),
+              ],
+              value: _filter,
+              onChanged: (filter) => setState(() {
+                _filter = filter;
+              }),
+            ),
           ),
         ),
         if (_notice case final notice?)
@@ -454,15 +453,26 @@ class HistorySheetState extends State<HistorySheet> {
             padding: const EdgeInsets.all(8),
             child: Text(notice, style: prism.AppTextStyle.footnote.of(context)),
           ),
-        if (entries.isEmpty)
-          const Padding(padding: EdgeInsets.all(20), child: Text('没有匹配的对话')),
+
         Flexible(
           fit: widget.inline ? FlexFit.tight : FlexFit.loose,
           child: prism.PrismListView(
             shrinkWrap: !widget.inline && entries.length <= 8,
             padding: const EdgeInsets.fromLTRB(12, 0, 12, 16),
-            itemCount: entries.length,
+            itemCount: entries.isEmpty ? 1 : entries.length,
             itemBuilder: (_, index) {
+              if (entries.isEmpty)
+                return Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 32),
+                  child: Center(
+                    child: Text(
+                      '没有匹配的对话',
+                      style: prism.AppTextStyle.subheadline
+                          .of(context)
+                          .copyWith(color: scheme.onSurfaceVariant),
+                    ),
+                  ),
+                );
               final entry = entries[index];
               if (entry is HistoryDateGroup) {
                 return Padding(
@@ -521,6 +531,8 @@ class HistorySheetState extends State<HistorySheet> {
                 child: prism.ListRow(
                   padding: const EdgeInsetsDirectional.only(
                     start: 10,
+                    top: 5,
+                    bottom: 5,
                     end: _rowMenuLane + 6,
                   ),
                   horizontalTitleGap: 8,
@@ -545,6 +557,10 @@ class HistorySheetState extends State<HistorySheet> {
                       Expanded(
                         child: Text(
                           session.title,
+                          style: prism.AppTextStyle.headline.of(
+                            context,
+                            emphasized: true,
+                          ),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -558,38 +574,57 @@ class HistorySheetState extends State<HistorySheet> {
                       ],
                     ],
                   ),
-                  subtitle: matched != null
-                      ? Text.rich(
-                          key: ValueKey(('history-hit', session.id)),
-                          TextSpan(
+                  subtitle:
+                      timestamp == null && preview.isEmpty && matched == null
+                      ? null
+                      : Padding(
+                          padding: const EdgeInsets.only(top: 4),
+                          child: Row(
+                            crossAxisAlignment: CrossAxisAlignment.start,
                             children: [
-                              TextSpan(text: matched.leading),
-                              TextSpan(
-                                text: matched.match,
-                                style: TextStyle(
-                                  color: scheme.primary,
-                                  backgroundColor: scheme.primary.withValues(
-                                    alpha: .14,
-                                  ),
-                                  fontWeight: FontWeight.w700,
+                              if (timestamp != null) ...[
+                                Text(
+                                  _timeLabel(now, timestamp),
+                                  style: prism.AppTextStyle.caption1
+                                      .of(context)
+                                      .copyWith(color: scheme.onSurfaceVariant),
                                 ),
+                                const SizedBox(width: 8),
+                              ],
+                              Expanded(
+                                child: matched != null
+                                    ? Text.rich(
+                                        key: ValueKey((
+                                          'history-hit',
+                                          session.id,
+                                        )),
+                                        TextSpan(
+                                          children: [
+                                            TextSpan(text: matched.leading),
+                                            TextSpan(
+                                              text: matched.match,
+                                              style: TextStyle(
+                                                color: scheme.primary,
+                                                backgroundColor: scheme.primary
+                                                    .withValues(alpha: .14),
+                                                fontWeight: FontWeight.w700,
+                                              ),
+                                            ),
+                                            TextSpan(text: matched.trailing),
+                                          ],
+                                        ),
+                                        maxLines: 2,
+                                        overflow: TextOverflow.ellipsis,
+                                      )
+                                    : Text(
+                                        preview,
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                      ),
                               ),
-                              TextSpan(text: matched.trailing),
                             ],
                           ),
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                        )
-                      : preview.isEmpty
-                      ? null
-                      : Text(
-                          preview,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
                         ),
-                  trailing: timestamp == null
-                      ? null
-                      : Text(_timeLabel(now, timestamp)),
                 ),
               );
               return Padding(
@@ -639,6 +674,7 @@ class HistorySheetState extends State<HistorySheet> {
                                   'chat-options-${session.id}',
                                 ),
                                 tooltip: '对话选项',
+                                quiet: true,
                                 items: _actions(session),
                               ),
                       ),

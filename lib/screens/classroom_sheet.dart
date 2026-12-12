@@ -547,26 +547,6 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                             canQuote: state.modeEnabled,
                           ),
                       ] else ...[
-                        if (widget.onStudy != null && state.modeEnabled)
-                          SliverToBoxAdapter(
-                            child: Wrap(
-                              alignment: WrapAlignment.center,
-                              children: [
-                                prism.TextButton(
-                                  onPressed: () => widget.onStudy!(null, null),
-                                  child: const Text('学习工作台'),
-                                ),
-                                if (state.snippets.isNotEmpty)
-                                  prism.TextButton(
-                                    onPressed: () => widget.onStudy!(
-                                      state.snippets.last,
-                                      null,
-                                    ),
-                                    child: const Text('刚才这段没听懂'),
-                                  ),
-                              ],
-                            ),
-                          ),
                         SliverPadding(
                           padding: const EdgeInsets.fromLTRB(16, 3, 16, 12),
                           sliver: SliverToBoxAdapter(
@@ -606,6 +586,20 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                                           ),
                                         ),
                                       ),
+                                      if (state.latestReadyAt
+                                          case final latest?)
+                                        Flexible(
+                                          child: Text(
+                                            '最新转写 ${_coverageClock(latest.toLocal())}',
+                                            textAlign: TextAlign.end,
+                                            style: prism.AppTextStyle.footnote
+                                                .of(context)
+                                                .copyWith(
+                                                  color:
+                                                      scheme.onSurfaceVariant,
+                                                ),
+                                          ),
+                                        ),
                                     ],
                                   ),
                                   if (state.storageBytes case final used?
@@ -667,38 +661,60 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                                           ),
                                     ),
                                   ],
-                                  if (state.modeEnabled &&
-                                      !state.pinnedEvidence &&
-                                      (state.phase == ClassroomPhase.idle ||
-                                          resumable)) ...[
-                                    const SizedBox(height: 10),
-                                    ElasticControl(
-                                      enabled: state.canStart && !intermediate,
-                                      child: prism.FilledButton(
-                                        key: const ValueKey('classroom-start'),
-                                        onPressed:
-                                            !state.canStart || intermediate
-                                            ? null
-                                            : () => _perform(
-                                                widget.onStart,
-                                                error: '无法启动转写',
+                                  Padding(
+                                    padding: const EdgeInsets.only(top: 8),
+                                    child: Wrap(
+                                      spacing: 8,
+                                      runSpacing: 4,
+                                      crossAxisAlignment:
+                                          WrapCrossAlignment.center,
+                                      children: [
+                                        if (state.modeEnabled &&
+                                            !state.pinnedEvidence &&
+                                            (state.phase ==
+                                                    ClassroomPhase.idle ||
+                                                resumable)) ...[
+                                          ElasticControl(
+                                            enabled:
+                                                state.canStart && !intermediate,
+                                            child: prism.FilledButton(
+                                              key: const ValueKey(
+                                                'classroom-start',
                                               ),
-                                        child: Text(
-                                          resumable ? '继续转写' : '同意并开始转写',
-                                        ),
-                                      ),
+                                              onPressed:
+                                                  !state.canStart ||
+                                                      intermediate
+                                                  ? null
+                                                  : () => _perform(
+                                                      widget.onStart,
+                                                      error: '无法启动转写',
+                                                    ),
+                                              child: Text(
+                                                resumable ? '继续转写' : '同意并开始转写',
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                        if (!active &&
+                                            !intermediate &&
+                                            state.canStart &&
+                                            widget.onResumePending != null) ...[
+                                          ElasticControl(
+                                            child: prism.TextButton(
+                                              key: const ValueKey(
+                                                'classroom-resume-pending',
+                                              ),
+                                              child: const Text('补转已录音频'),
+                                              onPressed: () => _perform(
+                                                widget.onResumePending!,
+                                                error: '暂时无法补转录音',
+                                              ),
+                                            ),
+                                          ),
+                                        ],
+                                      ],
                                     ),
-                                  ],
-                                  if (state.latestReadyAt case final latest?)
-                                    Padding(
-                                      padding: const EdgeInsets.only(top: 8),
-                                      child: Text(
-                                        '最新转写 ${_coverageClock(latest.toLocal())}',
-                                        style: prism.AppTextStyle.footnote.of(
-                                          context,
-                                        ),
-                                      ),
-                                    ),
+                                  ),
                                   if (state.pendingCount > 0 ||
                                       state.gapCount > 0) ...[
                                     const SizedBox(height: 8),
@@ -711,25 +727,6 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                                       ].join(' · '),
                                       style: prism.AppTextStyle.footnote.of(
                                         context,
-                                      ),
-                                    ),
-                                  ],
-                                  if (!active &&
-                                      !intermediate &&
-                                      state.canStart &&
-                                      widget.onResumePending != null) ...[
-                                    const SizedBox(height: 7),
-                                    GlassChip(
-                                      key: const ValueKey(
-                                        'classroom-resume-pending',
-                                      ),
-                                      label: '补转已录音频',
-                                      glass: prism.LiquidGlassStyle.pill(
-                                        scheme,
-                                      ),
-                                      onTap: () => _perform(
-                                        widget.onResumePending!,
-                                        error: '暂时无法补转录音',
                                       ),
                                     ),
                                   ],
@@ -751,6 +748,32 @@ class _ClassroomSheetState extends State<ClassroomSheet> {
                             ),
                           ),
                         ),
+                        if (widget.onStudy != null && state.modeEnabled)
+                          SliverToBoxAdapter(
+                            child: Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+                              child: Wrap(
+                                spacing: 8,
+                                runSpacing: 4,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  prism.FilledButton(
+                                    onPressed: () =>
+                                        widget.onStudy!(null, null),
+                                    child: const Text('学习工作台'),
+                                  ),
+                                  if (state.snippets.isNotEmpty)
+                                    prism.TextButton(
+                                      onPressed: () => widget.onStudy!(
+                                        state.snippets.last,
+                                        null,
+                                      ),
+                                      child: const Text('刚才这段没听懂'),
+                                    ),
+                                ],
+                              ),
+                            ),
+                          ),
                         SliverPadding(
                           padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
                           sliver: SliverToBoxAdapter(

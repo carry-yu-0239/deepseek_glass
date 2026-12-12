@@ -55,4 +55,67 @@ void main() {
       expect(tester.takeException(), isNull);
     },
   );
+  testWidgets('history reflows without losing search on rotation', (
+    tester,
+  ) async {
+    SharedPreferences.setMockInitialValues({});
+    FlutterSecureStorage.setMockInitialValues({});
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(640, 320);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    await tester.pumpWidget(buildGlassSeekApp(liquidGlass: null));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('历史'));
+    await tester.pumpAndSettle();
+    final search = find.byType(prism.SearchField);
+    expect(
+      tester.getCenter(search).dy,
+      closeTo(tester.getCenter(find.text('收藏')).dy, 2),
+    );
+    final editor = find.descendant(
+      of: search,
+      matching: find.byType(EditableText),
+    );
+    await tester.enterText(editor, '不存在');
+    await tester.pumpAndSettle();
+    tester.view.physicalSize = const Size(360, 740);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.6;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getBottomLeft(search).dy,
+      lessThan(tester.getTopLeft(find.text('收藏')).dy),
+    );
+    expect(tester.widget<EditableText>(editor).controller.text, '不存在');
+    expect(find.text('没有匹配的对话'), findsOneWidget);
+  });
+
+  testWidgets(
+    'keyboard leaves the send control and multiline field reachable',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      FlutterSecureStorage.setMockInitialValues({});
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(640, 320);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetViewInsets);
+      await tester.pumpWidget(buildGlassSeekApp(liquidGlass: null));
+      await tester.pumpAndSettle();
+      final input = find.byKey(const ValueKey('composer-input'));
+      await tester.enterText(input, '多行草稿\n' * 14);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 155);
+      await tester.pumpAndSettle();
+      expect(find.byType(prism.NavigationDock), findsNothing);
+      for (final control in [input, find.byKey(const ValueKey('send-stop'))]) {
+        expect(tester.getBottomLeft(control).dy, lessThan(165));
+        expect(
+          tester.getCenter(control).dy,
+          greaterThan(tester.getBottomLeft(find.byType(prism.AppBar)).dy),
+        );
+      }
+      expect(tester.takeException(), isNull);
+    },
+  );
 }
