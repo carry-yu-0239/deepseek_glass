@@ -476,12 +476,14 @@ class _GlassSeekAppState extends State<GlassSeekApp>
     _focus.addListener(_refreshPredictions);
     _activeSession = ChatSession();
     _sessions.add(_activeSession);
-    unawaited(
-      _workspaceStore
-          .purgeStagedFiles(maxAge: Duration.zero)
-          .catchError((Object _) {}),
-    );
-    unawaited(_restoreWorkspace());
+    if (!kIsWeb) {
+      unawaited(
+        _workspaceStore
+            .purgeStagedFiles(maxAge: Duration.zero)
+            .catchError((Object _) {}),
+      );
+      unawaited(_restoreWorkspace());
+    }
     if (AndroidBridge.available) {
       unawaited(
         _classroomAudioJobs.sweepInterruptedWrites().catchError((Object _) {}),
@@ -5219,9 +5221,9 @@ class _GlassSeekAppState extends State<GlassSeekApp>
         onPressed: _lessonNotes,
       ),
     prism.PopupMenuItem(
-      label: '资料库',
+      label: kIsWeb ? '知识收藏' : '资料库',
       glyph: ChatGlyphs.reference,
-      onPressed: () => _openWorkspaces(library: true),
+      onPressed: kIsWeb ? _openKnowledge : () => _openWorkspaces(library: true),
     ),
     if (_sessions.any((s) => s.id == _activeSession.parentId))
       prism.PopupMenuItem(
@@ -5678,12 +5680,13 @@ class _GlassSeekAppState extends State<GlassSeekApp>
   }
 
   List<Widget> _barActions(bool phone) => [
-    prism.IconButton(
-      key: const ValueKey('workspace-menu'),
-      tooltip: '项目',
-      icon: const GlyphIcon(ChatGlyphs.folder),
-      onPressed: _canNavigate ? () => _openWorkspaces() : null,
-    ),
+    if (!kIsWeb)
+      prism.IconButton(
+        key: const ValueKey('workspace-menu'),
+        tooltip: '项目',
+        icon: const GlyphIcon(ChatGlyphs.folder),
+        onPressed: _canNavigate ? () => _openWorkspaces() : null,
+      ),
     if (_liveTaskCount > 0)
       prism.IconButton(
         key: const ValueKey('active-generation-tasks'),

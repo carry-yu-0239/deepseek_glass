@@ -1,0 +1,75 @@
+name: Build GlassSeek Web and Deploy to Pages
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'lib/**'
+      - 'web/**'
+      - 'assets/**'
+      - 'pubspec.*'
+      - 'tool/check_web.sh'
+      - 'tool/*pdf_font.py'
+      - '.github/workflows/web-pages.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'lib/**'
+      - 'web/**'
+      - 'assets/**'
+      - 'pubspec.*'
+      - 'tool/check_web.sh'
+      - 'tool/*pdf_font.py'
+      - '.github/workflows/web-pages.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: glassseek-pages-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+          cache: true
+      - name: Prepare searchable PDF font
+        run: |
+          python3 -m venv "$RUNNER_TEMP/glassseek-font"
+          "$RUNNER_TEMP/glassseek-font/bin/pip" install --disable-pip-version-check fonttools==4.61.1
+          "$RUNNER_TEMP/glassseek-font/bin/python" tool/prepare_pdf_font.py
+      - name: Build the Flutter app under its Pages path
+        env:
+          REPOSITORY: ${{ github.event.repository.name }}
+        run: bash tool/check_web.sh build/web "/$REPOSITORY/"
+      - name: Package Pages artifact
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: build/web
+
+  deploy:
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    name: Deploy GitHub Pages
+    runs-on: ubuntu-latest
+    needs: build
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.pages.outputs.page_url }}
+    steps:
+      - id: pages
+        uses: actions/deploy-pages@v4
