@@ -10,7 +10,7 @@ on:
       - 'pubspec.*'
       - 'tool/check_web.sh'
       - 'tool/*pdf_font.py'
-      - 'tool/prepare_web_font.py'
+      - 'tool/mirror_web_fonts.py'
       - '.github/workflows/web-pages.yml'
   push:
     branches: [main]
@@ -21,7 +21,7 @@ on:
       - 'pubspec.*'
       - 'tool/check_web.sh'
       - 'tool/*pdf_font.py'
-      - 'tool/prepare_web_font.py'
+      - 'tool/mirror_web_fonts.py'
       - '.github/workflows/web-pages.yml'
   workflow_dispatch:
 
@@ -50,6 +50,11 @@ jobs:
           python3 -m venv "$RUNNER_TEMP/glassseek-font"
           "$RUNNER_TEMP/glassseek-font/bin/pip" install --disable-pip-version-check fonttools==4.61.1 Brotli==1.2.1
           "$RUNNER_TEMP/glassseek-font/bin/python" tool/prepare_pdf_font.py
+      - name: Cache versioned Flutter fallback fonts
+        uses: actions/cache@v4
+        with:
+          path: build/web-font-cache
+          key: glassseek-fallback-flutter-3.50.1-${{ hashFiles('tool/mirror_web_fonts.py') }}
       - name: Build the Flutter app under its Pages path
         env:
           GLASSSEEK_WEB_FONT_PYTHON: ${{ runner.temp }}/glassseek-font/bin/python
