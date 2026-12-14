@@ -6,8 +6,8 @@ import 'package:markdown/markdown.dart' as md;
 import 'package:pdf/pdf.dart';
 import 'package:pdf/widgets.dart' as pw;
 
-import '../ui/rich_flowchart.dart';
-import '../ui/rich_reply.dart';
+import '../content/rich_flowchart.dart';
+import '../content/rich_reply.dart';
 
 const chatDocumentFontAsset = 'assets/pdf/document-sans.ttf';
 

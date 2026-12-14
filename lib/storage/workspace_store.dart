@@ -10,7 +10,7 @@ import 'package:uuid/uuid.dart';
 
 import '../models/workspace.dart';
 import '../models/generation_overrides.dart';
-import '../services/workspace_naming.dart';
+import 'workspace_naming.dart';
 import 'encrypted_file_blob.dart';
 
 class WorkspaceException implements Exception {

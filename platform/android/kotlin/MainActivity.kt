@@ -332,6 +332,7 @@ class MainActivity : FlutterActivity() {
         return Intent(this, GenerationService::class.java)
             .setAction(action)
             .putExtra(GenerationService.SESSION, id)
+            .putExtra(GenerationService.RETURN_ACTIVITY, componentName.className)
             .putExtra(GenerationService.CHARACTERS, call.argument<Int>("characters") ?: -1)
             .putExtra(GenerationService.STAGE, call.argument<String>("stage"))
             .putExtra(GenerationService.SUCCEEDED, call.argument<Boolean>("succeeded") ?: false)
