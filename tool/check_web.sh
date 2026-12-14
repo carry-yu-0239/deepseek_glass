@@ -52,6 +52,32 @@ text = text.replace(
 if '_webFontFallback' in text:
     raise SystemExit('Review the Web-only startup font override.')
 entry.write_text(text)
+# The campus game is an independent static page, opened only on demand.
+# Add its Settings shortcut in the staged Web copy, never in the Android app.
+settings = stage / 'lib/screens/settings_sheet.dart'
+text = settings.read_text().replace(
+    "import 'package:prism_ui/prism_ui.dart' as prism;\n",
+    "import 'package:prism_ui/prism_ui.dart' as prism;\n"
+    "import 'package:url_launcher/url_launcher.dart';\n",
+    1,
+)
+save = '''                ElasticControl(
+                  enabled: !_busy && _isDirty,
+                  child: prism.FilledButton('''
+if text.count(save) != 1 or "import 'package:url_launcher/url_launcher.dart';" not in text:
+    raise SystemExit('Review the Web-only campus shortcut placement.')
+shortcut = '''                ElasticControl(
+                  child: prism.TextButton(
+                    key: const ValueKey('settings-campus-playground'),
+                    onPressed: () => launchUrl(
+                      Uri.base.resolve('egg/GDUFE-playground/'),
+                      webOnlyWindowName: '_blank',
+                    ),
+                    child: const Text('追风一圈'),
+                  ),
+                ),
+'''
+settings.write_text(text.replace(save, shortcut + save, 1))
 # Patch only the private build copy of Prism UI 0.1.3.
 def replace(file, old, new):
     path = dest / 'lib' / file
@@ -112,5 +138,6 @@ flutter build web --release --no-pub --no-web-resources-cdn --web-content-hash -
 touch build/web/.nojekyll
 test -s build/web/index.html
 test -s build/web/flutter_bootstrap.js
+cmp web/egg/GDUFE-playground/index.html build/web/egg/GDUFE-playground/index.html
 grep -Fq "<base href=\"$base_href\">" build/web/index.html
 cp -a build/web/. "$output/"
