@@ -41,7 +41,3 @@ flutter:
   uses-material-design: true
   assets:
     - assets/pdf/
-  fonts:
-    - family: GlassSeek CJK
-      fonts:
-        - asset: assets/pdf/document-sans.ttf

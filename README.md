@@ -71,7 +71,7 @@ CI runs static analysis and all tests before publishing APKs; its artifact inclu
 
 ### 本地构建与部署
 
-用 Flutter 3.50.1，先按上面的步骤生成 PDF 字体，然后运行：
+用 Flutter 3.50.1，先按上面的步骤生成 PDF 字体，再为同一个 Python 环境安装 `Brotli==1.2.1`，然后运行：
 
 ```sh
 bash tool/check_web.sh build/web /deepseek_glass/
