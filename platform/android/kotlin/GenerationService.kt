@@ -16,6 +16,7 @@ import android.os.IBinder
 /** Keep the in-process Dart streams eligible to finish while the app is backgrounded. */
 class GenerationService : Service() {
     data class Status(
+        val returnActivity: String,
         val started: Long = SystemClock.elapsedRealtime(),
         val stage: String = "正在生成",
         val characters: Int? = null,
@@ -53,7 +54,12 @@ class GenerationService : Service() {
         when (intent.action) {
             START -> {
                 if (id !in active) {
-                    val status = Status()
+                    val destination = intent.getStringExtra(RETURN_ACTIVITY)
+                    if (destination.isNullOrBlank()) {
+                        if (active.isEmpty()) stopSelf(startId)
+                        return START_NOT_STICKY
+                    }
+                    val status = Status(destination)
                     active[id] = status
                     watchdog.postDelayed({
                         if (active[id]?.started == status.started) {
@@ -93,7 +99,7 @@ class GenerationService : Service() {
             }
             FINISH -> {
                 val existed = active.remove(id)
-                if (existed != null && !appVisible) sendCompletion(id, intent.getBooleanExtra(SUCCEEDED, false))
+                if (existed != null && !appVisible) sendCompletion(id, existed.returnActivity, intent.getBooleanExtra(SUCCEEDED, false))
                 if (active.isEmpty()) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                     stopSelf(startId)
@@ -138,7 +144,7 @@ class GenerationService : Service() {
             .setSmallIcon(android.R.drawable.ic_popup_sync)
             .setContentTitle(title)
             .setContentText(description)
-            .setContentIntent(openSession(id))
+            .setContentIntent(openSession(id, status.returnActivity))
             .setOnlyAlertOnce(true)
             .setOngoing(true)
             .setProgress(0, 0, true)
@@ -150,12 +156,12 @@ class GenerationService : Service() {
         if (active.isNotEmpty()) safelyNotify(PROGRESS_ID, activeNotification())
     }
 
-    private fun sendCompletion(id: String, succeeded: Boolean) {
+    private fun sendCompletion(id: String, returnActivity: String, succeeded: Boolean) {
         val title = if (succeeded) "回复已完成" else "生成已结束"
         val n = builder(COMPLETE_CHANNEL)
             .setSmallIcon(android.R.drawable.stat_notify_chat)
             .setContentTitle(title)
-            .setContentIntent(openSession(id))
+            .setContentIntent(openSession(id, returnActivity))
             .setAutoCancel(true)
             .setVisibility(Notification.VISIBILITY_PRIVATE)
             .build()
@@ -167,8 +173,8 @@ class GenerationService : Service() {
         return if (Build.VERSION.SDK_INT >= 26) Notification.Builder(this, channel) else Notification.Builder(this)
     }
 
-    private fun openSession(id: String): PendingIntent {
-        val target = Intent(this, MainActivity::class.java)
+    private fun openSession(id: String, returnActivity: String): PendingIntent {
+        val target = Intent().setClassName(this, returnActivity)
             .setAction(OPEN)
             .putExtra(SESSION, id)
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
@@ -190,6 +196,7 @@ class GenerationService : Service() {
         private const val COMPLETION_ID = 302
         private const val GENERATION_DEADLINE_MS = 12L * 60L * 1000L
 
+        const val RETURN_ACTIVITY = "glassseek.generation.RETURN_ACTIVITY"
         const val START = "glassseek.generation.START"
         const val UPDATE = "glassseek.generation.UPDATE"
         const val FINISH = "glassseek.generation.FINISH"
