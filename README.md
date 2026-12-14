@@ -71,10 +71,12 @@ CI runs static analysis and all tests before publishing APKs; its artifact inclu
 
 ### 本地构建与部署
 
-用 Flutter 3.50.1，先按上面的步骤生成 PDF 字体，然后运行：
+用 Flutter 3.50.1，先按上面的步骤生成 PDF 字体，并在同一个 Python 环境安装 `Brotli==1.2.1`（用于读取 WOFF2 授权信息），然后运行：
 
 ```sh
 bash tool/check_web.sh build/web /deepseek_glass/
 ```
+
+Web 构建会镜像 Flutter 当前版本的 Noto 字体分片。网页只按需请求相同站点的分片；PDF 字体在实际导出时才会加载。
 
 在 HTTP 服务器的 `/deepseek_glass/` 路径下访问构建产物。首次发布需要在仓库 **Settings → Pages → Build and deployment → Source** 中选择 **GitHub Actions**。以后的相关 `main` 推送会自动构建和发布；也可在 **Actions → Build GlassSeek Web and Deploy to Pages** 手动运行。PR 只构建、不部署。Web 不会替换 Android 的 APK Release。
