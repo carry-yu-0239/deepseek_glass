@@ -1,6 +1,6 @@
 # GlassSeek
 
-Native Flutter DeepSeek client with Prism UI liquid-glass styling and BYOK.
+Flutter DeepSeek client with Prism UI liquid-glass styling and BYOK.
 
 ## Requirements
 
@@ -64,3 +64,17 @@ Use **收藏** under a completed answer to select an excerpt, name it and add ta
 ## Release validation
 
 CI runs static analysis and all tests before publishing APKs; its artifact includes the resolved dependency lockfile, SHA-256 checksum and verified package/signing certificate report. Android release builds disable app backup. The current signing configuration is inherited from the generated Flutter runner; a persistent production signing key must be configured separately before guaranteeing in-place upgrades. Prism Ultra remains the application default. Real GPU rendering and live API requests require device/API-key validation.
+
+## GlassSeek Web
+
+[打开网页版](https://carry-yu-0239.github.io/deepseek_glass/)。网页和 Android 使用同一份 Flutter 与 Prism UI 代码。网页直接向 DeepSeek 发起请求，不经过 GitHub 代理。浏览器里的会话与设置和 Android 各自保存；清除站点数据会清除网页记录。聊天中可选取浏览器文件，课堂可加入文本或静态 HTML；Android 项目与资料库、系统拍照、后台通知、课堂持续录音和本地 PDF 课件文字提取暂未移植到网页。
+
+### 本地构建与部署
+
+用 Flutter 3.50.1，先按上面的步骤生成 PDF 字体，然后运行：
+
+```sh
+bash tool/check_web.sh build/web /deepseek_glass/
+```
+
+在 HTTP 服务器的 `/deepseek_glass/` 路径下访问构建产物。首次发布需要在仓库 **Settings → Pages → Build and deployment → Source** 中选择 **GitHub Actions**。以后的相关 `main` 推送会自动构建和发布；也可在 **Actions → Build GlassSeek Web and Deploy to Pages** 手动运行。PR 只构建、不部署。Web 不会替换 Android 的 APK Release。

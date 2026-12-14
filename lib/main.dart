@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:ui' as ui;
 
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart' as material;
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
@@ -21,6 +22,9 @@ import 'storage/classroom_store.dart';
 import 'storage/workspace_store.dart';
 import 'ui/appearance_scope.dart';
 import 'ui/appearance_workspace.dart';
+
+// Bundle a CJK fallback for browsers that cannot reach the engine font CDN.
+const _webFontFallback = kIsWeb ? <String>['GlassSeek CJK'] : null;
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -138,9 +142,11 @@ class _GlassSeekRootState extends State<_GlassSeekRoot>
           },
           theme: prism.ThemeData(
             colorScheme: _appearance.schemeOf(Brightness.light),
+            fontFamilyFallback: _webFontFallback,
           ),
           darkTheme: prism.ThemeData(
             colorScheme: _appearance.schemeOf(Brightness.dark),
+            fontFamilyFallback: _webFontFallback,
           ),
           textScale: multiplier == 1 ? null : platformScale * multiplier,
           liquidGlass: quality,
@@ -158,6 +164,7 @@ class _GlassSeekRootState extends State<_GlassSeekRoot>
               child: material.Theme(
                 data: material.ThemeData(
                   useMaterial3: true,
+                  fontFamilyFallback: _webFontFallback,
                   colorScheme:
                       material.ColorScheme.fromSeed(
                         seedColor: scheme.primary,
