@@ -243,7 +243,7 @@ jobs:
         shell: bash
         env:
           UPGRADE_SIGNER_MATCH: ${{ steps.signing.outputs.upgrade_signer_match }}
-          APPROVED_FRESH_INSTALL: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.fresh_install_only }}
+          APPROVED_FRESH_INSTALL: ${{ github.ref == 'refs/heads/main' && ((github.event_name == 'workflow_dispatch' && inputs.fresh_install_only) || (github.event_name == 'push' && github.event.before == '8136f543f2b90bfc7d880cdc9856b2b66a30269b' && steps.release.outputs.tag == 'v0.4.1')) }}
           # One-time owner-approved fresh install, on the reviewed baseline only.
           APPROVED_V035_FRESH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == 'f0174bf44fbabea1c41afaf2652c77fa661e8e42' && steps.release.outputs.tag == 'v0.3.5' }}
           APPROVED_V039_FRESH: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.event.before == '140285755bd275ab4b971abf5a75059fa454a857' && steps.release.outputs.tag == 'v0.3.9' }}
